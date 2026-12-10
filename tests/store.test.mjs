@@ -642,19 +642,19 @@ test('breakeven-sized trades contribute exact PnL to metrics.net, balanceAll and
   assert.equal(m.wins, 0);
   assert.equal(m.losses, 0);
   assert.ok(Math.abs(m.net - 0.003) < 1e-12);
-  assert.ok(Math.abs(m.grossProfit - 0.006) < 1e-12);
-  assert.ok(Math.abs(m.grossLoss - (-0.003)) < 1e-12);
-  assert.ok(Math.abs(m.profitFactor - 2) < 1e-12);
+  assert.equal(m.grossProfit, 0);
+  assert.equal(m.grossLoss, 0);
+  assert.equal(m.profitFactor, 0);
   assert.equal(m.endBalance, s.balanceAll());
 
   const grouped = s.groupRows(m.rows, function (item) { return item.symbol; });
   const eurusd = grouped.find(function (g) { return g.key === 'EURUSD'; });
   const gbpusd = grouped.find(function (g) { return g.key === 'GBPUSD'; });
   assert.ok(Math.abs(eurusd.pnl - 0.006) < 1e-12);
-  assert.ok(Math.abs(eurusd.grossProfit - 0.006) < 1e-12);
-  assert.equal(eurusd.profitFactor, Infinity);
+  assert.equal(eurusd.grossProfit, 0);
+  assert.equal(eurusd.profitFactor, 0);
   assert.ok(Math.abs(gbpusd.pnl - (-0.003)) < 1e-12);
-  assert.ok(Math.abs(gbpusd.grossLoss - (-0.003)) < 1e-12);
+  assert.equal(gbpusd.grossLoss, 0);
   assert.equal(gbpusd.profitFactor, 0);
 });
 
@@ -1006,4 +1006,66 @@ test('normalizeTrade rejects Windows reserved device names in file screenshot re
   });
   assert.equal(t.screenshots.length, 1);
   assert.equal(t.screenshots[0].src, 'file:screenshots/shot-ok-1.png');
+});
+
+test('FIX-16: same-day exit order, BE grossProfit/PF, BE-adjusted beWinRate, directional tradeRisk, and strict calendar dates', async function () {
+  const { TJ: fresh } = loadTradeJournal();
+  const s = fresh.store;
+
+  // 1) Same-day exits keep array index order even when exitId sorts inversely
+  const tOrder = s.normalizeTrade({
+    id: 'ord-1',
+    date: '2026-04-10',
+    time: '10:00',
+    symbol: 'BTCUSD',
+    side: 'long',
+    entry: 100,
+    qty: 2,
+    exits: [
+      { id: 'z-first', qty: 1, price: 80, date: '2026-04-10' },  // -20 first
+      { id: 'a-second', qty: 1, price: 150, date: '2026-04-10' } // +50 second
+    ]
+  });
+  const ev = s.pnlEventRows([tOrder]);
+  assert.equal(ev[0].exitId, 'z-first');
+  assert.equal(ev[1].exitId, 'a-second');
+  const mOrder = s.metrics([tOrder], 1000);
+  assert.equal(mOrder.maxDD, 20);
+
+  // 2) Two BE trades of +$0.003 must not yield profitFactor: Infinity
+  const be1 = s.normalizeTrade({ id: 'b1', date: '2026-04-10', symbol: 'EURUSD', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 100.003, date: '2026-04-10' }] });
+  const be2 = s.normalizeTrade({ id: 'b2', date: '2026-04-11', symbol: 'EURUSD', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 100.003, date: '2026-04-11' }] });
+  const mBe = s.metrics([be1, be2], 1000);
+  assert.equal(mBe.grossProfit, 0);
+  assert.equal(mBe.grossLoss, 0);
+  assert.equal(mBe.profitFactor, 0);
+  assert.ok(Math.abs(mBe.net - 0.006) < 1e-9);
+
+  // 3) Decision #4: winRate = wins / count, beWinRate adjusts for BE share so 0-PnL is not below beWinRate
+  const w1 = s.normalizeTrade({ id: 'w1', date: '2026-04-10', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, exits: [{ qty: 10, price: 110, date: '2026-04-10' }] }); // +100
+  const l1 = s.normalizeTrade({ id: 'l1', date: '2026-04-11', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, exits: [{ qty: 10, price: 90, date: '2026-04-11' }] });  // -100
+  const z1 = s.normalizeTrade({ id: 'z1', date: '2026-04-12', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, exits: [{ qty: 10, price: 100, date: '2026-04-12' }] }); // 0
+  const z2 = s.normalizeTrade({ id: 'z2', date: '2026-04-13', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, exits: [{ qty: 10, price: 100, date: '2026-04-13' }] }); // 0
+  const mMix = s.metrics([w1, l1, z1, z2], 10000);
+  assert.equal(mMix.winRate, 25);
+  assert.equal(mMix.beWinRate, 25);
+
+  // 4) tradeRisk rejects wrong-side stops (stop in profit zone)
+  assert.equal(s.tradeRisk({ side: 'long', entry: 100, stop: 105, qty: 10, multiplier: 1 }), null);
+  assert.equal(s.tradeRisk({ side: 'short', entry: 100, stop: 95, qty: 10, multiplier: 1 }), null);
+  assert.equal(s.tradeRisk({ side: 'long', entry: 100, stop: 95, qty: 10, multiplier: 1 }), 50);
+  assert.equal(s.tradeRisk({ side: 'short', entry: 100, stop: 105, qty: 10, multiplier: 1 }), 50);
+
+  // 5) normalizeExitDate & normalizeNote reject impossible dates like 2026-02-31
+  const tBadExitDate = s.normalizeTrade({
+    id: 'bad-ed', date: '2026-02-28', symbol: 'ETH', side: 'long', entry: 100, qty: 1,
+    exits: [{ qty: 1, price: 110, date: '2026-02-31' }]
+  });
+  assert.equal(tBadExitDate.exits[0].date, '2026-02-28');
+  await s.replaceData({
+    version: 4,
+    activeAccountId: 'acc-nd',
+    accounts: [{ id: 'acc-nd', name: 'Main', trades: [], notes: [{ id: 'bad-nd', date: '2026-02-31', text: 'note' }] }]
+  });
+  assert.notEqual(s.state.notes[0].date, '2026-02-31');
 });

@@ -830,9 +830,11 @@
       : '—';
     const riskBaseMode = store.state.settings && store.state.settings.riskBase === 'initial' ? 'initial' : 'current';
     const openRisk = store.openPortfolioRisk(store.state.trades, store.riskCapital(riskBaseMode));
+    const parsedDailyLimit = U.parseNum(store.state.settings && store.state.settings.dailyLossLimit);
+    const dailyLimit = parsedDailyLimit !== null && parsedDailyLimit >= 0 ? parsedDailyLimit : 3;
     const openRiskTone = openRisk.unprotectedCount > 0
       ? 'warn'
-      : (openRisk.riskPct > (store.state.settings.dailyLossLimit || 3) ? 'neg' : (openRisk.totalRisk > 0 ? 'neutral' : ''));
+      : (dailyLimit > 0 && openRisk.riskPct > dailyLimit ? 'neg' : (openRisk.totalRisk > 0 ? 'neutral' : ''));
     const openSubTemplate = riskBaseMode === 'initial'
       ? '{pct} нач. кап. · {count} открытых'
       : '{pct} счёта · {count} открытых';
@@ -843,7 +845,7 @@
         (openRisk.unprotectedCount ? ' · ' + T('{count} без стопа').replace('{count}', openRisk.unprotectedCount) : '')
       : T('Нет открытых позиций');
     const beTone = m.beWinRate !== null
-      ? (m.winRate >= m.beWinRate ? 'pos' : 'neg')
+      ? (m.winRate + 1e-6 >= m.beWinRate ? 'pos' : 'neg')
       : '';
     const rSub = hasR
       ? T('Итого {total} · {count} с R').replace('{total}', U.rfmt(m.totalR, { sign: true })).replace('{count}', m.rCount) +
@@ -2025,7 +2027,7 @@
     const discipline = m.avgDiscipline > 0 ? decimal(m.avgDiscipline, 1) + ' / 5' : '—';
     const totalR = withR ? U.rfmt(m.totalR, { sign: true }) : '—';
     const beWr = m.beWinRate !== null ? U.percent(m.beWinRate, 0) : '—';
-    const beTone = m.beWinRate !== null ? (m.winRate >= m.beWinRate ? 'pos' : 'neg') : '';
+    const beTone = m.beWinRate !== null ? (m.winRate + 1e-6 >= m.beWinRate ? 'pos' : 'neg') : '';
     const ror = m.returnOnClosedRisk !== null
       ? (m.returnOnClosedRisk > 0 ? '+' : '') + U.percent(m.returnOnClosedRisk, 1)
       : '—';
@@ -2310,6 +2312,7 @@
     else if (stop !== null && stop < 0) error = 'Стоп-лосс не может быть отрицательным.';
     else if (target !== null && target < 0) error = 'Тейк-профит не может быть отрицательным.';
     else if (entry !== null && stop !== null && Math.abs(entry - stop) < 1e-12) error = 'Стоп-лосс не может совпадать с ценой входа.';
+    else if (entry !== null && target !== null && Math.abs(target - entry) < 1e-12) error = 'Тейк-профит не может совпадать с ценой входа.';
     else if (entry !== null && stop !== null && target !== null && distance > 0 && (target - entry) * (stop - entry) > 0) {
       error = 'Стоп и тейк должны находиться по разные стороны от входа.';
     }
@@ -5643,14 +5646,16 @@
       const initCap = store.riskCapital('initial');
       const capital = mode === 'initial' ? initCap : curCap;
       const altCapital = mode === 'initial' ? curCap : initCap;
-      const riskPct = risk !== null && capital > 0 ? (risk / capital) * 100 : null;
-      const altRiskPct = risk !== null && altCapital > 0 ? (risk / altCapital) * 100 : null;
-      const planRisk = (store.state.settings && store.state.settings.riskPercent) || 1;
-      if (risk !== null && qty !== null && qty > 0) {
+      const capitalRisk = store.tradeRisk(preview, { full: true });
+      const riskPct = capitalRisk !== null && capital > 0 ? (capitalRisk / capital) * 100 : null;
+      const altRiskPct = capitalRisk !== null && altCapital > 0 ? (capitalRisk / altCapital) * 100 : null;
+      const parsedPlanRisk = U.parseNum(store.state.settings && store.state.settings.riskPercent);
+      const planRisk = parsedPlanRisk !== null && parsedPlanRisk >= 0 ? parsedPlanRisk : 1;
+      if (capitalRisk !== null && qty !== null && qty > 0) {
         const pctLabel = riskPct !== null ? ' (' + formatRiskPctLabel(riskPct) + ')' : '';
-        riskEl.textContent = U.money(risk) + pctLabel;
-        if (riskPct !== null && riskPct > planRisk * 1.5) riskEl.className = 'neg';
-        else if (riskPct !== null && riskPct > planRisk + 0.05) riskEl.className = 'warn';
+        riskEl.textContent = U.money(capitalRisk) + pctLabel;
+        if (planRisk > 0 && riskPct !== null && riskPct > planRisk * 1.5) riskEl.className = 'neg';
+        else if (planRisk > 0 && riskPct !== null && riskPct > planRisk + 0.05) riskEl.className = 'warn';
         else riskEl.className = 'neutral';
         if (compareEl) {
           if (altRiskPct !== null && Math.abs(curCap - initCap) > 0.01) {
@@ -5809,10 +5814,16 @@
       }
       const screenshot = screenshots[0] ? screenshots[0].src : '';
 
+      const tradeTime = $('#tradeTime').value;
+      const preservedTimeUtc = existing && existing.timeUtc &&
+        existing.date === date && (existing.time || '') === (tradeTime || '')
+        ? existing.timeUtc
+        : null;
       const trade = store.normalizeTrade({
         id: existing ? existing.id : U.uid(),
         date: date,
-        time: $('#tradeTime').value,
+        time: tradeTime,
+        timeUtc: preservedTimeUtc,
         symbol: symbol,
         side: side,
         entry: entry,

@@ -33,14 +33,14 @@ test('Berlin ambiguous time always selects the same occurrence', function () {
   assert.equal(first.back.time, '02:30');
 });
 
-test('New York DST gap resolves deterministically and close to the requested time', function () {
+test('New York DST gap resolves forward deterministically to the next valid wall-clock time', function () {
   const first = roundTrip('2026-03-08', '02:30', 'America/New_York');
   const second = roundTrip('2026-03-08', '02:30', 'America/New_York');
 
-  assert.equal(first.utc, '2026-03-08T06:30:00.000Z');
+  assert.equal(first.utc, '2026-03-08T07:30:00.000Z');
   assert.equal(second.utc, first.utc);
   assert.equal(first.back.date, '2026-03-08');
-  assert.equal(first.back.time, '01:30');
+  assert.equal(first.back.time, '03:30');
 });
 
 test('New York ambiguous time always selects the same occurrence', function () {

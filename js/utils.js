@@ -225,12 +225,19 @@
     const minutes = Number(time.slice(3, 5));
     const desired = Date.UTC(year, month - 1, day, hours, minutes, 0, 0);
     let guess = desired;
+    let matched = false;
     for (let i = 0; i < 4; i++) {
       const parts = zonedParts(guess, timeZone);
       const actual = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second || 0);
       const diff = desired - actual;
-      if (diff === 0) break;
+      if (diff === 0) { matched = true; break; }
       guess += diff;
+    }
+    if (!matched) {
+      // Spring DST gap: always resolve forward past the skipped wall-clock hour.
+      const parts = zonedParts(guess, timeZone);
+      const actual = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second || 0);
+      if (actual < desired) guess += desired - actual;
     }
     return new Date(guess).toISOString();
   }

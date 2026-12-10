@@ -232,9 +232,7 @@
   }
 
   function normalizeExitDate(value, fallback) {
-    return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.slice(0, 10))
-      ? value.slice(0, 10)
-      : fallback;
+    return U.validDateISO(value) || fallback;
   }
 
   function normalizeExit(raw, fallbackDate) {
@@ -547,9 +545,7 @@
 
   function normalizeNote(raw) {
     if (!raw || typeof raw !== 'object') return null;
-    const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date.slice(0, 10))
-      ? raw.date.slice(0, 10)
-      : U.todayISO();
+    const date = U.validDateISO(raw.date) || U.todayISO();
     const text = asString(raw.text).trim().slice(0, 50000);
     if (!text) return null;
     const rawMood = asString(raw.mood);
@@ -1675,8 +1671,8 @@
       return (a.date || '').localeCompare(b.date || '') ||
         (a.time || '').localeCompare(b.time || '') ||
         (a.tradeId || '').localeCompare(b.tradeId || '') ||
-        (a.exitId || '').localeCompare(b.exitId || '') ||
-        a.index - b.index;
+        a.index - b.index ||
+        (a.exitId || '').localeCompare(b.exitId || '');
     });
     if (Array.isArray(trades)) {
       pnlEventsCache = {
@@ -1701,14 +1697,17 @@
     }, 0);
   }
 
-  function tradeRisk(trade) {
+  function tradeRisk(trade, options) {
     if (!trade) return null;
     const entry = U.parseNum(trade.entry);
     const stop = U.parseNum(trade.stop);
     let quantity = U.parseNum(trade.qty);
-    if (isPartial(trade)) quantity = exitedQty(trade);
-    if (entry === null || stop === null || quantity === null) return null;
-    const risk = Math.abs(entry - stop) * quantity * normalizeMultiplier(trade.multiplier);
+    if (!(options && options.full) && isPartial(trade)) quantity = exitedQty(trade);
+    if (entry === null || stop === null || quantity === null || quantity <= 0) return null;
+    const dir = trade.side === 'short' ? -1 : 1;
+    const diff = (entry - stop) * dir;
+    if (diff <= 0) return null;
+    const risk = diff * quantity * normalizeMultiplier(trade.multiplier);
     return risk > 0 ? risk : null;
   }
 
@@ -1863,11 +1862,9 @@
     rows.forEach(function (row) {
       const pnl = row.pnl;
       net += pnl;
-      if (pnl > 0) grossProfit += pnl;
-      else if (pnl < 0) grossLoss += pnl;
-      if (pnl > 0.004) wins++;
-      else if (pnl < -0.004) losses++;
-      else be++;
+      if (pnl > 0.004) { wins++; grossProfit += pnl; }
+      else if (pnl < -0.004) { losses++; grossLoss += pnl; }
+      else { be++; }
       fees += tradeFees(row.trade);
       const riskAmt = tradeRisk(row.trade);
       if (riskAmt !== null && riskAmt > 0) {
@@ -1894,12 +1891,13 @@
     const avgLossR = lossRCount ? lossRSum / lossRCount : 0;
     let payoffRatio = null;
     let beWinRate = null;
+    const nonBeShare = count > 0 ? (wins + losses) / count : 0;
     if (winRCount > 0 && lossRCount > 0 && avgLossR > 0) {
       payoffRatio = avgWinR / avgLossR;
-      beWinRate = (avgLossR / (avgWinR + avgLossR)) * 100;
+      beWinRate = nonBeShare * (avgLossR / (avgWinR + avgLossR)) * 100;
     } else if (wins > 0 && losses > 0 && avgLoss > 0) {
       payoffRatio = avgWin / avgLoss;
-      beWinRate = (avgLoss / (avgWin + avgLoss)) * 100;
+      beWinRate = nonBeShare * (avgLoss / (avgWin + avgLoss)) * 100;
     }
     const returnOnClosedRisk = closedRisk > 0 ? (closedRiskNet / closedRisk) * 100 : null;
 
@@ -1979,11 +1977,9 @@
         }
         group.count++;
         group.pnl += row.pnl;
-        if (row.pnl > 0) group.grossProfit += row.pnl;
-        else if (row.pnl < 0) group.grossLoss += row.pnl;
-        if (row.pnl > 0.004) group.wins++;
-        else if (row.pnl < -0.004) group.losses++;
-        else group.be++;
+        if (row.pnl > 0.004) { group.wins++; group.grossProfit += row.pnl; }
+        else if (row.pnl < -0.004) { group.losses++; group.grossLoss += row.pnl; }
+        else { group.be++; }
         if (row.r !== null) { group.rSum += row.r; group.rCount++; }
       });
     });

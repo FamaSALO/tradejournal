@@ -1720,3 +1720,121 @@ test('FIX-15: desktop-bridge serializes mutating storage operations through a si
     'end:storage_cleanup_unused'
   ]);
 });
+
+test('FIX-16: partial trade capital risk preview, zero limits, target===entry error, and autumn DST timeUtc preservation', async function () {
+  const els = {
+    '#tradeSide': { value: 'long' },
+    '#tradeEntry': { value: '100', focus: function () {} },
+    '#tradeStop': { value: '95', focus: function () {} },
+    '#tradeCurrentStop': { value: '' },
+    '#tradeTarget': { value: '115' },
+    '#tradeQty': { value: '100' }, // full risk = 500 = 5% of 10000
+    '#tradeMultiplier': { value: '1' },
+    '#tradeFees': { value: '0' },
+    '#tradeDate': { value: '2026-10-25' },
+    '#tradeTime': { value: '02:30' },
+    '#tradeSymbol': { value: 'BTCUSD' },
+    '#tradeSetup': { value: '' },
+    '#tradeEmotion': { value: '' },
+    '#tradeDiscipline': { value: '0' },
+    '#tradeTags': { value: '' },
+    '#tradeNotes': { value: 'updated note' },
+    '#tradeError': { hidden: true, textContent: '' },
+    '#tradeCapitalMeta': { textContent: '' },
+    '#riskPresetsBar': { innerHTML: '' },
+    '#feePresetsBar': { innerHTML: '' },
+    '#previewRisk': { textContent: '', className: '' },
+    '#previewRiskCompare': { textContent: '', hidden: true },
+    '#previewPnl': { textContent: '', className: '' },
+    '#previewR': { textContent: '', className: '' },
+    '#previewRR': { textContent: '', className: '' },
+    '#previewRemaining': { textContent: '', className: '' },
+    '#exitsHint': { textContent: '' },
+    '#closeRemainingBtn': { disabled: false },
+    '#positionHistory': { hidden: true, innerHTML: '' },
+    '#kpiGrid': { innerHTML: '' },
+    '#calcBalance': { value: '10000' },
+    '#calcRisk': { value: '1' },
+    '#calcEntry': { value: '100' },
+    '#calcStop': { value: '95' },
+    '#calcTarget': { value: '100' }, // target === entry
+    '#calcPointValue': { value: '1' },
+    '#calcQtyValue': { textContent: '' },
+    '#calcNotional': { textContent: '' },
+    '#calcRiskAmount': { textContent: '' },
+    '#calcLoss': { textContent: '' },
+    '#calcProfit': { textContent: '' },
+    '#calcRR': { textContent: '' },
+    '#calcError': { hidden: true, textContent: '' },
+    '#rrVisual': { hidden: true },
+    '#rrRisk': { style: { flexBasis: '' } },
+    '#rrReward': { style: { flexBasis: '' } },
+    '#rrRisk span': { textContent: '' },
+    '#rrReward span': { textContent: '' },
+    '#calcHint': { textContent: '', style: { display: '' } },
+    '#toasts': { appendChild: function () {} }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  sandbox.document.createElement = function () {
+    return {
+      className: '', innerHTML: '', textContent: '',
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      style: {}, setAttribute: function () {}, remove: function () {}
+    };
+  };
+  const s = TJ.store;
+  s.state.settings = Object.assign({}, s.state.settings, {
+    startBalance: 10000,
+    riskPercent: 1,
+    dailyLossLimit: 0,
+    timezone: 'Europe/Berlin'
+  });
+
+  // 1) Partial trade (exited 10 of 100): #previewRisk must show full risk ($500 / 5%, class 'neg'), not 0.5%!
+  TJ.app.state.tradeExits = [{ id: 'ex1', qty: '10', price: '110', date: '2026-10-25' }];
+  TJ.app.updateTradePreview();
+  assert.match(els['#previewRisk'].textContent, /500/);
+  assert.equal(els['#previewRisk'].className, 'neg');
+
+  // 2) riskPercent = 0 disables risk-limit violation coloring instead of falling back to 1%
+  s.state.settings.riskPercent = 0;
+  TJ.app.updateTradePreview();
+  assert.equal(els['#previewRisk'].className, 'neutral');
+
+  // 3) dailyLossLimit = 0 disables open-risk red highlight instead of falling back to 3%
+  s.state.trades = [
+    s.normalizeTrade({ id: 'open-1', date: '2026-10-25', symbol: 'BTC', side: 'long', entry: 100, stop: 95, qty: 100, exits: [] })
+  ];
+  TJ.app.renderKpis(s.metrics([], 10000), 10000);
+  assert.doesNotMatch(els['#kpiGrid'].innerHTML, /Открытый риск<\/span><strong class="kpi-value neg"/);
+
+  // 4) calcUpdate rejects target === entry with a clear error
+  TJ.app.calcUpdate();
+  assert.equal(els['#calcError'].hidden, false);
+  assert.match(els['#calcError'].textContent, /Тейк-профит/);
+
+  // 5) saveTrade preserves existing.timeUtc on autumn DST (first occurrence 00:30Z) when date/time unchanged
+  const dstTrade = s.normalizeTrade({
+    id: 'dst-edit-1',
+    date: '2026-10-25',
+    time: '02:30',
+    timeUtc: '2026-10-25T00:30:00.000Z', // CEST (first 02:30 occurrence)
+    symbol: 'BTCUSD',
+    side: 'long',
+    entry: 100,
+    qty: 1,
+    exits: []
+  }, { timeZone: 'Europe/Berlin' });
+  s.state.trades = [dstTrade];
+  TJ.app.state.editingTradeId = 'dst-edit-1';
+  TJ.app.state.tradeExits = [];
+  TJ.app.state.tradeEntries = [];
+  await TJ.app.saveTrade({ preventDefault: function () {} });
+  assert.equal(s.state.trades[0].timeUtc, '2026-10-25T00:30:00.000Z');
+});

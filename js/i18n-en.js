@@ -983,6 +983,7 @@ window.TJ_I18N_EN = {
   "тейк профит": "Take profit",
   "Тейк-профит": "Take profit",
   "Тейк-профит не может быть отрицательным.": "Take profit cannot be negative.",
+  "Тейк-профит не может совпадать с ценой входа.": "Take profit cannot equal the entry price.",
   "Текст будет сохранён как черновик. Скриншот слишком большой для черновика и не сохранится — сохраните сделку, чтобы не потерять изображение.": "Text will be saved as a draft. The screenshot is too large for the draft and will not be kept — save the trade to keep the image.",
   "Текущая серия": "Current streak",
   "Текущая сессия": "Current session",
