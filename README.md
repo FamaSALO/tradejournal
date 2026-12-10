@@ -53,7 +53,7 @@ src-tauri/src/lib.rs             Rust: window, files, backups, dialogs
 - **Thumbnails and pagination** — the screenshot is visible directly in the trade row, and the journal is split into pages while preserving filters and sorting.
 - **CSV import** — preview before adding, Russian and English headers, `;`, `,`, and tab separators, quotes, BOM, numbers and dates in various formats, partial exits in the `quantity@price|quantity@price` format, duplicate skipping, and import cancellation.
 - **ZIP import** — the **Import JSON / ZIP** button accepts both JSON and a TradeJournal ZIP export: the app extracts `journal.json` from the archive itself and shows the same preview. Compressed Deflate entries are unpacked with the built-in `DecompressionStream`; files are read from memory and are not written to disk under names from the archive.
-- **Calendar** — a profit heatmap by day with detailed statistics for the selected day.
+- **Calendar** — a profit heatmap by day with detailed statistics for the selected day, a subtle indicator on trading days without a journal note, and one-click **Note for this day** prefilled with the day's trade/P&L summary.
 - **Analytics** — R distribution, underwater drawdown chart, breakdown by instrument, setup, day of week, emotion, and trading session; setup, monthly, and tag tables; automatic insights; and a local printable **Period report** (HTML/PDF via browser print dialog).
 - **Time zone and trading sessions** — trade time is stored in UTC and displayed in the journal in the selected IANA time zone. Session boundaries and names are configurable in **Settings → Risk management**; sessions are calculated in the same time zone.
 - **Journal** — notes with mood, tags, and consistency statistics.

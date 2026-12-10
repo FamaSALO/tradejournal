@@ -1948,3 +1948,39 @@ test('IDEA-02: buildPeriodReportHtml builds printable HTML with KPIs, SVG equity
   assert.match(html, /&lt;img src=x onerror=1&gt;/);
   assert.doesNotMatch(html, /Out of range/);
 });
+
+test('IDEA-05: calendar highlights unreviewed trading days and day panel prefills day review note summary', function () {
+  const els = {
+    '#calTitle': { textContent: '' },
+    '#calWeekdays': { innerHTML: '' },
+    '#calSummary': { innerHTML: '' },
+    '#calGrid': { innerHTML: '' },
+    '#dayCard': { innerHTML: '' }
+  };
+  const { TJ } = loadApp(els);
+  const s = TJ.store;
+  s.state.trades = [
+    s.normalizeTrade({ id: 'c1', date: '2026-04-10', time: '10:00', symbol: 'BTCUSD', side: 'long', entry: 100, qty: 2, exits: [{ id: 'x1', qty: 2, price: 130, date: '2026-04-10' }] }),
+    s.normalizeTrade({ id: 'c2', date: '2026-04-11', time: '11:00', symbol: 'ETHUSD', side: 'short', entry: 200, qty: 1, exits: [{ id: 'x2', qty: 1, price: 220, date: '2026-04-11' }] })
+  ];
+  s.state.notes = [
+    { id: 'n1', date: '2026-04-11', mood: 'bad', title: 'Reviewed', text: 'Already reviewed', tags: [], createdAt: '2026-04-11T18:00:00Z' }
+  ];
+  TJ.app.state.calCursor = new Date(2026, 3, 1);
+  TJ.app.state.selectedDay = '2026-04-10';
+  TJ.app.renderCalendar();
+
+  // 2026-04-10 has trades but no note -> soft review indicator; 2026-04-11 has note -> cal-note-dot
+  assert.match(els['#calGrid'].innerHTML, /data-date="2026-04-10"[^>]*>[^]*?cal-review-dot/);
+  assert.match(els['#calGrid'].innerHTML, /data-date="2026-04-11"[^>]*>[^]*?cal-note-dot/);
+  assert.match(els['#dayCard'].innerHTML, /data-action="review-day" data-date="2026-04-10"/);
+  assert.match(els['#dayCard'].innerHTML, /Заметка за этот день/);
+
+  // Auto-summary preset contains date, PnL, trade list, and positive mood
+  const preset = TJ.app.buildDayReviewPreset('2026-04-10');
+  assert.equal(preset.date, '2026-04-10');
+  assert.equal(preset.mood, 'good');
+  assert.match(preset.text, /BTCUSD/);
+  assert.match(preset.text, /60/);
+  assert.ok(preset.tags.length > 0);
+});

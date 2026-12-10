@@ -1665,6 +1665,11 @@
       if (realizedCount > 0) titleParts.push(U.money(dayPnl, { sign: true }) + ' · ' + count + ' ' + pluralTrades(count));
       else if (count) titleParts.push(count + ' ' + pluralTrades(count) + ' (' + T('открыта') + ')');
       if (hasNote) titleParts.push(T('есть запись в журнале'));
+      else if (count > 0) titleParts.push(T('нет заметки за день'));
+
+      const reviewDot = !hasNote && count > 0
+        ? '<span class="cal-review-dot" title="' + U.escapeHtml(T('Нет заметки за этот день')) + '"></span>'
+        : '';
 
       html += '<button type="button" class="' + classes.join(' ') + '" data-date="' + iso + '"' +
         (style ? ' style="' + style + '"' : '') + ' title="' + U.escapeHtml(titleParts.join(' · ')) + '">' +
@@ -1672,7 +1677,7 @@
         (realizedCount > 0 ? '<span class="cal-pnl ' + toneClass(dayPnl) + '">' + U.escapeHtml(U.compactMoney(dayPnl, { sign: true })) + '</span>' : '') +
         (count || hasNote
           ? '<span class="cal-meta">' + (count ? count + ' ' + pluralTrades(count) : '') +
-            (hasNote ? '<span class="cal-note-dot" title="' + U.escapeHtml(T('Есть запись')) + '"></span>' : '') + '</span>'
+            (hasNote ? '<span class="cal-note-dot" title="' + U.escapeHtml(T('Есть запись')) + '"></span>' : reviewDot) + '</span>'
           : '') +
         '</button>';
     }
@@ -1748,8 +1753,58 @@
       tradesHtml + notesHtml +
       '<div class="day-actions">' +
       '<button type="button" class="btn btn-primary btn-sm" data-action="new-trade" data-date="' + day + '">' + T('+ Сделка') + '</button>' +
-      '<button type="button" class="btn btn-ghost btn-sm" data-action="new-note" data-date="' + day + '">' + T('Запись в журнал') + '</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-action="' + (dayTrades.length ? 'review-day' : 'new-note') + '" data-date="' + day + '">' + T('Заметка за этот день') + '</button>' +
       '</div>';
+  }
+
+  function buildDayReviewPreset(day) {
+    const targetDay = U.validDateISO(day) || todayInAccount();
+    const dayInfo = store.dayPnlMap(store.state.trades).get(targetDay) || { pnl: 0, count: 0, realizedCount: 0 };
+    const dayEventPnl = store.dayEventPnlMap(store.state.trades, targetDay);
+    const dayTrades = store.state.trades
+      .filter(function (trade) { return trade.date === targetDay || dayEventPnl.has(trade.id); })
+      .sort(function (a, b) { return (a.time || '').localeCompare(b.time || ''); });
+    const closedTrades = dayTrades.filter(function (trade) { return dayEventPnl.has(trade.id); });
+    const wins = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) > 0.004; }).length;
+    const losses = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) < -0.004; }).length;
+    const be = closedTrades.length - wins - losses;
+
+    const lines = [];
+    if (closedTrades.length) {
+      lines.push(
+        T('Итог дня: {pnl} · {count} {unit} ({w}W / {l}L{be})')
+          .replace('{pnl}', U.money(dayInfo.pnl, { sign: true }))
+          .replace('{count}', closedTrades.length)
+          .replace('{unit}', pluralTrades(closedTrades.length))
+          .replace('{w}', wins)
+          .replace('{l}', losses)
+          .replace('{be}', be ? ' / ' + be + 'BE' : '')
+      );
+    } else if (dayTrades.length) {
+      lines.push(T('Сделок за день: {count} (открытые)').replace('{count}', dayTrades.length));
+    }
+    if (dayTrades.length) {
+      dayTrades.slice(0, 8).forEach(function (trade) {
+        const sideLabel = trade.side === 'short' ? 'Short' : 'Long';
+        const hasEv = dayEventPnl.has(trade.id);
+        const resText = hasEv ? U.money(dayEventPnl.get(trade.id), { sign: true }) : T('открыта');
+        lines.push('• ' + trade.symbol + ' ' + sideLabel + ' — ' + resText + (trade.setup ? ' (' + trade.setup + ')' : ''));
+      });
+      if (dayTrades.length > 8) {
+        lines.push('… ' + T('ещё {count}').replace('{count}', dayTrades.length - 8));
+      }
+      lines.push('');
+    }
+    lines.push(T('Что сработало:'));
+    lines.push('');
+    lines.push(T('Что улучшить завтра:'));
+    return {
+      date: targetDay,
+      title: T('Разбор дня — {date}').replace('{date}', U.formatDate(targetDay, 'med')),
+      mood: closedTrades.length ? (dayInfo.pnl > 0.004 ? 'good' : (dayInfo.pnl < -0.004 ? 'bad' : 'neutral')) : 'neutral',
+      tags: [T('разбор-дня')],
+      text: lines.join('\n')
+    };
   }
 
   function changeMonth(delta) {
@@ -6343,15 +6398,15 @@
     });
   }
 
-  function openNoteModal(id, presetDate) {
+  function openNoteModal(id, presetDate, preset) {
     const note = id ? store.state.notes.find(function (n) { return n.id === id; }) : null;
     state.noteId = note ? note.id : null;
     $('#noteModalTitle').textContent = note ? T('Редактировать запись') : T('Новая запись');
-    $('#noteDate').value = note ? note.date : (presetDate || todayInAccount());
-    $('#noteTitle').value = note ? (note.title || '') : '';
-    $('#noteText').value = note ? note.text : '';
-    $('#noteTags').value = note ? note.tags.join(', ') : '';
-    setNoteMood(note ? note.mood : 'neutral');
+    $('#noteDate').value = note ? note.date : ((preset && preset.date) || presetDate || todayInAccount());
+    $('#noteTitle').value = note ? (note.title || '') : ((preset && preset.title) || '');
+    $('#noteText').value = note ? note.text : ((preset && preset.text) || '');
+    $('#noteTags').value = note ? note.tags.join(', ') : (preset && Array.isArray(preset.tags) ? preset.tags.join(', ') : '');
+    setNoteMood(note ? note.mood : ((preset && preset.mood) || 'neutral'));
     $('#noteError').hidden = true;
     $('#deleteNoteBtn').classList.toggle('hidden', !note);
     $('#saveNoteBtn').textContent = note ? 'Сохранить изменения' : 'Сохранить запись';
@@ -7157,6 +7212,7 @@
       const action = actionEl.dataset.action;
       if (action === 'new-trade') { openTradeModal(null, actionEl.dataset.date); return; }
       if (action === 'new-note') { openNoteModal(null, actionEl.dataset.date); return; }
+      if (action === 'review-day') { openNoteModal(null, actionEl.dataset.date, buildDayReviewPreset(actionEl.dataset.date)); return; }
       if (action === 'clear-journal-filters') { resetJournalFilters(); return; }
     }
 
@@ -7315,6 +7371,7 @@
     saveTrade: saveTrade,
     renderCalendar: renderCalendar,
     renderDayPanel: renderDayPanel,
+    buildDayReviewPreset: buildDayReviewPreset,
     renderJournal: renderJournal,
     getFilteredNotes: getFilteredNotes,
     resetJournalFilters: resetJournalFilters,

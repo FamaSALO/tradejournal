@@ -839,6 +839,7 @@ svg { display: block; }
 .cal-day.today .cal-num { color: var(--accent); font-weight: 700; }
 .cal-meta { margin-top: auto; display: flex; align-items: center; gap: 4px; font-size: 8.5px; color: var(--muted-2); }
 .cal-note-dot { width: 4px; height: 4px; border-radius: 50%; background: var(--violet); flex-shrink: 0; }
+.cal-review-dot { width: 5px; height: 5px; border-radius: 50%; border: 1.5px solid var(--amber); background: transparent; flex-shrink: 0; opacity: 0.85; }
 .cal-scale { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 8.5px; color: var(--muted-2); text-transform: uppercase; letter-spacing: 0.08em; }
 .cal-scale-bar { flex: 1; height: 4px; border-radius: 4px; background: linear-gradient(90deg, rgba(var(--neg-rgb), 0.5), var(--border), rgba(var(--pos-rgb), 0.5)); }
 
