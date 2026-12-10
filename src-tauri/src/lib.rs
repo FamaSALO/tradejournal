@@ -1412,22 +1412,43 @@ fn is_allowed_release_url(url: &str) -> bool {
     {
         return false;
     }
-    trimmed == format!("{GITHUB_RELEASES_BASE}/latest")
-        || (trimmed.starts_with(&format!("{GITHUB_RELEASES_BASE}/tag/"))
-            && trimmed.len() > format!("{GITHUB_RELEASES_BASE}/tag/").len())
+    if trimmed == format!("{GITHUB_RELEASES_BASE}/latest") {
+        return true;
+    }
+    let tag_prefix = format!("{GITHUB_RELEASES_BASE}/tag/");
+    let Some(tag) = trimmed.strip_prefix(&tag_prefix) else {
+        return false;
+    };
+    if tag.is_empty() || tag.contains('/') || tag.contains("..") {
+        return false;
+    }
+    let Some((major, minor, patch)) = parse_semver(tag) else {
+        return false;
+    };
+    trimmed == format!("{GITHUB_RELEASES_BASE}/tag/v{major}.{minor}.{patch}")
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn parse_semver(value: &str) -> Option<(u64, u64, u64)> {
     let clean = value.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    if clean.is_empty() || clean.contains(['-', '+']) {
+        return None;
+    }
+    let mut parts = clean.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
+    if [major_s, minor_s, patch_s]
+        .iter()
+        .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let major = major_s.parse::<u64>().ok()?;
+    let minor = minor_s.parse::<u64>().ok()?;
+    let patch = patch_s.parse::<u64>().ok()?;
     Some((major, minor, patch))
 }
 
@@ -1522,24 +1543,35 @@ async fn check_macos_update(current_version: String) -> Result<UpdateInfo, Strin
 }
 
 fn open_external_url(url: &str) -> Result<(), String> {
-    if !is_allowed_release_url(url) {
+    let trimmed = url.trim();
+    if !is_allowed_release_url(trimmed) {
         return Err(
             "Разрешены только ссылки на страницу релизов TradeJournal на GitHub.".to_string(),
         );
     }
 
     #[cfg(target_os = "windows")]
-    let result = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let result = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    };
 
     #[cfg(target_os = "macos")]
-    let result = Command::new("open").arg(url).spawn();
+    let result = Command::new("open").arg(trimmed).spawn();
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let result = Command::new("xdg-open").arg(url).spawn();
+    let result = Command::new("xdg-open").arg(trimmed).spawn();
 
-    result
-        .map(|_| ())
-        .map_err(|error| format!("Не удалось открыть страницу релиза: {error}"))
+    let mut child =
+        result.map_err(|error| format!("Не удалось открыть страницу релиза: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -1641,8 +1673,10 @@ async fn update_install(app: tauri::AppHandle) -> Result<OkResult, String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -1845,10 +1879,10 @@ mod tests {
         assert_eq!(corrupt_files.len(), 1);
         assert!(corrupt_files[0].ends_with("-corrupt.json"));
 
-        let health = collect_storage_health(&store.state).unwrap();
+        let health = collect_storage_health(&store.state, &[]).unwrap();
         assert_eq!(health.backups_count, 0);
         assert!(health.warnings.is_empty());
-        let cleanup = cleanup_unused_screenshots(&store.state, vec![]).unwrap();
+        let cleanup = cleanup_unused_screenshots(&store.state, vec![], &[]).unwrap();
         assert_eq!(cleanup.deleted_count, 0);
     }
 
@@ -2131,6 +2165,21 @@ mod tests {
         ));
         assert!(!is_allowed_release_url(
             "http://github.com/FamaSALO/tradejournal/releases/latest"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/FamaSALO/tradejournal/releases/tag/../../../../evil/repo/releases/latest"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/FamaSALO/tradejournal/releases/tag/v2.6.3/../../x"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/FamaSALO/tradejournal/releases/tag/.."
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/FamaSALO/tradejournal/releases/tag/2.6.3"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/FamaSALO/tradejournal/releases/tag/v2.7.0-rc.1"
         ));
     }
 }
