@@ -2036,3 +2036,89 @@ test('IDEA-07: buildPeriodComparison computes previous period deltas for winRate
   assert.match(els['#analyticsCompareCard'].innerHTML, /Breakout/);
   assert.match(els['#analyticsCompareCard'].innerHTML, /\+50/);
 });
+
+test('IDEA-08: encrypted JSON and ZIP exports decrypt and trigger import confirmation pipeline', async function () {
+  let confirmTitle = '';
+  let confirmText = '';
+  let downloadedJson = null;
+  let downloadedZipBytes = null;
+  const toasts = { appendChild: function () {} };
+  const els = {
+    '#toasts': toasts,
+    '#confirmModal': { hidden: true },
+    '#confirmTitle': { set textContent(v) { confirmTitle = v; } },
+    '#confirmText': { set textContent(v) { confirmText = v; } },
+    '#confirmOk': { textContent: '', className: '' },
+    '#confirmCancel': { focus: function () {} },
+    '#backupMetaText': { textContent: '' }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  sandbox.document.createElement = function () {
+    return {
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      style: {},
+      setAttribute: function () {},
+      appendChild: function () {},
+      querySelector: function () { return null; },
+      addEventListener: function () {},
+      remove: function () {}
+    };
+  };
+  sandbox.document.getElementById = function (id) {
+    return els['#' + id] || null;
+  };
+  sandbox.document.body = {
+    classList: { add: function () {}, remove: function () {}, toggle: function () {}, contains: function () { return false; } },
+    appendChild: function () {}
+  };
+  els['#confirmModal'].querySelector = function () { return null; };
+  els['#confirmModal'].querySelectorAll = function () { return []; };
+  sandbox.document.querySelectorAll = function () { return []; };
+  TJ.utils.download = async function (name, content) {
+    downloadedJson = { name: name, content: content };
+    return { ok: true, canceled: false };
+  };
+  TJ.utils.downloadBytes = async function (name, bytes) {
+    downloadedZipBytes = { name: name, bytes: bytes };
+    return { ok: true, canceled: false };
+  };
+  TJ.store.state.trades = [
+    TJ.store.normalizeTrade({ id: 'enc1', date: '2026-04-02', symbol: 'XAUUSD', side: 'long', entry: 2300, qty: 2 })
+  ];
+
+  // Encrypted JSON export -> importEncryptedEnvelope
+  await TJ.app.exportJSON({ encrypt: true, password: 'VaultPassword#1' });
+  assert.ok(downloadedJson, 'expected encrypted JSON download');
+  assert.match(downloadedJson.name, /encrypted.*\.json$/);
+  assert.equal(downloadedJson.content.includes('XAUUSD'), false);
+  const jsonEnv = JSON.parse(downloadedJson.content);
+  assert.equal(TJ.crypto.isEncryptedBackup(jsonEnv), true);
+  assert.equal(jsonEnv.payloadType, 'json');
+
+  const okJson = await TJ.app.importEncryptedEnvelope(jsonEnv, 'VaultPassword#1');
+  assert.equal(okJson, true);
+  assert.equal(confirmTitle, 'Импортировать данные?');
+  assert.match(confirmText, /сделок 1/);
+  TJ.app.resolveConfirm(false);
+
+  // Encrypted ZIP export -> importEncryptedEnvelope
+  confirmTitle = '';
+  confirmText = '';
+  await TJ.app.exportZIP({ encrypt: true, password: 'VaultPassword#2' });
+  assert.ok(downloadedZipBytes, 'expected encrypted ZIP download');
+  assert.match(downloadedZipBytes.name, /encrypted.*\.json$/);
+  const zipEnvText = new TextDecoder('utf-8').decode(downloadedZipBytes.bytes);
+  assert.equal(zipEnvText.includes('XAUUSD'), false);
+  const zipEnv = JSON.parse(zipEnvText);
+  assert.equal(TJ.crypto.isEncryptedBackup(zipEnv), true);
+  assert.equal(zipEnv.payloadType, 'zip');
+
+  const okZip = await TJ.app.importEncryptedEnvelope(zipEnv, 'VaultPassword#2');
+  assert.equal(okZip, true);
+  assert.equal(confirmTitle, 'Импортировать данные?');
+  assert.match(confirmText, /сделок 1/);
+  TJ.app.resolveConfirm(false);
+});

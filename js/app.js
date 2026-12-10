@@ -84,6 +84,8 @@
     profileAvatarDraft: '',
     accountModalMode: 'create',
     confirmResolver: null,
+    backupPasswordResolver: null,
+    backupPasswordMode: 'encrypt',
     focusStack: [],
     storageHealthData: null,
     storageHealthScanning: false,
@@ -4199,18 +4201,45 @@
     });
   }
 
-  async function exportJSON() {
+  function isBackupEncryptionEnabled() {
+    const toggle = $('#encryptBackupToggle');
+    return Boolean(toggle && toggle.checked);
+  }
+
+  async function exportJSON(options) {
+    options = options || {};
     try {
+      const encrypt = options.encrypt === true || (options.encrypt !== false && isBackupEncryptionEnabled());
+      let password = typeof options.password === 'string' ? options.password : null;
+      if (encrypt) {
+        if (!NS.crypto || !NS.crypto.isSupported()) {
+          toast('Шифрование недоступно в этом браузере (нет Web Crypto API).', 'error');
+          return;
+        }
+        if (!password) {
+          password = await askBackupPassword({ mode: 'encrypt', kind: 'JSON' });
+          if (!password) return;
+        }
+      }
       const snapshot = await store.exportSnapshot();
       const payload = Object.assign({}, snapshot, {
         app: 'TradeJournal',
         appVersion: APP_VERSION,
         exportedAt: new Date().toISOString()
       });
-      const result = await U.download('tradejournal-' + U.todayISO() + '.json', JSON.stringify(payload, null, 2), 'application/json');
+      let fileName = 'tradejournal-' + U.todayISO() + '.json';
+      let content = '';
+      if (encrypt) {
+        const envelope = await NS.crypto.encryptJson(payload, password, { exportedAt: payload.exportedAt });
+        fileName = 'tradejournal-encrypted-' + U.todayISO() + '.json';
+        content = JSON.stringify(envelope);
+      } else {
+        content = JSON.stringify(payload, null, 2);
+      }
+      const result = await U.download(fileName, content, 'application/json');
       if (!result || result.canceled || !result.ok) return;
       markBackupExported();
-      toast('Резервная копия скачана');
+      toast(encrypt ? 'Зашифрованная резервная копия скачана' : 'Резервная копия скачана');
     } catch (err) {
       toast(T('Не удалось подготовить экспорт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
     }
@@ -4310,8 +4339,21 @@
     toast('Таблица сделок скачана в CSV');
   }
 
-  async function exportZIP() {
+  async function exportZIP(options) {
+    options = options || {};
     try {
+      const encrypt = options.encrypt === true || (options.encrypt !== false && isBackupEncryptionEnabled());
+      let password = typeof options.password === 'string' ? options.password : null;
+      if (encrypt) {
+        if (!NS.crypto || !NS.crypto.isSupported()) {
+          toast('Шифрование недоступно в этом браузере (нет Web Crypto API).', 'error');
+          return;
+        }
+        if (!password) {
+          password = await askBackupPassword({ mode: 'encrypt', kind: 'ZIP' });
+          if (!password) return;
+        }
+      }
       const snapshot = await store.exportSnapshot();
       const exportedAt = new Date().toISOString();
       const payload = Object.assign({}, snapshot, {
@@ -4352,10 +4394,17 @@
       const archive = await NS.zip.packJournal(payload, [
         { name: 'README.txt', data: readme, date: new Date() }
       ]);
-      const result = await U.downloadBytes('tradejournal-backup-' + U.todayISO() + '.zip', archive, 'application/zip');
+      let result;
+      if (encrypt) {
+        const envelope = await NS.crypto.encryptBytes(archive, password, { payloadType: 'zip', exportedAt: exportedAt });
+        const encoded = new TextEncoder().encode(JSON.stringify(envelope));
+        result = await U.downloadBytes('tradejournal-backup-encrypted-' + U.todayISO() + '.json', encoded, 'application/json');
+      } else {
+        result = await U.downloadBytes('tradejournal-backup-' + U.todayISO() + '.zip', archive, 'application/zip');
+      }
       if (!result || result.canceled || !result.ok) return;
       markBackupExported();
-      toast('ZIP-архив со скриншотами скачан');
+      toast(encrypt ? 'Зашифрованный ZIP-архив скачан' : 'ZIP-архив со скриншотами скачан');
     } catch (err) {
       toast(T('Не удалось подготовить ZIP-архив: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
     }
@@ -4540,6 +4589,10 @@
         toast('Не удалось прочитать файл: это не корректный JSON.', 'error');
         return;
       }
+      if (NS.crypto && NS.crypto.isEncryptedBackup(data)) {
+        importEncryptedEnvelope(data);
+        return;
+      }
       try {
         importJSONData(data);
       } catch (err) {
@@ -4550,12 +4603,52 @@
     reader.readAsText(file);
   }
 
+  async function importEncryptedEnvelope(envelope, presetPassword) {
+    if (!NS.crypto || !NS.crypto.isSupported()) {
+      toast('Шифрование недоступно в этом браузере (нет Web Crypto API).', 'error');
+      return false;
+    }
+    let lastError = '';
+    let firstAttempt = true;
+    while (true) {
+      let password;
+      if (firstAttempt && typeof presetPassword === 'string' && presetPassword.length) {
+        password = presetPassword;
+        firstAttempt = false;
+      } else {
+        password = await askBackupPassword({ mode: 'decrypt', error: lastError });
+        if (!password) return false;
+      }
+      try {
+        const decoded = await NS.crypto.decryptBytes(envelope, password);
+        if (decoded.payloadType === 'zip') {
+          await importZipArchive(decoded.bytes.buffer);
+          return true;
+        }
+        const text = new TextDecoder('utf-8').decode(decoded.bytes);
+        const parsed = JSON.parse(text);
+        importJSONData(parsed);
+        return true;
+      } catch (err) {
+        lastError = err && err.message ? err.message : T('Неверный пароль или повреждённый зашифрованный файл.');
+        if (typeof presetPassword === 'string' && presetPassword.length && !$('#backupPasswordModal')) {
+          toast(lastError, 'error', null, { skip: true });
+          return false;
+        }
+      }
+    }
+  }
+
   async function importZipArchive(arrayBuffer) {
     let data;
     try {
       data = await NS.zip.readJournal(arrayBuffer);
     } catch (err) {
       toast(T('Не удалось открыть ZIP-архив: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+      return;
+    }
+    if (NS.crypto && NS.crypto.isEncryptedBackup(data)) {
+      await importEncryptedEnvelope(data);
       return;
     }
     try {
@@ -6823,6 +6916,19 @@
       state.confirmResolver = null;
       resolve(false);
     }
+    if (id === 'backupPasswordModal') {
+      if ($('#backupPasswordInput')) $('#backupPasswordInput').value = '';
+      if ($('#backupPasswordConfirm')) $('#backupPasswordConfirm').value = '';
+      if ($('#backupPasswordError')) {
+        $('#backupPasswordError').hidden = true;
+        $('#backupPasswordError').textContent = '';
+      }
+      if (state.backupPasswordResolver) {
+        const resolve = state.backupPasswordResolver;
+        state.backupPasswordResolver = null;
+        resolve(null);
+      }
+    }
     syncModalClass();
     let entry = null;
     for (let i = state.focusStack.length - 1; i >= 0; i--) {
@@ -6861,6 +6967,78 @@
     state.confirmResolver = null;
     closeModal('confirmModal');
     if (resolve) resolve(value);
+  }
+
+  function askBackupPassword(options) {
+    options = options || {};
+    const mode = options.mode === 'decrypt' ? 'decrypt' : 'encrypt';
+    return new Promise(function (resolve) {
+      if (state.backupPasswordResolver) {
+        const previous = state.backupPasswordResolver;
+        state.backupPasswordResolver = null;
+        previous(null);
+      }
+      state.backupPasswordResolver = resolve;
+      state.backupPasswordMode = mode;
+      if ($('#backupPasswordTitle')) {
+        $('#backupPasswordTitle').textContent = mode === 'decrypt'
+          ? T('Расшифровка резервной копии')
+          : T('Пароль для шифрования');
+      }
+      if ($('#backupPasswordHint')) {
+        $('#backupPasswordHint').textContent = mode === 'decrypt'
+          ? T('Введите пароль, заданный при экспорте. Расшифровка выполняется локально.')
+          : T('Пароль нигде не сохраняется — при его утере расшифровать копию будет невозможно.');
+      }
+      if ($('#backupPasswordOk')) {
+        $('#backupPasswordOk').textContent = mode === 'decrypt' ? T('Расшифровать') : T('Зашифровать');
+      }
+      if ($('#backupPasswordInput')) {
+        $('#backupPasswordInput').value = '';
+        $('#backupPasswordInput').autocomplete = mode === 'decrypt' ? 'current-password' : 'new-password';
+        $('#backupPasswordInput').placeholder = mode === 'decrypt' ? T('Введите пароль') : T('Минимум 6 символов');
+      }
+      if ($('#backupPasswordConfirm')) $('#backupPasswordConfirm').value = '';
+      if ($('#backupPasswordConfirmWrap')) $('#backupPasswordConfirmWrap').hidden = mode === 'decrypt';
+      if ($('#backupPasswordError')) {
+        const errText = options.error ? String(options.error) : '';
+        $('#backupPasswordError').hidden = !errText;
+        $('#backupPasswordError').textContent = errText;
+      }
+      openModal('backupPasswordModal', '#backupPasswordInput');
+    });
+  }
+
+  function resolveBackupPassword(value) {
+    const resolve = state.backupPasswordResolver;
+    state.backupPasswordResolver = null;
+    closeModal('backupPasswordModal');
+    if (resolve) resolve(value);
+  }
+
+  function submitBackupPassword(event) {
+    event.preventDefault();
+    const input = $('#backupPasswordInput');
+    const confirmInput = $('#backupPasswordConfirm');
+    const errEl = $('#backupPasswordError');
+    const password = input ? String(input.value || '') : '';
+    const mode = state.backupPasswordMode;
+    let error = '';
+    if (!password.length) {
+      error = T('Введите пароль.');
+    } else if (mode === 'encrypt' && password.length < 6) {
+      error = T('Пароль должен содержать минимум 6 символов.');
+    } else if (mode === 'encrypt' && confirmInput && String(confirmInput.value || '') !== password) {
+      error = T('Пароли не совпадают.');
+    }
+    if (error) {
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = error;
+      }
+      return;
+    }
+    resolveBackupPassword(password);
   }
 
   /* ============================================================
@@ -7052,7 +7230,7 @@
     });
     $('#exportCsvBtn').addEventListener('click', exportCSV);
     $('#exportCsvBtn2').addEventListener('click', exportCSV);
-    $('#exportZipBtn').addEventListener('click', exportZIP);
+    $('#exportZipBtn').addEventListener('click', function () { exportZIP(); });
     $('#backupRemindLaterBtn').addEventListener('click', remindBackupLater);
     $('#importCsvBtn').addEventListener('click', function () { $('#importCsvFile').click(); });
     $('#importCsvBtn2').addEventListener('click', function () { $('#importCsvFile2').click(); });
@@ -7224,7 +7402,9 @@
     $('#renameAccountBtn').addEventListener('click', function () { openAccountModal('rename'); });
     $('#deleteAccountBtn').addEventListener('click', deleteActiveAccount);
     $('#accountForm').addEventListener('submit', saveAccount);
-    $('#exportJsonBtn').addEventListener('click', exportJSON);
+    $('#exportJsonBtn').addEventListener('click', function () { exportJSON(); });
+    if ($('#backupPasswordForm')) $('#backupPasswordForm').addEventListener('submit', submitBackupPassword);
+    if ($('#backupPasswordCancel')) $('#backupPasswordCancel').addEventListener('click', function () { resolveBackupPassword(null); });
     $('#importJsonBtn').addEventListener('click', function () { $('#importFile').click(); });
     $('#importFile').addEventListener('change', function (event) {
       const file = event.target.files && event.target.files[0];
@@ -7600,6 +7780,9 @@
     exportJSON: exportJSON,
     exportCSV: exportCSV,
     exportZIP: exportZIP,
+    importEncryptedEnvelope: importEncryptedEnvelope,
+    askBackupPassword: askBackupPassword,
+    resolveBackupPassword: resolveBackupPassword,
     saveTrade: saveTrade,
     renderCalendar: renderCalendar,
     renderDayPanel: renderDayPanel,

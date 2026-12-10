@@ -357,7 +357,7 @@ The journal is stored in the browser's IndexedDB (`tradejournal.journal`, with a
 - Data is tied to the browser and page address: `file://` and GitHub Pages use different storage.
 - Clearing site data deletes the journal and screenshots.
 - The browser requests persistent storage for IndexedDB to reduce the risk of automatic eviction. The actual size and quota are shown in **Settings → Storage usage**, which displays the `navigator.storage.estimate()` estimate.
-- For a backup, use **Settings → Export JSON**. Screenshots from IndexedDB are embedded in the export, so the file can be moved to another device; on import they are moved back to IndexedDB.
+- For a backup, use **Settings → Export JSON** or **Export ZIP**. Screenshots from IndexedDB are embedded in the export (or stored under `screenshots/` inside ZIP), so the file can be moved to another device; on import they are moved back to IndexedDB. You can optionally enable **Encrypt JSON / ZIP with a password (AES-256-GCM)** to encrypt the backup locally using the built-in Web Crypto API (`PBKDF2-SHA256` + `AES-256-GCM`); encrypted backups are detected and decrypted automatically during **Import JSON / ZIP**.
 - After exporting JSON or ZIP, the app remembers the export date in `tradejournal.meta`. If no backup has been made for more than 7 days, a reminder is shown once per session at startup; it can be postponed. The last export date is visible in settings.
 - If saved data is corrupted, the app does not overwrite it; it offers to download the original file and only then reset the journal.
 - Deleting trades and notes, importing, loading demo data, and clearing can be undone immediately after the action via a button in the notification. This is short-term insurance, not a replacement for a backup.
@@ -374,6 +374,7 @@ js/utils.js                 Formatting, reference data, date handling
 js/blobstore.js             IndexedDB journal & screenshots storage adapter
 js/store.js                 Storage, v4 data model, and metric calculations
 js/csv.js                   CSV parsing, delimiter detection, and import preview
+js/crypto.js                Local Web Crypto (PBKDF2 + AES-256-GCM) backup encryption
 js/zip.js                   ZIP archive creation without external libraries
 js/pwa.js                   Service worker registration and update banner
 js/desktop-bridge.js        Bridge between the UI and Tauri
