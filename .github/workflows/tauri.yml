@@ -26,36 +26,49 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Check release tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tag = '${{ github.ref_name }}'
-          if ($tag -ne "v$version") {
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $tag -ne "v$version") {
             throw "Tag $tag does not match package.json version v$version."
           }
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
           cache: npm
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-audit
+
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri -> target
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+      - name: Audit Rust dependencies
+        run: cargo audit --file src-tauri/Cargo.lock
 
       - name: Check versions
         run: npm run check:versions
@@ -79,18 +92,27 @@ jobs:
       - name: Run Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build TradeJournal
-        if: github.event_name != 'pull_request'
+      - name: Build TradeJournal (signed tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: npm run build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Build TradeJournal (unsigned branch verification)
+        if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP 'tauri-unsigned.json'
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $cfg -Encoding utf8
+          npm run tauri build -- --config $cfg
 
       - name: Collect artifacts
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $isTag = $env:GITHUB_REF -like 'refs/tags/v*'
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           $exe = Get-ChildItem src-tauri/target/release -File -Filter *.exe |
             Where-Object { $_.BaseName -in @('TradeJournal', 'tradejournal') } |
@@ -102,50 +124,155 @@ jobs:
             Select-Object -First 1
           if (-not $setup) { throw 'TradeJournal NSIS installer was not produced.' }
           Copy-Item $setup.FullName artifacts/
-          $signaturePath = "$($setup.FullName).sig"
-          if (-not (Test-Path $signaturePath)) { throw 'Updater signature was not produced.' }
-          Copy-Item $signaturePath artifacts/
-          $signature = (Get-Content $signaturePath -Raw).Trim()
-          $latest = [ordered]@{
-            version = $version
-            notes = "TradeJournal $version"
-            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            platforms = [ordered]@{
-              'windows-x86_64' = [ordered]@{
-                signature = $signature
-                url = "https://github.com/FamaSALO/tradejournal/releases/download/v$version/$($setup.Name)"
+          if ($isTag) {
+            $signaturePath = "$($setup.FullName).sig"
+            if (-not (Test-Path $signaturePath)) { throw 'Updater signature was not produced.' }
+            Copy-Item $signaturePath artifacts/
+            $signature = (Get-Content $signaturePath -Raw).Trim()
+            $latest = [ordered]@{
+              version = $version
+              notes = "TradeJournal $version"
+              pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+              platforms = [ordered]@{
+                'windows-x86_64' = [ordered]@{
+                  signature = $signature
+                  url = "https://github.com/FamaSALO/tradejournal/releases/download/v$version/$($setup.Name)"
+                }
               }
             }
+            $latest | ConvertTo-Json -Depth 5 | Set-Content -Path artifacts/latest.json -Encoding utf8
           }
-          $latest | ConvertTo-Json -Depth 5 | Set-Content -Path artifacts/latest.json -Encoding utf8
           Get-ChildItem artifacts -File | Where-Object { $_.Extension -notin @('.txt', '.json', '.sig') } | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
             "$hash  $($_.Name)"
-          } | Set-Content artifacts/SHA256SUMS.txt
+          } | Set-Content -Path artifacts/SHA256SUMS.txt -Encoding ascii
           Get-ChildItem artifacts | Format-Table Name, Length
 
       - name: Upload artifacts
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: TradeJournal-${{ github.sha }}
+          name: TradeJournal-windows-${{ github.sha }}
           path: artifacts/
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS universal (release)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Check release tag matches package version
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [ "$tag" != "v$version" ]; then
+            echo "Tag $tag does not match package.json version v$version." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos-universal
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build web assets for Rust checks
+        run: npm run web:build
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build universal DMG
+        run: npm run tauri build -- --target universal-apple-darwin --config src-tauri/tauri.macos.conf.json --bundles dmg
+
+      - name: Collect macOS artifacts
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          mkdir -p artifacts-macos
+          dmg=$(find src-tauri/target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          if [ -z "$dmg" ]; then
+            echo "DMG was not produced." >&2
+            exit 1
+          fi
+          cp "$dmg" "artifacts-macos/TradeJournal_${version}_universal.dmg"
+          (cd artifacts-macos && shasum -a 256 "TradeJournal_${version}_universal.dmg" > SHA256SUMS.macos.txt)
+          ls -lh artifacts-macos
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TradeJournal-macos-${{ github.sha }}
+          path: artifacts-macos/
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: TradeJournal-${{ github.sha }}
+          name: TradeJournal-windows-${{ github.sha }}
           path: artifacts
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: TradeJournal-macos-${{ github.sha }}
+          path: artifacts-macos
+
+      - name: Merge and verify release artifacts
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag format: ${tag}"
+            exit 1
+          fi
+          cp artifacts-macos/*.dmg artifacts/
+          tr -d '\r' < artifacts/SHA256SUMS.txt > artifacts/SHA256SUMS.merged.txt
+          cat artifacts-macos/SHA256SUMS.macos.txt >> artifacts/SHA256SUMS.merged.txt
+          mv artifacts/SHA256SUMS.merged.txt artifacts/SHA256SUMS.txt
+
+          (cd artifacts && sha256sum -c SHA256SUMS.txt)
+
+          latest_version=$(node -e "const j = JSON.parse(require('fs').readFileSync('artifacts/latest.json', 'utf8')); process.stdout.write(String(j.version || ''));")
+          if [ "v${latest_version}" != "${tag}" ]; then
+            echo "::error::latest.json version v${latest_version} does not match tag ${tag}."
+            exit 1
+          fi
 
       - name: Check that no release exists for the tag
         env:
@@ -153,10 +280,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          existing=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
-            --jq ".[] | select(.tagName == \"${GITHUB_REF_NAME}\") | .isDraft")
-          if [ -n "$existing" ]; then
-            if [ "$existing" = "true" ]; then
+          if view_json=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft 2>/dev/null); then
+            is_draft=$(node -e "const d = JSON.parse(process.argv[1]); process.stdout.write(String(Boolean(d.isDraft)));" "$view_json")
+            if [ "$is_draft" = "true" ]; then
               echo "::error::Draft release ${GITHUB_REF_NAME} already exists. Remove it first: gh release delete ${GITHUB_REF_NAME} --yes"
             else
               echo "::error::Release ${GITHUB_REF_NAME} already exists; refusing to overwrite."

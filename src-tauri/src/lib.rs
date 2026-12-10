@@ -4,9 +4,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
+use std::io::Read;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1508,34 +1512,75 @@ fn parse_latest_manifest_for_current(
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+fn read_limited_utf8<R: Read>(reader: R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("Не удалось прочитать ответ сервера обновлений: {error}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "Ответ сервера обновлений слишком большой (лимит {max_bytes} байт)."
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "Ответ сервера обновлений не является UTF-8.".to_string())
+}
+
 #[cfg(target_os = "macos")]
 async fn check_macos_update(current_version: String) -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let output = Command::new("/usr/bin/curl")
+        let mut child = Command::new("/usr/bin/curl")
             .args([
                 "--proto",
                 "=https",
                 "--proto-redir",
                 "=https",
                 "--tlsv1.2",
+                "--max-redirs",
+                "5",
                 "-fsSL",
                 "--max-time",
                 "10",
                 MACOS_LATEST_MANIFEST_URL,
             ])
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|error| format!("Не удалось запустить проверку обновлений: {error}"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.trim();
-            return Err(if detail.is_empty() {
-                format!("Сервер обновлений вернул код {}", output.status)
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Не удалось открыть поток ответа проверки обновлений.".to_string())?;
+        let stderr = child.stderr.take();
+        let body_result = read_limited_utf8(stdout, MAX_MANIFEST_BYTES);
+        let stderr_text = stderr
+            .map(|err_pipe| {
+                let mut err_buf = Vec::new();
+                let _ = err_pipe.take(4096).read_to_end(&mut err_buf);
+                String::from_utf8_lossy(&err_buf).trim().to_string()
+            })
+            .unwrap_or_default();
+
+        if body_result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child
+            .wait()
+            .map_err(|error| format!("Не удалось завершить проверку обновлений: {error}"))?;
+
+        if !status.success() {
+            return Err(if stderr_text.is_empty() {
+                format!("Сервер обновлений вернул код {status}")
             } else {
-                format!("Не удалось проверить обновления: {detail}")
+                format!("Не удалось проверить обновления: {stderr_text}")
             });
         }
-        let body = String::from_utf8(output.stdout)
-            .map_err(|_| "Ответ сервера обновлений не является UTF-8.".to_string())?;
+        let body = body_result?;
         parse_latest_manifest_for_current(&body, &current_version)
     })
     .await
@@ -2146,6 +2191,20 @@ mod tests {
         let older = parse_latest_manifest_for_current(r#"{"version":"2.6.0"}"#, "2.6.1").unwrap();
         assert!(!older.available);
         assert!(parse_latest_manifest_for_current(r#"{"version":"not-semver"}"#, "2.6.1").is_err());
+        assert_eq!(parse_semver("2.7.0-rc.1"), None);
+        assert_eq!(parse_semver("2.7.0-alpha.1"), None);
+        assert_eq!(parse_semver("2.7.0+build.5"), None);
+        assert!(parse_latest_manifest_for_current(r#"{"version":"2.7.0-rc.1"}"#, "2.6.3").is_err());
+
+        let exact_limit = "a".repeat(MAX_MANIFEST_BYTES);
+        assert_eq!(
+            read_limited_utf8(exact_limit.as_bytes(), MAX_MANIFEST_BYTES)
+                .unwrap()
+                .len(),
+            MAX_MANIFEST_BYTES
+        );
+        let over_limit = "a".repeat(MAX_MANIFEST_BYTES + 1);
+        assert!(read_limited_utf8(over_limit.as_bytes(), MAX_MANIFEST_BYTES).is_err());
     }
 
     #[test]
