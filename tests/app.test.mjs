@@ -1402,3 +1402,97 @@ test('exportCSV preserves micro-qty/multiplier, empty emotion, and neutralizes f
   assert.equal(byQty[1].qty, 0.01566);
   assert.equal(byQty[1].emotion, '');
 });
+
+test('dateMode consistency: partial status preserved, entry charts stay in window, weekday insights match breakdown, exit month table splits partials (FIX-10)', function () {
+  const els = {
+    '#drawdownChip': { textContent: '', className: '' },
+    '#insights': { innerHTML: '' },
+    '#analyticsKpis': { innerHTML: '' },
+    '#rHistogram': { innerHTML: '' },
+    '#sideBreakdown': { innerHTML: '' },
+    '#symbolBreakdown': { innerHTML: '' },
+    '#setupBreakdown': { innerHTML: '' },
+    '#weekdayBreakdown': { innerHTML: '' },
+    '#emotionBreakdown': { innerHTML: '' },
+    '#sessionBreakdown': { innerHTML: '' },
+    '#qualityBlock': { innerHTML: '' },
+    '#setupTableBody': { innerHTML: '' },
+    '#monthTableBody': { innerHTML: '' },
+    '#tagTableBody': { innerHTML: '' }
+  };
+  const { TJ } = loadApp(els);
+  const store = TJ.store;
+
+  // 1) Open partial trade split across March and April must stay status='partial' when projected for April
+  store.state.trades = [
+    store.normalizeTrade({
+      id: 'open-partial',
+      date: '2026-03-28',
+      symbol: 'BTCUSD',
+      side: 'long',
+      entry: 100,
+      qty: 10,
+      exits: [
+        { id: 'e1', qty: 3, price: 110, date: '2026-03-29' },
+        { id: 'e2', qty: 2, price: 120, date: '2026-04-05' }
+      ]
+    })
+  ];
+  TJ.app.state.dateMode = 'exit';
+  TJ.app.state.period = 'custom';
+  TJ.app.state.periodFrom = '2026-04-01';
+  TJ.app.state.periodTo = '2026-04-30';
+  const aprExit = TJ.app.buildPeriodMetrics();
+  assert.equal(aprExit.filtered.length, 1);
+  assert.equal(store.tradeStatus(aprExit.filtered[0]), 'partial');
+  assert.equal(aprExit.m.partials, 1);
+
+  // 2) In exit mode with period='all', renderMonthTable splits partial exits into both March (+30) and April (+40)
+  TJ.app.state.period = 'all';
+  TJ.app.renderAnalytics();
+  assert.match(els['#monthTableBody'].innerHTML, /30[,.]00/);
+  assert.match(els['#monthTableBody'].innerHTML, /40[,.]00/);
+
+  // 3) In entry mode for April: trade entered 2026-04-30 and exited 2026-05-05 stays inside April on charts
+  store.state.trades = [
+    // Two Monday entries that exit on Wednesday with losses (-20 each) and two Tuesday entries that exit on Monday with wins (+30 each)
+    store.normalizeTrade({
+      id: 'mon-1', date: '2026-04-06', symbol: 'EURUSD', side: 'long', entry: 100, qty: 1,
+      exits: [{ id: 'x1', qty: 1, price: 80, date: '2026-04-08' }]
+    }),
+    store.normalizeTrade({
+      id: 'mon-2', date: '2026-04-13', symbol: 'EURUSD', side: 'long', entry: 100, qty: 1,
+      exits: [{ id: 'x2', qty: 1, price: 80, date: '2026-04-15' }]
+    }),
+    store.normalizeTrade({
+      id: 'tue-1', date: '2026-04-07', symbol: 'GBPUSD', side: 'long', entry: 100, qty: 1,
+      exits: [{ id: 'x3', qty: 1, price: 130, date: '2026-04-13' }]
+    }),
+    store.normalizeTrade({
+      id: 'tue-2', date: '2026-04-14', symbol: 'GBPUSD', side: 'long', entry: 100, qty: 1,
+      exits: [{ id: 'x4', qty: 1, price: 130, date: '2026-04-20' }]
+    }),
+    store.normalizeTrade({
+      id: 'apr-30', date: '2026-04-30', symbol: 'GBPUSD', side: 'long', entry: 100, qty: 1,
+      exits: [{ id: 'x5', qty: 1, price: 130, date: '2026-05-05' }]
+    })
+  ];
+  TJ.app.state.dateMode = 'entry';
+  TJ.app.state.period = 'custom';
+  TJ.app.state.periodFrom = '2026-04-01';
+  TJ.app.state.periodTo = '2026-04-30';
+  const aprEntry = TJ.app.buildPeriodMetrics();
+
+  // Insights in entry mode must report Monday (Пн) as weakest weekday (matching #weekdayBreakdown), NOT Wednesday (Ср)
+  const insights = TJ.app.buildInsights(aprEntry.m);
+  const weak = insights.find(function (i) { return i.text.indexOf('Самый слабый день') !== -1; });
+  assert.ok(weak, 'expected weakest weekday insight');
+  assert.match(weak.text, /<b>Пн<\/b>/);
+
+  // Charts in entry mode must plot the Apr 30 trade on 2026-04-30, never spilling onto 2026-05-05
+  const eqPts = TJ.app.buildEquityPoints(aprEntry.filtered, aprEntry.base);
+  const dailyPts = TJ.app.dailySeries(aprEntry.filtered, 30);
+  assert.equal(eqPts.some(function (p) { return p.label === '2026-05-05'; }), false);
+  assert.equal(dailyPts.some(function (p) { return p.label === '2026-05-05'; }), false);
+  assert.equal(dailyPts.some(function (p) { return p.label === '2026-04-30'; }), true);
+});

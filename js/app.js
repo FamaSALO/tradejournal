@@ -676,12 +676,14 @@
         ? Object.assign({}, trade, { date: latestExitDate })
         : trade;
     }
+    const origRemaining = store.remainingQty(trade);
+    const isOrigPartial = origRemaining !== null && origRemaining > store.QTY_EPSILON;
     return Object.assign({}, trade, {
       date: latestExitDate || trade.date,
       exit: null,
       exits: matchingExits,
       fees: matchingExits.reduce(function (s, ex) { return s + Math.max(0, U.parseNum(ex.fees) || 0); }, 0),
-      qty: qtySum > 0 ? qtySum : trade.qty
+      qty: isOrigPartial ? trade.qty : (qtySum > 0 ? qtySum : trade.qty)
     });
   }
 
@@ -915,14 +917,27 @@
   function buildEquityPoints(closedAsc, base) {
     let balance = base;
     const points = [{ label: T('Старт'), value: balance, meta: T('Начало периода') }];
-    store.pnlEventRows(closedAsc).forEach(function (event) {
-      balance += event.pnl;
-      points.push({
-        label: event.date,
-        value: balance,
-        meta: (event.trade ? event.trade.symbol : '') + ' · ' + U.money(event.pnl, { sign: true })
+    if (state.dateMode === 'entry') {
+      store.sortTrades(closedAsc, 'asc').forEach(function (trade) {
+        const pnl = store.tradePnl(trade);
+        if (pnl === null) return;
+        balance += pnl;
+        points.push({
+          label: trade.date || '',
+          value: balance,
+          meta: (trade.symbol || '') + ' · ' + U.money(pnl, { sign: true })
+        });
       });
-    });
+    } else {
+      store.pnlEventRows(closedAsc).forEach(function (event) {
+        balance += event.pnl;
+        points.push({
+          label: event.date,
+          value: balance,
+          meta: (event.trade ? event.trade.symbol : '') + ' · ' + U.money(event.pnl, { sign: true })
+        });
+      });
+    }
 
     if (points.length > 260) {
       const byDay = new Map();
@@ -934,15 +949,27 @@
 
   function dailySeries(trades, limit) {
     const map = new Map();
-    (trades || []).forEach(function (trade) {
-      store.tradePnlEvents(trade).forEach(function (event) {
-        if (!event.date) return;
-        let item = map.get(event.date);
-        if (!item) { item = { value: 0, count: 0, trades: new Set() }; map.set(event.date, item); }
-        item.value += event.pnl;
+    if (state.dateMode === 'entry') {
+      (trades || []).forEach(function (trade) {
+        if (!trade || !trade.date) return;
+        const pnl = store.tradePnl(trade);
+        if (pnl === null) return;
+        let item = map.get(trade.date);
+        if (!item) { item = { value: 0, count: 0, trades: new Set() }; map.set(trade.date, item); }
+        item.value += pnl;
         if (!item.trades.has(trade.id)) { item.trades.add(trade.id); item.count++; }
       });
-    });
+    } else {
+      (trades || []).forEach(function (trade) {
+        store.tradePnlEvents(trade).forEach(function (event) {
+          if (!event.date) return;
+          let item = map.get(event.date);
+          if (!item) { item = { value: 0, count: 0, trades: new Set() }; map.set(event.date, item); }
+          item.value += event.pnl;
+          if (!item.trades.has(trade.id)) { item.trades.add(trade.id); item.count++; }
+        });
+      });
+    }
     const list = Array.from(map.entries()).map(function (entry) {
       return {
         label: entry[0],
@@ -951,6 +978,55 @@
       };
     }).sort(function (a, b) { return a.label.localeCompare(b.label); });
     return limit ? list.slice(-limit) : list;
+  }
+
+  function groupByDateAxis(rows, keyFromDate) {
+    if (state.dateMode !== 'exit') {
+      return store.groupRows(rows, function (t) { return keyFromDate(t.date); });
+    }
+    const bucketTradePnl = new Map();
+    rows.forEach(function (row) {
+      const trade = row && row.trade ? row.trade : row;
+      if (!trade) return;
+      store.tradePnlEvents(trade).forEach(function (event) {
+        const d = event.date || trade.date || '';
+        const rawKey = keyFromDate(d);
+        if (rawKey === null || rawKey === undefined || rawKey === '') return;
+        const key = String(rawKey);
+        let bucket = bucketTradePnl.get(key);
+        if (!bucket) { bucket = new Map(); bucketTradePnl.set(key, bucket); }
+        let entry = bucket.get(trade.id);
+        if (!entry) { entry = { pnl: 0, r: row.r !== undefined ? row.r : null }; bucket.set(trade.id, entry); }
+        entry.pnl += event.pnl;
+      });
+    });
+    const out = [];
+    bucketTradePnl.forEach(function (tradeMap, key) {
+      let count = 0, pnl = 0, wins = 0, losses = 0, be = 0, grossProfit = 0, grossLoss = 0, rSum = 0, rCount = 0;
+      tradeMap.forEach(function (item) {
+        count++;
+        pnl += item.pnl;
+        if (item.pnl > 0.004) { wins++; grossProfit += item.pnl; }
+        else if (item.pnl < -0.004) { losses++; grossLoss += item.pnl; }
+        else be++;
+        if (item.r !== null) { rSum += item.r; rCount++; }
+      });
+      out.push({
+        key: key,
+        count: count,
+        pnl: pnl,
+        wins: wins,
+        losses: losses,
+        be: be,
+        winRate: count ? (wins / count) * 100 : 0,
+        avgR: rCount ? rSum / rCount : 0,
+        rCount: rCount,
+        grossProfit: grossProfit,
+        grossLoss: grossLoss,
+        profitFactor: grossLoss < -0.0001 ? grossProfit / Math.abs(grossLoss) : (grossProfit > 0.0001 ? Infinity : 0)
+      });
+    });
+    return out;
   }
 
   function disciplineSnapshot() {
@@ -1622,7 +1698,7 @@
     const rows = m.rows;
     const hasR = m.rCount > 0;
 
-    const ddSeries = store.drawdownSeries(data.filtered, data.base);
+    const ddSeries = store.drawdownSeries(data.filtered, data.base, { byEntry: state.dateMode === 'entry' });
     lastAnalyticsDrawdown = ddSeries;
     if (NS.charts && $('#drawdownChart')) {
       NS.charts.drawdown($('#drawdownChart'), ddSeries.points, { emptyText: T('Нет данных о просадках за период') });
@@ -1707,7 +1783,9 @@
       empty: 'Сетапы не указаны'
     });
 
-    const weekdayGroups = store.groupRows(rows, function (t) { return String(U.weekdayIndex(t.date)); });
+    const weekdayGroups = groupByDateAxis(rows, function (d) {
+      return U.validDateISO(d) ? String(U.weekdayIndex(d)) : '';
+    });
     const weekdayMap = {};
     weekdayGroups.forEach(function (group) { weekdayMap[group.key] = group; });
     const weekdays = NS.WEEKDAY_LABELS.map(function (label, index) {
@@ -1776,21 +1854,10 @@
       }
     }
 
-    const weekdayMap = new Map();
-    rows.forEach(function (row) {
-      const trade = row && row.trade ? row.trade : row;
-      if (!trade) return;
-      store.tradePnlEvents(trade).forEach(function (event) {
-        if (!event.date || !U.validDateISO(event.date)) return;
-        const key = String(U.weekdayIndex(event.date));
-        let group = weekdayMap.get(key);
-        if (!group) { group = { key: key, count: 0, pnl: 0, trades: new Set() }; weekdayMap.set(key, group); }
-        group.pnl += event.pnl;
-        if (!group.trades.has(trade.id)) { group.trades.add(trade.id); group.count++; }
-      });
-    });
-    const weekdayGroups = Array.from(weekdayMap.values())
-      .filter(function (group) { return group.count >= 2; })
+    const weekdayGroups = groupByDateAxis(rows, function (d) {
+      return U.validDateISO(d) ? String(U.weekdayIndex(d)) : '';
+    })
+      .filter(function (group) { return group.key !== '—' && group.count >= 2; })
       .sort(function (a, b) { return a.pnl - b.pnl; });
     if (weekdayGroups.length > 1) {
       const worstDay = weekdayGroups[0];
@@ -2018,7 +2085,7 @@
   }
 
   function renderMonthTable(rows) {
-    const groups = store.groupRows(rows, function (t) { return (t.date || '').slice(0, 7) || '__EMPTY__'; })
+    const groups = groupByDateAxis(rows, function (d) { return (d || '').slice(0, 7) || '__EMPTY__'; })
       .sort(function (a, b) { return b.key.localeCompare(a.key); });
     renderStatsTable($('#monthTableBody'), groups, 'Нет данных за период', {
       emptyKeyLabel: 'Без даты',
@@ -6875,6 +6942,8 @@
     renderAnalytics: renderAnalytics,
     fillTimezoneOptions: fillTimezoneOptions,
     buildPeriodMetrics: buildPeriodMetrics,
+    buildEquityPoints: buildEquityPoints,
+    dailySeries: dailySeries,
     renderKpis: renderKpis,
     renderQuality: renderQuality,
     tradeRowHtml: tradeRowHtml,

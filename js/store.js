@@ -108,6 +108,7 @@
         if (!account) return;
         account.settings = normalizeSettings(value);
         retimeAccountTrades(account);
+        invalidateCache();
       }
     },
     trades: {
@@ -569,10 +570,25 @@
     const timeZone = account.settings.timezone;
     account.trades.forEach(function (trade) {
       if (!trade || !trade.timeUtc) return;
+      const oldDate = trade.date;
       const zoned = U.utcToZoned(trade.timeUtc, timeZone);
       if (!zoned) return;
       trade.date = zoned.date;
       trade.time = zoned.time;
+      if (oldDate && zoned.date !== oldDate) {
+        if (Array.isArray(trade.entries)) {
+          trade.entries.forEach(function (leg) {
+            if (leg && leg.date === oldDate) leg.date = zoned.date;
+          });
+        }
+        if (Array.isArray(trade.exits)) {
+          trade.exits.forEach(function (exit) {
+            if (exit && (exit.date === oldDate || (exit.date && exit.date < zoned.date))) {
+              exit.date = zoned.date;
+            }
+          });
+        }
+      }
     });
   }
 
@@ -1994,9 +2010,14 @@
     return Math.round((Date.UTC(b[0], b[1] - 1, b[2]) - Date.UTC(a[0], a[1] - 1, a[2])) / 86400000);
   }
 
-  function drawdownSeries(trades, startBalance) {
+  function drawdownSeries(trades, startBalance, options) {
     const realized = sortTrades((trades || []).filter(hasRealized), 'asc');
-    const events = pnlEventRows(realized);
+    const events = options && options.byEntry
+      ? realized.map(function (trade) {
+        const pnl = tradePnl(trade);
+        return pnl === null ? null : { trade: trade, date: trade.date || '', pnl: pnl };
+      }).filter(Boolean)
+      : pnlEventRows(realized);
     const base = U.parseNum(startBalance) || 0;
     if (!events.length) {
       return {

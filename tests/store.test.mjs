@@ -958,3 +958,32 @@ test('hostile JSON objects without toString, non-positive entry/qty, huge number
   });
   assert.equal(fresh.store.state.notes[0].mood, 'neutral');
 });
+
+test('changing settings.timezone invalidates dayPnlMap cache and shifts same-day exits with trade.date (FIX-10)', function () {
+  const { TJ: fresh } = loadTradeJournal();
+  const s = fresh.store;
+  s.state.settings = Object.assign({}, s.state.settings, { timezone: 'UTC' });
+  const t = s.normalizeTrade({
+    id: 'tz-1',
+    date: '2026-01-05',
+    time: '23:30',
+    symbol: 'BTCUSD',
+    side: 'long',
+    entry: 100,
+    qty: 1,
+    exits: [{ id: 'e1', qty: 1, price: 150, date: '2026-01-05' }]
+  }, { timeZone: 'UTC' });
+  s.state.trades = [t];
+
+  // Warm cache in UTC: 2026-01-05 has +50
+  const mapUtc = s.dayPnlMap(s.state.trades);
+  assert.equal(mapUtc.get('2026-01-05').pnl, 50);
+
+  // Switch timezone to UTC+3 (Europe/Moscow): 23:30 UTC -> 02:30 next day (2026-01-06)
+  s.state.settings = Object.assign({}, s.state.settings, { timezone: 'Europe/Moscow' });
+  assert.equal(s.state.trades[0].date, '2026-01-06');
+  assert.equal(s.state.trades[0].exits[0].date, '2026-01-06');
+  const mapMsk = s.dayPnlMap(s.state.trades);
+  assert.equal(mapMsk.has('2026-01-05'), false);
+  assert.equal(mapMsk.get('2026-01-06').pnl, 50);
+});
