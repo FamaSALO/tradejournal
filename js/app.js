@@ -48,6 +48,7 @@
     dateMode: 'entry',
     periodFrom: '',
     periodTo: '',
+    comparePeriods: false,
     riskBase: 'current',
     filters: { search: '', side: 'all', result: 'all', setup: 'all' },
     journalFilters: { search: '', mood: 'all', tag: 'all' },
@@ -1845,6 +1846,7 @@
     const data = buildPeriodMetrics();
     const m = data.m;
     const rows = m.rows;
+    renderPeriodComparison(data);
     const hasR = m.rCount > 0;
 
     const ddSeries = store.drawdownSeries(data.filtered, data.base, { byEntry: state.dateMode === 'entry' });
@@ -1969,6 +1971,230 @@
     renderSetupTable(rows);
     renderMonthTable(rows);
     renderTagTable(rows);
+  }
+
+  function isoDayDiff(fromIso, toIso) {
+    const a = U.parseISO(fromIso);
+    const b = U.parseISO(toIso);
+    if (!a || !b) return 0;
+    const utcA = Date.UTC(a.getFullYear(), a.getMonth(), a.getDate());
+    const utcB = Date.UTC(b.getFullYear(), b.getMonth(), b.getDate());
+    return Math.round((utcB - utcA) / 86400000);
+  }
+
+  function computeRangeMetrics(closedAll, range) {
+    const filtered = filterByRange(closedAll, range);
+    const settings = store.state.settings;
+    let beforePnl = 0;
+    if (range && range.from) {
+      if (state.dateMode === 'exit') {
+        closedAll.forEach(function (trade) {
+          store.tradePnlEvents(trade).forEach(function (ev) {
+            if ((ev.date || trade.date || '') < range.from) beforePnl += ev.pnl;
+          });
+        });
+      } else {
+        closedAll.forEach(function (trade) {
+          if (trade.date < range.from) {
+            const pnl = store.tradePnl(trade);
+            if (pnl !== null) beforePnl += pnl;
+          }
+        });
+      }
+    }
+    const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
+    return { range: range, filtered: filtered, base: base, m: store.metrics(filtered, base) };
+  }
+
+  function resolveComparisonRanges(currentData) {
+    const range = currentData.range || { from: null, to: null };
+    const today = todayInAccount();
+    if (state.period === 'month' && range.from) {
+      const y = Number(range.from.slice(0, 4));
+      const mo = Number(range.from.slice(5, 7));
+      const py = mo === 1 ? y - 1 : y;
+      const pm = mo === 1 ? 12 : mo - 1;
+      const lastDay = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+      return {
+        currentRange: { from: range.from, to: range.to || today },
+        prevRange: { from: py + '-' + pad2(pm) + '-01', to: py + '-' + pad2(pm) + '-' + pad2(lastDay) },
+        splitAll: false
+      };
+    }
+    if (state.period === 'year' && range.from) {
+      const py = Number(range.from.slice(0, 4)) - 1;
+      return {
+        currentRange: { from: range.from, to: range.to || today },
+        prevRange: { from: py + '-01-01', to: py + '-12-31' },
+        splitAll: false
+      };
+    }
+    if (range.from) {
+      const end = range.to || today;
+      const span = Math.max(0, isoDayDiff(range.from, end));
+      const prevTo = U.addDaysISO(range.from, -1);
+      const prevFrom = U.addDaysISO(prevTo, -span);
+      return {
+        currentRange: { from: range.from, to: end },
+        prevRange: { from: prevFrom, to: prevTo },
+        splitAll: false
+      };
+    }
+    // For 'all': split active trading history into second half vs first half.
+    const dates = [];
+    currentData.closedAll.forEach(function (trade) {
+      if (state.dateMode === 'exit') {
+        store.tradePnlEvents(trade).forEach(function (ev) {
+          if (ev.date) dates.push(ev.date);
+        });
+      } else if (trade.date) {
+        dates.push(trade.date);
+      }
+    });
+    if (dates.length < 2) return null;
+    dates.sort();
+    const minD = dates[0];
+    const maxD = dates[dates.length - 1];
+    if (minD >= maxD) return null;
+    const half = Math.floor(isoDayDiff(minD, maxD) / 2);
+    const prevTo = U.addDaysISO(minD, half);
+    const curFrom = U.addDaysISO(prevTo, 1);
+    return {
+      currentRange: { from: curFrom, to: maxD },
+      prevRange: { from: minD, to: prevTo },
+      splitAll: true
+    };
+  }
+
+  function buildPeriodComparison(currentData) {
+    const baseData = currentData || buildPeriodMetrics();
+    const ranges = resolveComparisonRanges(baseData);
+    if (!ranges) return null;
+    const curRes = ranges.splitAll ? computeRangeMetrics(baseData.closedAll, ranges.currentRange) : { range: ranges.currentRange, m: baseData.m };
+    const prevRes = computeRangeMetrics(baseData.closedAll, ranges.prevRange);
+    const cm = curRes.m;
+    const pm = prevRes.m;
+
+    const curSetups = new Map();
+    store.groupRows(cm.rows, function (t) { return t.setup || '__EMPTY__'; }).forEach(function (g) { curSetups.set(g.key, g); });
+    const prevSetups = new Map();
+    store.groupRows(pm.rows, function (t) { return t.setup || '__EMPTY__'; }).forEach(function (g) { prevSetups.set(g.key, g); });
+    const allKeys = Array.from(new Set(Array.from(curSetups.keys()).concat(Array.from(prevSetups.keys()))));
+    const setups = allKeys.map(function (key) {
+      const c = curSetups.get(key) || { key: key, count: 0, pnl: 0, winRate: 0, avgR: 0, rCount: 0 };
+      const p = prevSetups.get(key) || { key: key, count: 0, pnl: 0, winRate: 0, avgR: 0, rCount: 0 };
+      return {
+        key: key,
+        cur: c,
+        prev: p,
+        deltaPnl: c.pnl - p.pnl,
+        deltaWr: c.winRate - p.winRate
+      };
+    }).sort(function (a, b) { return Math.abs(b.deltaPnl) - Math.abs(a.deltaPnl); });
+
+    return {
+      currentRange: ranges.currentRange,
+      prevRange: ranges.prevRange,
+      splitAll: ranges.splitAll,
+      current: cm,
+      prev: pm,
+      deltas: {
+        net: cm.net - pm.net,
+        winRate: cm.winRate - pm.winRate,
+        avgR: cm.avgR - pm.avgR,
+        maxDD: cm.maxDD - pm.maxDD,
+        maxDDPct: cm.maxDDPct - pm.maxDDPct,
+        count: cm.count - pm.count
+      },
+      setups: setups
+    };
+  }
+
+  function renderPeriodComparison(currentData) {
+    const toggle = $('#comparePeriodToggle');
+    if (toggle) toggle.checked = Boolean(state.comparePeriods);
+    const card = $('#analyticsCompareCard');
+    if (!card) return;
+    if (!state.comparePeriods) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    card.hidden = false;
+    const cmp = buildPeriodComparison(currentData);
+    if (!cmp) {
+      card.innerHTML = '<div class="compare-head"><h3>' + U.escapeHtml(T('Сравнение с прошлым периодом')) + '</h3></div>' +
+        '<p class="muted small">' + U.escapeHtml(T('Недостаточно истории для сравнения двух периодов.')) + '</p>';
+      return;
+    }
+    const cm = cmp.current;
+    const pm = cmp.prev;
+    const d = cmp.deltas;
+    const fmtDeltaPp = function (val) {
+      const sign = val > 0.05 ? '+' : (val < -0.05 ? '−' : '');
+      return sign + decimal(Math.abs(val), 1) + ' ' + T('п.п.');
+    };
+    const tiles = [
+      {
+        label: T('Чистый P&L'),
+        val: cm.count ? U.money(cm.net, { sign: true }) : '—',
+        prev: pm.count ? U.money(pm.net, { sign: true }) : '—',
+        delta: U.money(d.net, { sign: true }),
+        tone: toneClass(d.net)
+      },
+      {
+        label: T('Винрейт'),
+        val: cm.count ? U.percent(cm.winRate, 0) : '—',
+        prev: pm.count ? U.percent(pm.winRate, 0) : '—',
+        delta: fmtDeltaPp(d.winRate),
+        tone: d.winRate > 0.05 ? 'pos' : (d.winRate < -0.05 ? 'neg' : 'neutral')
+      },
+      {
+        label: T('Средний R'),
+        val: cm.rCount ? U.rfmt(cm.avgR, { sign: true }) : '—',
+        prev: pm.rCount ? U.rfmt(pm.avgR, { sign: true }) : '—',
+        delta: (cm.rCount || pm.rCount) ? U.rfmt(d.avgR, { sign: true }) : '—',
+        tone: (cm.rCount || pm.rCount) ? (d.avgR > 0.005 ? 'pos' : (d.avgR < -0.005 ? 'neg' : 'neutral')) : 'neutral'
+      },
+      {
+        label: T('Макс. просадка, $'),
+        val: cm.count ? U.money(cm.maxDD) : '—',
+        prev: pm.count ? U.money(pm.maxDD) : '—',
+        delta: U.money(d.maxDD, { sign: true }),
+        // Lower drawdown is better (green), higher drawdown is worse (red).
+        tone: d.maxDD < -0.004 ? 'pos' : (d.maxDD > 0.004 ? 'neg' : 'neutral')
+      }
+    ];
+
+    const setupRows = cmp.setups.slice(0, 10).map(function (item) {
+      const name = item.key === '__EMPTY__' ? T('Без сетапа') : item.key;
+      return '<tr><td' + (item.key !== '__EMPTY__' ? ' data-i18n-skip' : '') + '>' + U.escapeHtml(name) + '</td>' +
+        '<td class="num ' + toneClass(item.cur.pnl) + '">' + (item.cur.count ? U.escapeHtml(U.money(item.cur.pnl, { sign: true })) + ' (' + U.escapeHtml(U.percent(item.cur.winRate, 0)) + ')' : '—') + '</td>' +
+        '<td class="num ' + toneClass(item.prev.pnl) + '">' + (item.prev.count ? U.escapeHtml(U.money(item.prev.pnl, { sign: true })) + ' (' + U.escapeHtml(U.percent(item.prev.winRate, 0)) + ')' : '—') + '</td>' +
+        '<td class="num ' + toneClass(item.deltaPnl) + '">' + U.escapeHtml(U.money(item.deltaPnl, { sign: true })) + '</td>' +
+        '<td class="num ' + (item.deltaWr > 0.05 ? 'pos' : (item.deltaWr < -0.05 ? 'neg' : '')) + '">' + U.escapeHtml(fmtDeltaPp(item.deltaWr)) + '</td></tr>';
+    }).join('');
+
+    const titleText = cmp.splitAll
+      ? T('Сравнение: вторая половина vs первая половина')
+      : T('Сравнение с прошлым периодом');
+    card.innerHTML =
+      '<div class="compare-head"><h3>' + U.escapeHtml(titleText) + '</h3>' +
+      '<span class="compare-ranges">' + U.escapeHtml(formatRangeLabel(cmp.currentRange) + ' vs ' + formatRangeLabel(cmp.prevRange)) + '</span></div>' +
+      '<div class="compare-grid">' + tiles.map(function (tile) {
+        return '<div class="compare-tile"><span>' + U.escapeHtml(tile.label) + '</span>' +
+          '<strong>' + U.escapeHtml(tile.val) + '</strong>' +
+          '<div class="compare-tile-meta"><span>' + U.escapeHtml(T('было') + ': ' + tile.prev) + '</span>' +
+          '<span class="compare-delta ' + tile.tone + '">' + U.escapeHtml(tile.delta) + '</span></div></div>';
+      }).join('') + '</div>' +
+      (setupRows
+        ? '<div class="table-wrap"><table class="data-table compact-table"><thead><tr>' +
+          '<th>' + U.escapeHtml(T('Сетап')) + '</th>' +
+          '<th class="num">' + U.escapeHtml(T('Текущий')) + '</th>' +
+          '<th class="num">' + U.escapeHtml(T('Прошлый')) + '</th>' +
+          '<th class="num">Δ P&amp;L</th>' +
+          '<th class="num">Δ WR</th></tr></thead><tbody>' + setupRows + '</tbody></table></div>'
+        : '');
   }
 
   function formatRangeLabel(range) {
@@ -6842,6 +7068,12 @@
     });
     $('#confirmCsvImport').addEventListener('click', confirmCsvImport);
 
+    if ($('#comparePeriodToggle')) {
+      $('#comparePeriodToggle').addEventListener('change', function (event) {
+        state.comparePeriods = Boolean(event.target.checked);
+        renderAnalytics();
+      });
+    }
     if ($('#periodReportBtn')) $('#periodReportBtn').addEventListener('click', openPeriodReport);
     if ($('#printReportBtn')) $('#printReportBtn').addEventListener('click', printPeriodReport);
     $('#calPrev').addEventListener('click', function () { changeMonth(-1); });
@@ -7382,6 +7614,7 @@
     redrawDashboardCharts: redrawDashboardCharts,
     redrawAnalyticsCharts: redrawAnalyticsCharts,
     renderAnalytics: renderAnalytics,
+    buildPeriodComparison: buildPeriodComparison,
     buildPeriodReportHtml: buildPeriodReportHtml,
     fillTimezoneOptions: fillTimezoneOptions,
     buildPeriodMetrics: buildPeriodMetrics,

@@ -1984,3 +1984,55 @@ test('IDEA-05: calendar highlights unreviewed trading days and day panel prefill
   assert.match(preset.text, /60/);
   assert.ok(preset.tags.length > 0);
 });
+
+test('IDEA-07: buildPeriodComparison computes previous period deltas for winRate, avgR, drawdown, and setups', function () {
+  const els = {
+    '#comparePeriodToggle': { checked: false },
+    '#analyticsCompareCard': { hidden: true, innerHTML: '' },
+    '#drawdownChip': { textContent: '', className: '' },
+    '#insights': { innerHTML: '' },
+    '#analyticsKpis': { innerHTML: '' },
+    '#rHistogram': { innerHTML: '' },
+    '#sideBreakdown': { innerHTML: '' },
+    '#symbolBreakdown': { innerHTML: '' },
+    '#setupBreakdown': { innerHTML: '' },
+    '#weekdayBreakdown': { innerHTML: '' },
+    '#emotionBreakdown': { innerHTML: '' },
+    '#sessionBreakdown': { innerHTML: '' },
+    '#qualityBlock': { innerHTML: '' },
+    '#setupTableBody': { innerHTML: '' },
+    '#monthTableBody': { innerHTML: '' },
+    '#tagTableBody': { innerHTML: '' }
+  };
+  const { TJ } = loadApp(els);
+  const s = TJ.store;
+  // Previous period (March 2026): 1 win +100 (+1R), 1 loss -100 (-1R) -> WR 50%, avgR 0, maxDD 100
+  // Current period (April 2026): 2 wins +200 (+2R each) -> WR 100%, avgR +2R, maxDD 0
+  s.state.trades = [
+    s.normalizeTrade({ id: 'm1', date: '2026-03-05', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, setup: 'Breakout', exits: [{ id: 'e1', qty: 10, price: 110, date: '2026-03-05' }] }),
+    s.normalizeTrade({ id: 'm2', date: '2026-03-10', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, setup: 'Breakout', exits: [{ id: 'e2', qty: 10, price: 90, date: '2026-03-10' }] }),
+    s.normalizeTrade({ id: 'a1', date: '2026-04-05', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, setup: 'Breakout', exits: [{ id: 'e3', qty: 10, price: 120, date: '2026-04-05' }] }),
+    s.normalizeTrade({ id: 'a2', date: '2026-04-12', symbol: 'BTC', side: 'long', entry: 100, stop: 90, qty: 10, setup: 'Breakout', exits: [{ id: 'e4', qty: 10, price: 120, date: '2026-04-12' }] })
+  ];
+  TJ.app.state.dateMode = 'exit';
+  TJ.app.state.period = 'custom';
+  TJ.app.state.periodFrom = '2026-04-01';
+  TJ.app.state.periodTo = '2026-04-30';
+  TJ.app.state.comparePeriods = true;
+
+  const cmp = TJ.app.buildPeriodComparison();
+  assert.ok(cmp, 'expected comparison object');
+  assert.equal(cmp.prevRange.from, '2026-03-02');
+  assert.equal(cmp.prevRange.to, '2026-03-31');
+  assert.equal(cmp.deltas.winRate, 50);
+  assert.equal(cmp.deltas.avgR, 2);
+  assert.equal(cmp.deltas.maxDD, -100);
+  assert.equal(cmp.setups.length, 1);
+  assert.equal(cmp.setups[0].key, 'Breakout');
+  assert.equal(cmp.setups[0].deltaPnl, 400);
+
+  TJ.app.renderAnalytics();
+  assert.equal(els['#analyticsCompareCard'].hidden, false);
+  assert.match(els['#analyticsCompareCard'].innerHTML, /Breakout/);
+  assert.match(els['#analyticsCompareCard'].innerHTML, /\+50/);
+});
