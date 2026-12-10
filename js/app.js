@@ -423,7 +423,7 @@
       case 'calendar': renderCalendar(); break;
       case 'analytics': renderAnalytics(); break;
       case 'journal': renderJournal(); break;
-      case 'calculator': calcUpdate(); break;
+      case 'calculator': ensureCalcDefaults(); break;
       case 'settings': renderSettings(); break;
       default: break;
     }
@@ -2234,6 +2234,7 @@
      ============================================================ */
 
   let calcBalanceCustom = false;
+  let calcRiskCustom = false;
   let calcBalanceMode = '';
 
   function calcBaseMode() {
@@ -2251,28 +2252,37 @@
     });
   }
 
+  function resetCalculatorAccountDefaults() {
+    calcBalanceCustom = false;
+    calcRiskCustom = false;
+    calcBalanceMode = '';
+    const balanceField = $('#calcBalance');
+    const riskField = $('#calcRisk');
+    if (balanceField) balanceField.value = round2(store.riskCapital(calcBaseMode()));
+    if (riskField) riskField.value = String(store.state.settings.riskPercent);
+    renderCalcBalanceBaseBtns();
+  }
+
   function ensureCalcDefaults() {
     const balanceField = $('#calcBalance');
     const riskField = $('#calcRisk');
     if (balanceField && (!balanceField.value || !calcBalanceCustom)) {
       balanceField.value = round2(store.riskCapital(calcBaseMode()));
     }
-    if (riskField && !riskField.value) riskField.value = store.state.settings.riskPercent;
+    if (riskField && (!riskField.value || !calcRiskCustom)) {
+      riskField.value = String(store.state.settings.riskPercent);
+    }
     if ($('#calcPointValue') && !$('#calcPointValue').value) $('#calcPointValue').value = '1';
     renderCalcBalanceBaseBtns();
     calcUpdate();
   }
 
   function resetCalculator() {
-    calcBalanceCustom = false;
-    calcBalanceMode = '';
-    $('#calcBalance').value = round2(store.riskCapital(calcBaseMode()));
-    $('#calcRisk').value = store.state.settings.riskPercent;
-    $('#calcPointValue').value = '1';
-    $('#calcEntry').value = '';
-    $('#calcStop').value = '';
-    $('#calcTarget').value = '';
-    renderCalcBalanceBaseBtns();
+    resetCalculatorAccountDefaults();
+    if ($('#calcPointValue')) $('#calcPointValue').value = '1';
+    if ($('#calcEntry')) $('#calcEntry').value = '';
+    if ($('#calcStop')) $('#calcStop').value = '';
+    if ($('#calcTarget')) $('#calcTarget').value = '';
     calcUpdate();
   }
 
@@ -3443,6 +3453,7 @@
     }
     closeModal('accountModal');
     applyCurrency();
+    if (!rename) resetCalculatorAccountDefaults();
     state.calCursor = accountMonthStart();
     state.selectedDay = todayInAccount();
     renderAll();
@@ -3471,6 +3482,7 @@
       return;
     }
     applyCurrency();
+    resetCalculatorAccountDefaults();
     state.calCursor = accountMonthStart();
     state.selectedDay = todayInAccount();
     renderAll();
@@ -3507,6 +3519,7 @@
       }
       clearAccountDrafts(id);
       applyCurrency();
+      resetCalculatorAccountDefaults();
       state.calCursor = accountMonthStart();
       state.selectedDay = todayInAccount();
       renderAll();
@@ -3515,6 +3528,7 @@
         onClick: async function () {
           const restored = await store.replaceData(before);
           applyCurrency();
+          resetCalculatorAccountDefaults();
           state.calCursor = accountMonthStart();
           state.selectedDay = todayInAccount();
           renderAll();
@@ -4581,9 +4595,24 @@
         return { value: v, label: cur + formatPresetNumber(v), saved: false };
       })
     );
+    const existing = bar.querySelectorAll ? Array.from(bar.querySelectorAll('[data-fee-value]')) : [];
+    const sameShape = existing.length === items.length && existing.every(function (el, idx) {
+      const item = items[idx];
+      const hasRemove = Boolean(el.querySelector && el.querySelector('[data-remove-fee-preset]'));
+      return Number(el.dataset.feeValue) === item.value &&
+        (el.dataset.feeLabel || '') === item.label &&
+        hasRemove === item.saved;
+    });
+    if (sameShape) {
+      existing.forEach(function (el, idx) {
+        const active = feeVal !== null && Math.abs(feeVal - items[idx].value) < 1e-8;
+        el.classList.toggle('active', active);
+      });
+      return;
+    }
     bar.innerHTML = items.map(function (item) {
       const active = feeVal !== null && Math.abs(feeVal - item.value) < 1e-8;
-      return '<span class="fee-chip' + (active ? ' active' : '') + '" data-fee-value="' + item.value + '" role="button" tabindex="0">' +
+      return '<span class="fee-chip' + (active ? ' active' : '') + '" data-fee-value="' + item.value + '" data-fee-label="' + U.escapeHtml(item.label) + '" role="button" tabindex="0">' +
         '<span data-i18n-skip>' + U.escapeHtml(item.label) + '</span>' +
         (item.saved ? '<button type="button" class="fee-chip-remove" data-remove-fee-preset="' + item.value + '" aria-label="' + U.escapeHtml(T('Удалить шаблон {fee}').replace('{fee}', item.label)) + '">×</button>' : '') +
         '</span>';
@@ -4644,25 +4673,49 @@
     }
     const bar = $('#riskPresetsBar');
     if (!bar) return;
-    const entry = U.parseNum($('#tradeEntry') ? $('#tradeEntry').value : null);
+    const singleEntryRow = state.tradeEntries.length === 1 ? state.tradeEntries[0] : null;
+    const entryRaw = singleEntryRow && singleEntryRow.price !== '' && singleEntryRow.price !== undefined
+      ? singleEntryRow.price
+      : ($('#tradeEntry') ? $('#tradeEntry').value : null);
+    const qtyRaw = singleEntryRow && singleEntryRow.qty !== '' && singleEntryRow.qty !== undefined
+      ? singleEntryRow.qty
+      : ($('#tradeQty') ? $('#tradeQty').value : null);
+    const entry = U.parseNum(entryRaw);
     const stop = U.parseNum($('#tradeStop') ? $('#tradeStop').value : null);
-    const qty = U.parseNum($('#tradeQty') ? $('#tradeQty').value : null);
+    const qty = U.parseNum(qtyRaw);
     const mult = store.normalizeMultiplier($('#tradeMultiplier') ? $('#tradeMultiplier').value : 1);
     const curRisk = (entry !== null && stop !== null && qty !== null && qty > 0)
       ? Math.abs(entry - stop) * qty * mult
       : null;
     const curPct = (curRisk !== null && capital > 0) ? (curRisk / capital) * 100 : null;
     const multiEntry = state.tradeEntries.length > 1;
-    bar.innerHTML = collectRiskSuggestions().map(function (pct) {
+    const suggestions = collectRiskSuggestions();
+    const descriptors = suggestions.map(function (pct) {
       const active = !multiEntry && curPct !== null && Math.abs(curPct - pct) <= Math.max(0.015, pct * 0.015);
       const amount = capital > 0 ? U.money((capital * pct) / 100) : '—';
       const pctText = formatRiskPctLabel(pct);
       const title = multiEntry
         ? T('При нескольких входах объём считается по строкам входов')
         : T('Рассчитать объём: риск {pct} от капитала ({amount})').replace('{pct}', pctText).replace('{amount}', amount);
-      return '<button type="button" class="fee-chip risk-chip' + (active ? ' active' : '') + '"' +
-        ' data-risk-pct="' + pct + '"' + (multiEntry ? ' disabled' : '') +
-        ' title="' + U.escapeHtml(title) + '">' + U.escapeHtml(pctText) + '</button>';
+      return { pct: pct, active: active, pctText: pctText, title: title };
+    });
+    const existing = bar.querySelectorAll ? Array.from(bar.querySelectorAll('button[data-risk-pct]')) : [];
+    const sameShape = existing.length === descriptors.length && existing.every(function (btn, idx) {
+      return Number(btn.dataset.riskPct) === descriptors[idx].pct && btn.textContent === descriptors[idx].pctText;
+    });
+    if (sameShape) {
+      existing.forEach(function (btn, idx) {
+        const desc = descriptors[idx];
+        btn.classList.toggle('active', desc.active);
+        btn.disabled = multiEntry;
+        btn.title = desc.title;
+      });
+      return;
+    }
+    bar.innerHTML = descriptors.map(function (desc) {
+      return '<button type="button" class="fee-chip risk-chip' + (desc.active ? ' active' : '') + '"' +
+        ' data-risk-pct="' + desc.pct + '"' + (multiEntry ? ' disabled' : '') +
+        ' title="' + U.escapeHtml(desc.title) + '">' + U.escapeHtml(desc.pctText) + '</button>';
     }).join('');
   }
 
@@ -4671,8 +4724,11 @@
       toast('При нескольких входах объём считается по строкам входов.', 'warn');
       return;
     }
+    const singleEntryRow = state.tradeEntries.length === 1 ? state.tradeEntries[0] : null;
     const side = $('#tradeSide') ? $('#tradeSide').value : 'long';
-    const entry = $('#tradeEntry') ? $('#tradeEntry').value : '';
+    const entry = singleEntryRow && singleEntryRow.price !== '' && singleEntryRow.price !== undefined
+      ? singleEntryRow.price
+      : ($('#tradeEntry') ? $('#tradeEntry').value : '');
     const stop = $('#tradeStop') ? $('#tradeStop').value : '';
     const multiplier = $('#tradeMultiplier') ? $('#tradeMultiplier').value : 1;
     const capital = activeTradeRiskCapital();
@@ -4691,7 +4747,15 @@
       else if ($('#tradeStop')) $('#tradeStop').focus();
       return;
     }
-    $('#tradeQty').value = String(res.qty);
+    if (singleEntryRow) {
+      singleEntryRow.qty = String(res.qty);
+      if (singleEntryRow.price === '' || singleEntryRow.price === undefined) {
+        singleEntryRow.price = String(entry);
+      }
+      renderEntriesEditor();
+    } else if ($('#tradeQty')) {
+      $('#tradeQty').value = String(res.qty);
+    }
     updateTradePreview();
     syncTradeDirty();
     toast(
@@ -6427,6 +6491,11 @@
         renderCalcBalanceBaseBtns();
       });
     }
+    if ($('#calcRisk')) {
+      $('#calcRisk').addEventListener('input', function () {
+        calcRiskCustom = true;
+      });
+    }
     if ($('#calcBalanceBaseBtns')) {
       $('#calcBalanceBaseBtns').addEventListener('click', function (event) {
         const btn = event.target.closest('button[data-calc-base]');
@@ -6917,6 +6986,9 @@
     moveStopToBreakeven: moveStopToBreakeven,
     applyRiskPercentSizing: applyRiskPercentSizing,
     renderRiskPresets: renderRiskPresets,
+    renderFeePresets: renderFeePresets,
+    switchAccount: switchAccount,
+    ensureCalcDefaults: ensureCalcDefaults,
     updateTradePreview: updateTradePreview,
     checkDesktopUpdate: checkDesktopUpdate,
     installDesktopUpdate: installDesktopUpdate,

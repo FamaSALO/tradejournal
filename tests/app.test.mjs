@@ -1496,3 +1496,185 @@ test('dateMode consistency: partial status preserved, entry charts stay in windo
   assert.equal(dailyPts.some(function (p) { return p.label === '2026-05-05'; }), false);
   assert.equal(dailyPts.some(function (p) { return p.label === '2026-04-30'; }), true);
 });
+
+test('FIX-11: preset bars update DOM in place without eating clicks, single-entry risk sizing stays synced, and switchAccount resets calculator', async function () {
+  function makePresetBar() {
+    let html = '';
+    let writes = 0;
+    let children = [];
+    function makeClassList(initial) {
+      const set = new Set((initial || '').split(/\s+/).filter(Boolean));
+      return {
+        add: function (c) { set.add(c); },
+        remove: function (c) { set.delete(c); },
+        toggle: function (c, force) {
+          if (force === undefined) {
+            if (set.has(c)) { set.delete(c); return false; }
+            set.add(c); return true;
+          }
+          if (force) set.add(c); else set.delete(c);
+          return Boolean(force);
+        },
+        contains: function (c) { return set.has(c); }
+      };
+    }
+    return {
+      get writes() { return writes; },
+      get children() { return children; },
+      get innerHTML() { return html; },
+      set innerHTML(val) {
+        writes += 1;
+        html = String(val);
+        children = [];
+        const riskRe = /<button[^>]*class="([^"]*)"[^>]*data-risk-pct="([^"]*)"([^>]*)title="([^"]*)"[^>]*>([^<]*)<\/button>/g;
+        let m;
+        while ((m = riskRe.exec(html)) !== null) {
+          children.push({
+            tagName: 'BUTTON',
+            classList: makeClassList(m[1]),
+            dataset: { riskPct: m[2] },
+            disabled: /\bdisabled\b/.test(m[3]),
+            title: m[4],
+            textContent: m[5]
+          });
+        }
+        const feeRe = /<span[^>]*class="([^"]*)"[^>]*data-fee-value="([^"]*)"([^>]*)>(.*?)<\/span>\s*(?=<span class="fee-chip|$)/g;
+        while ((m = feeRe.exec(html)) !== null) {
+          const labelAttr = /data-fee-label="([^"]*)"/.exec(m[3]);
+          const hasRemove = /data-remove-fee-preset=/.test(m[4]);
+          children.push({
+            tagName: 'SPAN',
+            classList: makeClassList(m[1]),
+            dataset: { feeValue: m[2], feeLabel: labelAttr ? labelAttr[1] : '' },
+            querySelector: function (sel) {
+              if (sel === '[data-remove-fee-preset]') return hasRemove ? {} : null;
+              return null;
+            }
+          });
+        }
+      },
+      querySelectorAll: function (sel) {
+        if (sel === 'button[data-risk-pct]') return children.filter(function (c) { return c.tagName === 'BUTTON'; });
+        if (sel === '[data-fee-value]') return children.filter(function (c) { return c.tagName === 'SPAN'; });
+        return [];
+      }
+    };
+  }
+
+  const riskBar = makePresetBar();
+  const feeBar = makePresetBar();
+  const els = {
+    '#riskPresetsBar': riskBar,
+    '#feePresetsBar': feeBar,
+    '#tradeCapitalMeta': { textContent: '' },
+    '#riskBaseSegmented': { querySelectorAll: function () { return []; } },
+    '#tradeSide': { value: 'long' },
+    '#tradeEntry': { value: '100', readOnly: false },
+    '#tradeStop': { value: '95' },
+    '#tradeCurrentStop': { value: '' },
+    '#tradeTarget': { value: '' },
+    '#tradeQty': { value: '', readOnly: false },
+    '#tradeMultiplier': { value: '1' },
+    '#tradeFees': { value: '0' },
+    '#tradeDate': { value: '2026-04-10' },
+    '#previewRisk': { textContent: '', className: '' },
+    '#previewPnl': { textContent: '', className: '' },
+    '#previewR': { textContent: '', className: '' },
+    '#previewRR': { textContent: '', className: '' },
+    '#previewRemaining': { textContent: '', className: '' },
+    '#exitsHint': { textContent: '' },
+    '#closeRemainingBtn': { disabled: false },
+    '#entriesEditor': { hidden: true, innerHTML: '' },
+    '#positionHistory': { hidden: true, innerHTML: '' },
+    '#entriesHint': { textContent: '' },
+    '#tradeModal': { hidden: true },
+    '#sidebarBalance': { textContent: '' },
+    '#sidebarDelta': { textContent: '', classList: { toggle: function () {} } },
+    '#sidebarToday': { innerHTML: '' },
+    '#navTradesCount': { textContent: '' },
+    '#sidebarAccountSelect': { innerHTML: '', value: '' },
+    '#calcBalance': { value: '99999' },
+    '#calcRisk': { value: '5' },
+    '#calcPointValue': { value: '1' },
+    '#calcEntry': { value: '100' },
+    '#calcStop': { value: '95' },
+    '#calcTarget': { value: '115' },
+    '#calcBalanceBaseBtns': { querySelectorAll: function () { return []; } },
+    '#calcError': { hidden: true, textContent: '' },
+    '#calcQtyValue': { textContent: '' },
+    '#calcRiskAmount': { textContent: '' },
+    '#calcNotional': { textContent: '' },
+    '#calcLoss': { textContent: '' },
+    '#calcProfit': { textContent: '' },
+    '#calcRR': { textContent: '' },
+    '#rrVisual': { hidden: true },
+    '#rrRisk': { style: { flexBasis: '' } },
+    '#rrReward': { style: { flexBasis: '' } },
+    '#rrRisk span': { textContent: '' },
+    '#rrReward span': { textContent: '' },
+    '#calcHint': { textContent: '', style: { display: '' } },
+    '#toasts': { appendChild: function () {} }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  sandbox.document.createElement = function () {
+    return {
+      className: '',
+      innerHTML: '',
+      textContent: '',
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      style: {},
+      setAttribute: function () {},
+      remove: function () {}
+    };
+  };
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  const store = TJ.store;
+  store.state.settings.startBalance = 10000;
+  store.state.settings.riskPercent = 1;
+  store.state.settings.feePresets = [2.5];
+
+  // (a) Risk presets & fee presets must preserve DOM button references across value changes
+  TJ.app.renderRiskPresets();
+  assert.equal(riskBar.writes, 1);
+  const firstRiskBtn = riskBar.children[1]; // 1%
+  assert.ok(firstRiskBtn);
+  els['#tradeQty'].value = '20'; // risk = 5 * 20 = 100 = 1% of 10000
+  TJ.app.renderRiskPresets();
+  assert.equal(riskBar.writes, 1, 'renderRiskPresets should update existing buttons in place without replacing innerHTML');
+  assert.strictEqual(riskBar.children[1], firstRiskBtn);
+  assert.equal(firstRiskBtn.classList.contains('active'), true);
+
+  TJ.app.renderFeePresets();
+  assert.equal(feeBar.writes, 1);
+  const secondFeeChip = feeBar.children[1]; // $2.5
+  assert.ok(secondFeeChip);
+  els['#tradeFees'].value = '2.5';
+  TJ.app.renderFeePresets();
+  assert.equal(feeBar.writes, 1, 'renderFeePresets should update existing chips in place without replacing innerHTML');
+  assert.strictEqual(feeBar.children[1], secondFeeChip);
+  assert.equal(secondFeeChip.classList.contains('active'), true);
+
+  // (b) When state.tradeEntries.length === 1, applyRiskPercentSizing must update state.tradeEntries[0].qty too
+  TJ.app.state.tradeEntries = [{ id: 'ent-1', qty: '5', price: '100', date: '2026-04-10' }];
+  TJ.app.applyRiskPercentSizing(2); // 2% of 10000 = 200 / (100-95) = 40
+  assert.equal(TJ.app.state.tradeEntries[0].qty, '40');
+  assert.equal(els['#tradeQty'].value, '40');
+
+  // (c) switchAccount resets calculator custom balance/risk and updates fields to new account settings
+  const acc2 = store.addAccount('Prop 50k');
+  acc2.settings.startBalance = 50000;
+  acc2.settings.riskPercent = 0.5;
+  const firstAccId = store.state.accounts[0].id;
+  store.setActiveAccount(firstAccId);
+  els['#calcBalance'].value = '77777';
+  els['#calcRisk'].value = '3.5';
+  TJ.app.state.view = 'calculator';
+  await TJ.app.switchAccount(acc2.id);
+  assert.equal(els['#calcBalance'].value, '50000');
+  assert.equal(els['#calcRisk'].value, '0.5');
+});
