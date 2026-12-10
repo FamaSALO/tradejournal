@@ -59,6 +59,11 @@ self.addEventListener('message', function (event) {
   }
 });
 
+const SHELL_BASE = (self.location && self.location.href) || (self.location.origin + '/');
+const APP_SHELL_PATHS = new Set(APP_SHELL.map(function (entry) {
+  return new URL(entry, SHELL_BASE).pathname;
+}));
+
 self.addEventListener('fetch', function (event) {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -68,12 +73,46 @@ self.addEventListener('fetch', function (event) {
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request).then(function (response) {
-        const copy = response.clone();
-        caches.open(CACHE_NAME).then(function (cache) { cache.put(request, copy); });
+        if (response && response.ok && response.type === 'basic') {
+          const copy = response.clone();
+          event.waitUntil(
+            caches.open(CACHE_NAME).then(function (cache) { return cache.put(request, copy); })
+          );
+          return response;
+        }
+        if (response && response.status >= 500) {
+          return caches.open(CACHE_NAME).then(function (cache) {
+            return cache.match(request).then(function (cached) {
+              return cached || cache.match('./index.html').then(function (fallback) {
+                return fallback || response;
+              });
+            });
+          });
+        }
         return response;
       }).catch(function () {
-        return caches.match(request).then(function (cached) {
-          return cached || caches.match('./index.html');
+        return caches.open(CACHE_NAME).then(function (cache) {
+          return cache.match(request).then(function (cached) {
+            return cached || cache.match('./index.html');
+          });
+        });
+      })
+    );
+    return;
+  }
+
+  if (APP_SHELL_PATHS.has(url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(function (cache) {
+        return cache.match(request).then(function (cached) {
+          if (cached) return cached;
+          return fetch(request).then(function (response) {
+            if (response && response.ok && response.type === 'basic') {
+              const copy = response.clone();
+              event.waitUntil(cache.put(request, copy));
+            }
+            return response;
+          });
         });
       })
     );
@@ -81,17 +120,23 @@ self.addEventListener('fetch', function (event) {
   }
 
   event.respondWith(
-    caches.match(request).then(function (cached) {
-      const network = fetch(request).then(function (response) {
-        if (response && response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then(function (cache) { cache.put(request, copy); });
+    caches.open(CACHE_NAME).then(function (cache) {
+      return cache.match(request).then(function (cached) {
+        const network = fetch(request).then(function (response) {
+          if (response && response.ok && response.type === 'basic') {
+            const copy = response.clone();
+            return cache.put(request, copy).then(function () { return response; });
+          }
+          return response;
+        }).catch(function () {
+          return cached;
+        });
+        if (cached) {
+          event.waitUntil(network);
+          return cached;
         }
-        return response;
-      }).catch(function () {
-        return cached;
+        return network;
       });
-      return cached || network;
     })
   );
 });

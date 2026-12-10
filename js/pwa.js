@@ -6,6 +6,7 @@
   let waitingWorker = null;
   let updateHandler = null;
   let reloading = false;
+  let updateRequested = false;
 
   function supported() {
     if (desktop) return false;
@@ -40,9 +41,11 @@
   function init(options) {
     updateHandler = options && options.onUpdate;
     if (!supported()) return;
+    const hadController = Boolean(navigator.serviceWorker.controller);
     if (document.readyState === 'complete') register();
     else window.addEventListener('load', register);
     navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController && !updateRequested) return;
       if (reloading) return;
       reloading = true;
       location.reload();
@@ -50,6 +53,7 @@
   }
 
   function applyUpdate() {
+    updateRequested = true;
     if (waitingWorker) {
       waitingWorker.postMessage({ type: 'SKIP_WAITING' });
       return;
