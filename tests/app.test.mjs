@@ -1135,3 +1135,18 @@ test('trade risk sizing and preview compare both current and initial capital bas
   TJ.app.updateTradePreview();
   assert.equal(els['#previewRiskCompare'].hidden, true);
 });
+
+test('handleCrossTabSync shows conflict banner while trade modal is open and ignores own tabId (FIX-04)', async function () {
+  const banner = { hidden: true };
+  const tradeModal = { hidden: false };
+  const { TJ } = loadApp({
+    '#syncConflictBanner': banner,
+    '#tradeModal': tradeModal
+  });
+  // Own tab event is ignored
+  assert.equal(await TJ.app.handleCrossTabSync({ type: 'saved', rev: 5, tabId: TJ.store.TAB_ID }), false);
+  assert.equal(banner.hidden, true);
+  // External tab event while editor is open shows conflict banner without overwriting editor
+  assert.equal(await TJ.app.handleCrossTabSync({ type: 'saved', rev: 5, tabId: 'other-tab' }), false);
+  assert.equal(banner.hidden, false);
+});

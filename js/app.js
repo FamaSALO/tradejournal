@@ -508,13 +508,69 @@
     return 'neutral';
   }
 
+  function showSyncConflictBanner() {
+    const banner = $('#syncConflictBanner');
+    if (banner) banner.hidden = false;
+  }
+
+  function hideSyncConflictBanner() {
+    const banner = $('#syncConflictBanner');
+    if (banner) banner.hidden = true;
+  }
+
+  function hasActiveEditor() {
+    const modalIds = ['#tradeModal', '#noteModal', '#importModal', '#accountModal'];
+    return modalIds.some(function (sel) {
+      const el = $(sel);
+      return !!(el && !el.hidden);
+    });
+  }
+
+  async function reloadFromOtherTab() {
+    const ok = await store.load();
+    if (!ok) {
+      if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+        location.reload();
+      }
+      return false;
+    }
+    hideSyncConflictBanner();
+    applyCurrency();
+    refreshDatalists();
+    renderAll();
+    toast('Данные обновлены из другой вкладки', 'success');
+    return true;
+  }
+
+  async function handleCrossTabSync(info) {
+    if (desktop || !info || typeof info !== 'object') return false;
+    if (info.tabId && info.tabId === store.TAB_ID) return false;
+    if (info.type !== 'cleared' && typeof info.rev === 'number' && info.rev <= store.revision) {
+      return false;
+    }
+    if (hasActiveEditor()) {
+      showSyncConflictBanner();
+      return false;
+    }
+    return reloadFromOtherTab();
+  }
+
   async function persist() {
     const ok = await store.save();
     if (!ok) {
-      toast(desktop
-        ? 'Не удалось сохранить файл журнала. Проверьте свободное место и папку данных.'
-        : 'Не удалось сохранить: хранилище браузера заполнено. Удалите скриншоты или экспортируйте журнал.',
-      'error');
+      if (store.lastSaveConflict) {
+        showSyncConflictBanner();
+        toast(
+          'Данные обновлены в другой вкладке. Обновите данные перед сохранением.',
+          'error',
+          { label: 'Обновить', onClick: function () { reloadFromOtherTab(); } }
+        );
+      } else {
+        toast(desktop
+          ? 'Не удалось сохранить файл журнала. Проверьте свободное место и папку данных.'
+          : 'Не удалось сохранить: хранилище браузера заполнено. Удалите скриншоты или экспортируйте журнал.',
+        'error');
+      }
     }
     return ok;
   }
@@ -6032,6 +6088,26 @@
     $('#dismissUpdateBtn').addEventListener('click', function () {
       $('#updateBanner').hidden = true;
     });
+    const syncReloadBtn = $('#syncReloadBtn');
+    if (syncReloadBtn) {
+      syncReloadBtn.addEventListener('click', function () { reloadFromOtherTab(); });
+    }
+    if (!desktop) {
+      if (typeof BroadcastChannel === 'function') {
+        try {
+          const ch = new BroadcastChannel('tradejournal-sync');
+          ch.onmessage = function (event) { handleCrossTabSync(event && event.data); };
+        } catch (err) { /* ignore */ }
+      }
+      window.addEventListener('storage', function (event) {
+        if (!event) return;
+        if (event.key === store.SYNC_KEY && event.newValue) {
+          try { handleCrossTabSync(JSON.parse(event.newValue)); } catch (err) { /* ignore */ }
+        } else if (event.key === store.KEY && event.newValue) {
+          handleCrossTabSync({ type: 'saved', rev: store.revision + 1 });
+        }
+      });
+    }
 
     $('#newTradeBtn').addEventListener('click', function () { openTradeModal(); });
     $('#newNoteBtn').addEventListener('click', function () { openNoteModal(); });
@@ -6721,7 +6797,9 @@
     renderQuality: renderQuality,
     tradeRowHtml: tradeRowHtml,
     openTradeScreenshot: openTradeScreenshot,
-    stepLightbox: stepLightbox
+    stepLightbox: stepLightbox,
+    handleCrossTabSync: handleCrossTabSync,
+    reloadFromOtherTab: reloadFromOtherTab
   };
 
   if (document.readyState === 'loading') {

@@ -772,3 +772,50 @@ test('load picks fresher localStorage snapshot over stale IndexedDB after fallba
     ['old-1', 'new-2']
   );
 });
+
+test('two tabs sharing storage detect revision conflict, preserve Tab B trade and screenshot, and skip GC (FIX-04)', async function () {
+  const journalAdapter = memoryAdapter();
+  const blobAdapter = memoryAdapter();
+  const sharedStorage = loadTradeJournal().storage;
+
+  const tabA = loadTradeJournal(null, { storage: sharedStorage });
+  tabA.TJ.blobStore.configure(blobAdapter);
+  tabA.TJ.blobStore.configureJournal(journalAdapter);
+
+  // Seed initial state (rev 1)
+  tabA.TJ.store.state.trades = [tabA.TJ.store.normalizeTrade(Object.assign(trade(), { id: 'seed-1', screenshot: '' }))];
+  assert.equal(await tabA.TJ.store.save(), true);
+
+  // Open Tab B on the same storage + IDB and load rev 1
+  const tabB = loadTradeJournal(null, { storage: sharedStorage });
+  tabB.TJ.blobStore.configure(blobAdapter);
+  tabB.TJ.blobStore.configureJournal(journalAdapter);
+  assert.equal(await tabB.TJ.store.load(), true);
+
+  // Tab B adds a trade with a new screenshot and saves (rev 2)
+  const shotRefB = await tabB.TJ.store.saveScreenshot(PNG);
+  const shotIdB = tabB.TJ.blobStore.idFromRef(shotRefB);
+  assert.equal(blobAdapter.data.has(shotIdB), true);
+  tabB.TJ.store.state.trades.push(tabB.TJ.store.normalizeTrade(Object.assign(trade(), {
+    id: 'tabB-2',
+    screenshot: shotRefB
+  })));
+  assert.equal(await tabB.TJ.store.save(), true);
+
+  // Tab A still holds stale rev 1 and tries to save its own edit -> must reject with conflict
+  tabA.TJ.store.state.trades.push(tabA.TJ.store.normalizeTrade(Object.assign(trade(), {
+    id: 'tabA-stale',
+    screenshot: ''
+  })));
+  const okA = await tabA.TJ.store.save();
+  assert.equal(okA, false);
+  assert.equal(tabA.TJ.store.lastSaveConflict, true);
+
+  // Tab B's trade and screenshot must remain intact
+  const stored = JSON.parse(journalAdapter.data.get(tabA.TJ.store.KEY));
+  assert.deepEqual(
+    stored.accounts[0].trades.map(function (t) { return t.id; }),
+    ['seed-1', 'tabB-2']
+  );
+  assert.equal(blobAdapter.data.has(shotIdB), true);
+});

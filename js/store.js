@@ -8,6 +8,8 @@
   // discovered and migrated in place instead of being replaced with demo data.
   const KEY = 'tradejournal.v1';
   const META_KEY = 'tradejournal.meta';
+  const SYNC_KEY = 'tradejournal.sync';
+  const TAB_ID = U.uid();
   const SCHEMA_VERSION = 4;
   const DEFAULT_ACCOUNT_NAME = 'Основной счёт';
   const MAX_EXITS = 50;
@@ -48,7 +50,9 @@
   let pendingMigration = false;
   let idbJournalActive = false;
   let storageRevision = 0;
+  let lastSaveConflict = false;
   let webSaveChain = Promise.resolve();
+  let syncChannel = null;
   let cacheRevision = 0;
   let dayPnlCache = null;
   let pnlEventsCache = null;
@@ -873,6 +877,7 @@
 
     root = normalizeData(winner.parsed);
     storageRevision = winner.revision;
+    lastSaveConflict = false;
     invalidateCache();
     pendingMigration = !(winner.parsed.version === SCHEMA_VERSION && Array.isArray(winner.parsed.accounts));
     loadError = null;
@@ -920,6 +925,54 @@
     return idbRaw !== null ? idbRaw : localRaw;
   }
 
+  function getSyncChannel() {
+    if (desktop || syncChannel) return syncChannel;
+    if (typeof BroadcastChannel !== 'function') return null;
+    try {
+      syncChannel = new BroadcastChannel('tradejournal-sync');
+    } catch (err) {
+      syncChannel = null;
+    }
+    return syncChannel;
+  }
+
+  function broadcastSync(type, revision) {
+    if (desktop) return;
+    const payload = { type: type, rev: revision, tabId: TAB_ID, ts: Date.now() };
+    try {
+      localStorage.setItem(SYNC_KEY, JSON.stringify(payload));
+    } catch (err) { /* ignore */ }
+    const ch = getSyncChannel();
+    if (ch) {
+      try { ch.postMessage(payload); } catch (err) { /* ignore */ }
+    }
+  }
+
+  function withStorageLock(task) {
+    if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+      return navigator.locks.request('tradejournal-storage', task);
+    }
+    return Promise.resolve().then(task);
+  }
+
+  async function readStoredRevision() {
+    const journalStore = getJournalStore();
+    let idbRaw = null;
+    if (journalStore && typeof journalStore.get === 'function') {
+      try {
+        const stored = await journalStore.get(KEY);
+        if (stored !== null && stored !== undefined && stored !== '') idbRaw = stored;
+      } catch (err) { /* ignore */ }
+    }
+    const localRaw = readLocalJournalRaw();
+    const idbCand = parseJournalCandidate(idbRaw);
+    const localCand = parseJournalCandidate(localRaw);
+    let rev = 0;
+    if (idbCand && !idbCand.error && idbCand.revision > rev) rev = idbCand.revision;
+    if (localCand && !localCand.error && localCand.revision > rev) rev = localCand.revision;
+    return rev;
+  }
+
   function enqueueWebWrite(task) {
     const run = webSaveChain.then(task, task);
     webSaveChain = run.then(function () {}, function () {});
@@ -931,26 +984,34 @@
       try {
         await desktop.clear();
         storageRevision = 0;
+        lastSaveConflict = false;
         return true;
       } catch (err) {
         return false;
       }
     }
-    return enqueueWebWrite(async function () {
-      let cleared = true;
-      const journalStore = getJournalStore();
-      if (journalStore && typeof journalStore.remove === 'function') {
-        try { await journalStore.remove(KEY); } catch (err) { cleared = false; }
-      }
-      try { localStorage.removeItem(KEY); } catch (err) { cleared = false; }
-      idbJournalActive = false;
-      if (cleared) storageRevision = 0;
-      return cleared;
+    return enqueueWebWrite(function () {
+      return withStorageLock(async function () {
+        let cleared = true;
+        const journalStore = getJournalStore();
+        if (journalStore && typeof journalStore.remove === 'function') {
+          try { await journalStore.remove(KEY); } catch (err) { cleared = false; }
+        }
+        try { localStorage.removeItem(KEY); } catch (err) { cleared = false; }
+        idbJournalActive = false;
+        if (cleared) {
+          storageRevision = 0;
+          lastSaveConflict = false;
+          broadcastSync('cleared', 0);
+        }
+        return cleared;
+      });
     });
   }
 
   async function save() {
     invalidateCache();
+    lastSaveConflict = false;
     if (desktop) {
       const raw = JSON.stringify(root);
       try {
@@ -963,42 +1024,52 @@
       }
     }
     const snapshot = JSON.parse(JSON.stringify(root));
-    return enqueueWebWrite(async function () {
-      const nextRevision = storageRevision + 1;
-      snapshot.revision = nextRevision;
-      snapshot.savedAt = new Date().toISOString();
-      const raw = JSON.stringify(snapshot);
-      const journalStore = getJournalStore();
-      if (journalStore && typeof journalStore.put === 'function' && typeof journalStore.get === 'function') {
+    return enqueueWebWrite(function () {
+      return withStorageLock(async function () {
+        const storedRev = await readStoredRevision();
+        if (storedRev !== storageRevision) {
+          lastSaveConflict = true;
+          console.warn('TradeJournal: конфликт ревизии — данные изменены в другой вкладке');
+          return false;
+        }
+        const nextRevision = storageRevision + 1;
+        snapshot.revision = nextRevision;
+        snapshot.savedAt = new Date().toISOString();
+        const raw = JSON.stringify(snapshot);
+        const journalStore = getJournalStore();
+        if (journalStore && typeof journalStore.put === 'function' && typeof journalStore.get === 'function') {
+          try {
+            await journalStore.put(KEY, raw);
+            const verified = await journalStore.get(KEY);
+            if (verified !== raw) throw new Error('Round-trip check failed');
+            removeLocalJournalRaw();
+            storageRevision = nextRevision;
+            idbJournalActive = true;
+            pendingMigration = false;
+            broadcastSync('saved', nextRevision);
+            requestPersistentStorageOnce();
+            try { await gcScreenshots(); } catch (err) { /* ignore */ }
+            return true;
+          } catch (err) {
+            console.warn('TradeJournal: не удалось сохранить журнал в IndexedDB, пробуем localStorage', err);
+          }
+        }
         try {
-          await journalStore.put(KEY, raw);
-          const verified = await journalStore.get(KEY);
-          if (verified !== raw) throw new Error('Round-trip check failed');
-          removeLocalJournalRaw();
+          localStorage.setItem(KEY, raw);
+          if (journalStore && typeof journalStore.remove === 'function') {
+            try { await journalStore.remove(KEY); } catch (err) { /* ignore */ }
+          }
           storageRevision = nextRevision;
-          idbJournalActive = true;
+          idbJournalActive = false;
           pendingMigration = false;
-          requestPersistentStorageOnce();
+          broadcastSync('saved', nextRevision);
           try { await gcScreenshots(); } catch (err) { /* ignore */ }
           return true;
         } catch (err) {
-          console.warn('TradeJournal: не удалось сохранить журнал в IndexedDB, пробуем localStorage', err);
+          console.warn('TradeJournal: не удалось сохранить данные', err);
+          return false;
         }
-      }
-      try {
-        localStorage.setItem(KEY, raw);
-        if (journalStore && typeof journalStore.remove === 'function') {
-          try { await journalStore.remove(KEY); } catch (err) { /* ignore */ }
-        }
-        storageRevision = nextRevision;
-        idbJournalActive = false;
-        pendingMigration = false;
-        try { await gcScreenshots(); } catch (err) { /* ignore */ }
-        return true;
-      } catch (err) {
-        console.warn('TradeJournal: не удалось сохранить данные', err);
-        return false;
-      }
+      });
     });
   }
 
@@ -1973,6 +2044,8 @@
   NS.store = {
     KEY: KEY,
     META_KEY: META_KEY,
+    SYNC_KEY: SYNC_KEY,
+    TAB_ID: TAB_ID,
     SCHEMA_VERSION: SCHEMA_VERSION,
     DEFAULT_ACCOUNT_NAME: DEFAULT_ACCOUNT_NAME,
     DEFAULT_SETTINGS: DEFAULT_SETTINGS,
@@ -1988,6 +2061,8 @@
     get loadError() { return loadError; },
     get needsMigration() { return pendingMigration; },
     get usesIdbJournal() { return idbJournalActive; },
+    get revision() { return storageRevision; },
+    get lastSaveConflict() { return lastSaveConflict; },
     hasStored: hasStored,
     isJournalData: isJournalData,
     analyzeImport: analyzeImport,
