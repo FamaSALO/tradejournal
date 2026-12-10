@@ -1,0 +1,421 @@
+(function () {
+  'use strict';
+
+  const NS = window.TJ = window.TJ || {};
+  const U = NS.utils;
+  const MAX_HISTORY_PAGES = 4;
+  const HISTORY_PAGE_SIZE = 50;
+  const MAX_EVENT_FETCHES = 40;
+
+  function num(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const parsed = U.parseNum(value);
+    return parsed !== null && Number.isFinite(parsed) ? parsed : null;
+  }
+
+  function absNum(value) {
+    const parsed = num(value);
+    return parsed === null ? null : Math.abs(parsed);
+  }
+
+  function positiveNum(value) {
+    const parsed = absNum(value);
+    return parsed !== null && parsed > 0 ? parsed : null;
+  }
+
+  function roundPrice(value) {
+    if (!Number.isFinite(value)) return null;
+    return Math.round(value * 1e8) / 1e8;
+  }
+
+  function normalizeTicker(raw) {
+    const text = U.asString(raw).trim().toUpperCase().replace(/[^A-Z0-9._/]/g, '');
+    return text.replace(/[-/]/g, '').slice(0, 40);
+  }
+
+  function buildMarketMap(markets) {
+    const map = {};
+    (Array.isArray(markets) ? markets : []).forEach(function (market) {
+      if (!market || typeof market !== 'object' || !market.id) return;
+      const cfg = market.config && typeof market.config === 'object' ? market.config : {};
+      const ticker = normalizeTicker(cfg.ticker || (U.asString(cfg.baseAsset) + U.asString(cfg.quoteAsset)) || cfg.name);
+      if (ticker) {
+        map[String(market.id)] = {
+          ticker: ticker,
+          baseAsset: U.asString(cfg.baseAsset).trim(),
+          quoteAsset: U.asString(cfg.quoteAsset).trim(),
+          name: U.asString(cfg.name).trim()
+        };
+      }
+    });
+    return map;
+  }
+
+  function dateInZone(isoUtc, timeZone, fallbackDate) {
+    const utc = U.normalizeUtc(isoUtc);
+    if (utc) {
+      const zoned = U.utcToZoned(utc, timeZone);
+      if (zoned && zoned.date) return zoned.date;
+    }
+    return fallbackDate || U.todayISO(timeZone);
+  }
+
+  function eventExecutionPrice(event) {
+    const quote = absNum(event && event.exchangedQuote);
+    const base = positiveNum(event && event.exchangedBase);
+    if (quote !== null && quote > 0 && base !== null) {
+      return roundPrice(quote / base);
+    }
+    const order = event && event.order && typeof event.order === 'object' ? event.order : null;
+    const idxPrice = order ? positiveNum(order.indexPrice) : null;
+    if (idxPrice !== null) return roundPrice(idxPrice);
+    const trigger = order ? positiveNum(order.triggerPrice) : null;
+    return trigger !== null ? roundPrice(trigger) : null;
+  }
+
+  function sortEventsAsc(events) {
+    return (Array.isArray(events) ? events : []).slice().sort(function (a, b) {
+      const va = Number(a && a.version);
+      const vb = Number(b && b.version);
+      if (Number.isFinite(va) && Number.isFinite(vb) && va !== vb) return va - vb;
+      const ta = Date.parse(a && a.lastUpdatedAt ? a.lastUpdatedAt : '') || 0;
+      const tb = Date.parse(b && b.lastUpdatedAt ? b.lastUpdatedAt : '') || 0;
+      return ta - tb;
+    });
+  }
+
+  function positionToTradeDraft(position, events, marketMap, timeZone) {
+    if (!position || typeof position !== 'object') return null;
+    const externalId = U.asString(position.idx || position.id).trim().slice(0, 80);
+    if (!externalId) return null;
+
+    const tz = U.validTimeZone(timeZone) ? timeZone : U.systemTimeZone();
+    const openedUtc = U.normalizeUtc(position.openedAt);
+    const openedZoned = openedUtc ? U.utcToZoned(openedUtc, tz) : null;
+    const openDate = openedZoned ? openedZoned.date : U.todayISO(tz);
+    const openTime = openedZoned ? openedZoned.time : '';
+
+    const marketEntry = marketMap && position.market ? marketMap[String(position.market)] : null;
+    const symbol = (marketEntry && marketEntry.ticker)
+      || normalizeTicker(position.symbol || position.ticker)
+      || ('UPSCALE-' + U.asString(position.market || externalId).slice(0, 8).toUpperCase());
+    if (!symbol) return null;
+
+    const side = position.direction === 'short' ? 'short' : 'long';
+    const orderedEvents = sortEventsAsc(events);
+    const entries = [];
+    const exits = [];
+    let initialStop = null;
+    let currentStop = null;
+    let target = null;
+    let eventFeesSum = 0;
+    let hasEventFees = false;
+
+    orderedEvents.forEach(function (ev, idx) {
+      if (!ev || typeof ev !== 'object') return;
+      const evName = U.asString(ev.eventName);
+      const evDate = dateInZone(ev.lastUpdatedAt || ev.closedAt || ev.openedAt, tz, openDate);
+      const evFee = absNum(ev.feeInEvent);
+      if (evFee !== null) {
+        eventFeesSum += evFee;
+        hasEventFees = true;
+      }
+      const order = ev.order && typeof ev.order === 'object' ? ev.order : null;
+      if (order) {
+        const sl = positiveNum(order.stopTriggerPrice);
+        if (sl !== null) {
+          if (initialStop === null) initialStop = roundPrice(sl);
+          currentStop = roundPrice(sl);
+        }
+        const tp = positiveNum(order.takeTriggerPrice);
+        if (tp !== null) target = roundPrice(tp);
+      }
+
+      if (evName === 'increasePosition') {
+        const qty = positiveNum(ev.exchangedBase) || positiveNum(ev.size);
+        const price = eventExecutionPrice(ev);
+        if (qty !== null && price !== null) {
+          entries.push({
+            id: 'up-in-' + externalId.slice(0, 24) + '-' + (ev.version !== undefined ? ev.version : idx),
+            qty: roundPrice(qty),
+            price: price,
+            date: evDate
+          });
+        }
+      } else if (evName === 'closePosition' || evName === 'liquidate' || evName === 'forceClose') {
+        const qty = positiveNum(ev.exchangedBase);
+        const price = eventExecutionPrice(ev);
+        if (qty !== null && price !== null) {
+          exits.push({
+            id: 'up-out-' + externalId.slice(0, 24) + '-' + (ev.version !== undefined ? ev.version : idx),
+            qty: roundPrice(qty),
+            price: price,
+            date: evDate,
+            fees: evFee !== null ? roundPrice(evFee) : 0
+          });
+        }
+      }
+    });
+
+    const summarySize = positiveNum(position.size);
+    const summaryNotional = positiveNum(position.notional);
+    const summaryEntry = (summarySize !== null && summaryNotional !== null)
+      ? roundPrice(summaryNotional / summarySize)
+      : null;
+
+    let entryPrice = summaryEntry;
+    let qty = summarySize;
+    if (entries.length) {
+      let totalQty = 0;
+      let weighted = 0;
+      entries.forEach(function (leg) {
+        totalQty += leg.qty;
+        weighted += leg.qty * leg.price;
+      });
+      if (totalQty > 0) {
+        qty = roundPrice(totalQty);
+        entryPrice = roundPrice(weighted / totalQty);
+      }
+    }
+
+    const totalFees = absNum(position.fee);
+    const fees = totalFees !== null ? roundPrice(totalFees) : (hasEventFees ? roundPrice(eventFeesSum) : 0);
+
+    // Fallback for closed positions when event history wasn't fetched
+    const isClosed = position.status === 'closed' || position.status === 'liquidated';
+    if (isClosed && !exits.length && qty !== null && entryPrice !== null) {
+      let fallbackExitPrice = eventExecutionPrice(position);
+      const realizedPnl = num(position.pnl);
+      if (fallbackExitPrice === null && realizedPnl !== null && qty > 0) {
+        const gross = realizedPnl + (fees || 0);
+        const diff = gross / qty;
+        const computed = side === 'long' ? entryPrice + diff : entryPrice - diff;
+        if (Number.isFinite(computed) && computed > 0) fallbackExitPrice = roundPrice(computed);
+      }
+      if (fallbackExitPrice !== null) {
+        exits.push({
+          id: 'up-out-' + externalId.slice(0, 24) + '-close',
+          qty: qty,
+          price: fallbackExitPrice,
+          date: dateInZone(position.closedAt || position.lastUpdatedAt, tz, openDate),
+          fees: fees || 0
+        });
+      }
+    }
+
+    if (entryPrice === null || qty === null || qty <= 0) return null;
+
+    const draft = {
+      externalSource: 'upscale',
+      externalId: externalId,
+      date: openDate,
+      time: openTime,
+      timeUtc: openedUtc,
+      symbol: symbol,
+      side: side,
+      entry: entryPrice,
+      qty: qty,
+      multiplier: 1,
+      fees: fees || 0,
+      stop: initialStop,
+      currentStop: currentStop !== null && currentStop !== initialStop ? currentStop : null,
+      target: target,
+      entries: entries.length > 1 ? entries : [],
+      exits: exits
+    };
+    return draft;
+  }
+
+  function syncSignature(trade) {
+    if (!trade) return '';
+    return JSON.stringify({
+      date: trade.date,
+      time: trade.time,
+      timeUtc: trade.timeUtc,
+      symbol: trade.symbol,
+      side: trade.side,
+      entry: trade.entry,
+      exit: trade.exit,
+      qty: trade.qty,
+      fees: trade.fees,
+      stop: trade.stop,
+      currentStop: trade.currentStop,
+      target: trade.target,
+      entries: (trade.entries || []).map(function (e) { return [e.qty, e.price, e.date]; }),
+      exits: (trade.exits || []).map(function (e) { return [e.qty, e.price, e.date, e.fees]; })
+    });
+  }
+
+  function mergePositionsIntoTrades(existingTrades, drafts, storeApi, timeZone) {
+    const list = Array.isArray(existingTrades) ? existingTrades.slice() : [];
+    const byExternalId = new Map();
+    list.forEach(function (trade, index) {
+      if (trade && trade.externalSource === 'upscale' && trade.externalId) {
+        byExternalId.set(trade.externalId, index);
+      }
+    });
+
+    let added = 0;
+    let updated = 0;
+    let unchanged = 0;
+
+    (Array.isArray(drafts) ? drafts : []).forEach(function (draft) {
+      if (!draft || !draft.externalId) return;
+      const existingIdx = byExternalId.get(draft.externalId);
+      if (existingIdx === undefined) {
+        const created = storeApi.normalizeTrade(draft, { timeZone: timeZone });
+        if (!created) return;
+        byExternalId.set(draft.externalId, list.length);
+        list.push(created);
+        added++;
+        return;
+      }
+
+      const current = list[existingIdx];
+      const mergedRaw = Object.assign({}, current, {
+        id: current.id,
+        externalSource: 'upscale',
+        externalId: draft.externalId,
+        date: draft.date,
+        time: draft.time,
+        timeUtc: draft.timeUtc || current.timeUtc,
+        symbol: draft.symbol,
+        side: draft.side,
+        entry: draft.entry,
+        qty: draft.qty,
+        fees: draft.fees,
+        entries: draft.entries,
+        exits: draft.exits,
+        stop: current.stop !== null && current.stop !== undefined ? current.stop : draft.stop,
+        currentStop: draft.currentStop !== null && draft.currentStop !== undefined ? draft.currentStop : current.currentStop,
+        target: current.target !== null && current.target !== undefined ? current.target : draft.target,
+        // Preserve manual trader annotations
+        setup: current.setup,
+        emotion: current.emotion,
+        discipline: current.discipline,
+        tags: current.tags,
+        notes: current.notes,
+        checklist: current.checklist,
+        screenshot: current.screenshot,
+        screenshots: current.screenshots
+      });
+      const normalized = storeApi.normalizeTrade(mergedRaw, { timeZone: timeZone });
+      if (!normalized) return;
+      if (syncSignature(current) === syncSignature(normalized)) {
+        unchanged++;
+        return;
+      }
+      list[existingIdx] = normalized;
+      updated++;
+    });
+
+    return {
+      trades: list,
+      added: added,
+      updated: updated,
+      unchanged: unchanged,
+      changed: added > 0 || updated > 0
+    };
+  }
+
+  async function syncAccount(desktop, storeApi, tjAccountId, upscaleAccountId) {
+    if (!desktop || typeof desktop.upscaleRequest !== 'function') {
+      throw new Error('Интеграция Upscale доступна только в настольном приложении.');
+    }
+    const account = storeApi.accountById(tjAccountId);
+    if (!account) {
+      throw new Error('Счёт TradeJournal не найден.');
+    }
+    const timeZone = (account.settings && account.settings.timezone) || U.systemTimeZone();
+
+    const marketsRaw = await desktop.upscaleRequest(tjAccountId, {
+      kind: 'markets',
+      id: upscaleAccountId
+    });
+    const marketMap = buildMarketMap(marketsRaw);
+
+    const activeRaw = await desktop.upscaleRequest(tjAccountId, {
+      kind: 'active',
+      id: upscaleAccountId
+    });
+    const positionsById = new Map();
+    const recordPos = function (pos) {
+      if (!pos || typeof pos !== 'object') return;
+      const id = U.asString(pos.idx || pos.id).trim();
+      if (!id) return;
+      const prev = positionsById.get(id);
+      if (!prev || Number(pos.version || 0) >= Number(prev.version || 0)) {
+        positionsById.set(id, pos);
+      }
+    };
+
+    (Array.isArray(activeRaw) ? activeRaw : []).forEach(recordPos);
+
+    for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
+      const offset = page * HISTORY_PAGE_SIZE;
+      const historyPage = await desktop.upscaleRequest(tjAccountId, {
+        kind: 'history',
+        id: upscaleAccountId,
+        limit: HISTORY_PAGE_SIZE,
+        offset: offset
+      });
+      const items = historyPage && Array.isArray(historyPage.data)
+        ? historyPage.data
+        : (Array.isArray(historyPage) ? historyPage : []);
+      items.forEach(recordPos);
+      const totalCount = historyPage && Number.isFinite(Number(historyPage.totalCount))
+        ? Number(historyPage.totalCount)
+        : items.length;
+      if (items.length < HISTORY_PAGE_SIZE || offset + items.length >= totalCount) break;
+    }
+
+    const positions = Array.from(positionsById.values());
+    const drafts = [];
+    let eventFetches = 0;
+    for (let i = 0; i < positions.length; i++) {
+      const pos = positions[i];
+      const posId = U.asString(pos.idx || pos.id).trim();
+      let events = [];
+      if (posId && eventFetches < MAX_EVENT_FETCHES) {
+        eventFetches++;
+        try {
+          const rawEvents = await desktop.upscaleRequest(tjAccountId, {
+            kind: 'positionEvents',
+            id: posId
+          });
+          if (Array.isArray(rawEvents)) events = rawEvents;
+        } catch (err) {
+          events = [];
+        }
+      }
+      const draft = positionToTradeDraft(pos, events, marketMap, timeZone);
+      if (draft) drafts.push(draft);
+    }
+
+    // Re-lookup target account in case accounts changed during network I/O
+    const targetAccount = storeApi.accountById(tjAccountId);
+    if (!targetAccount) {
+      return { added: 0, updated: 0, unchanged: 0, total: positions.length, changed: false };
+    }
+    const merged = mergePositionsIntoTrades(targetAccount.trades, drafts, storeApi, timeZone);
+    if (merged.changed) {
+      targetAccount.trades = merged.trades;
+      targetAccount.demo = false;
+      storeApi.invalidateCache();
+    }
+    return {
+      added: merged.added,
+      updated: merged.updated,
+      unchanged: merged.unchanged,
+      total: positions.length,
+      changed: merged.changed
+    };
+  }
+
+  NS.upscale = {
+    buildMarketMap: buildMarketMap,
+    positionToTradeDraft: positionToTradeDraft,
+    mergePositionsIntoTrades: mergePositionsIntoTrades,
+    syncAccount: syncAccount
+  };
+})();

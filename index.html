@@ -896,6 +896,55 @@
             </div>
           </article>
 
+          <article class="card span-12 desktop-upscale-card" id="upscaleCard" hidden>
+            <header class="card-head">
+              <div class="card-title">
+                <h2>Интеграция Upscale</h2>
+                <p>Автоматическая синхронизация открытых и закрытых сделок из проп-счёта Upscale</p>
+              </div>
+              <span class="desktop-badge">Только чтение</span>
+            </header>
+
+            <div class="upscale-grid">
+              <div class="field">
+                <div class="field-head">
+                  <label for="upscaleApiKey">API-ключ Upscale</label>
+                  <span class="upscale-key-badge" id="upscaleKeyStatus">Не подключён</span>
+                </div>
+                <div class="upscale-key-row">
+                  <input type="password" id="upscaleApiKey" autocomplete="off" spellcheck="false" placeholder="usk_...">
+                  <button type="button" class="btn btn-primary btn-sm" id="upscaleSaveKeyBtn">Сохранить ключ</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="upscaleCheckBtn">Проверить</button>
+                  <button type="button" class="btn btn-danger-ghost btn-sm" id="upscaleDisconnectBtn" disabled>Отключить</button>
+                </div>
+                <small class="field-hint">Ключ хранится только в системном хранилище ОС (Windows Credential Manager / macOS Keychain) и никогда не попадает в журнал, бэкапы или экспорт. Рекомендуем использовать read-only API-ключ, если провайдер поддерживает разграничение прав.</small>
+              </div>
+
+              <div class="upscale-sync-row">
+                <label class="field upscale-account-field">
+                  <span>Счёт Upscale</span>
+                  <select id="upscaleAccountSelect">
+                    <option value="">Сначала нажмите «Проверить»</option>
+                  </select>
+                </label>
+                <label class="field upscale-interval-field">
+                  <span>Интервал</span>
+                  <select id="upscaleIntervalSelect">
+                    <option value="15">15 сек</option>
+                    <option value="20" selected>20 сек</option>
+                    <option value="30">30 сек</option>
+                  </select>
+                </label>
+                <label class="backup-encrypt-toggle upscale-auto-toggle">
+                  <input type="checkbox" id="upscaleAutoSyncToggle">
+                  <span>Автосинхронизация</span>
+                </label>
+                <button type="button" class="btn btn-ghost" id="upscaleSyncNowBtn" disabled>Синхронизировать</button>
+              </div>
+              <p class="muted small" id="upscaleSyncStatus" role="status">Подключите API-ключ и выберите счёт Upscale с включённой опцией api_trading.</p>
+            </div>
+          </article>
+
           <article class="card span-12 about-card">
             <div class="about-logo" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17.5 8.5 12l4 3L21 6"/><path d="M15 6h6v6"/></svg>
@@ -1312,6 +1361,7 @@
 <script src="js/csv.js"></script>
 <script src="js/crypto.js"></script>
 <script src="js/zip.js"></script>
+<script src="js/upscale.js"></script>
 <script src="js/pwa.js"></script>
 <script src="js/charts.js"></script>
 <script src="js/app.js"></script>

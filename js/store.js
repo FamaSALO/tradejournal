@@ -439,7 +439,9 @@
     const stopVal = boundedNum(raw.stop);
     const currentStopVal = boundedNum(raw.currentStop);
     const targetVal = boundedNum(raw.target);
-    return {
+    const externalSource = asString(raw.externalSource).trim().slice(0, 32);
+    const externalId = asString(raw.externalId).trim().slice(0, 80);
+    const normalized = {
       id: rawId || U.uid(),
       date: date,
       time: time,
@@ -465,6 +467,9 @@
       screenshot: shot,
       screenshots: screenshots
     };
+    if (externalSource) normalized.externalSource = externalSource;
+    if (externalId) normalized.externalId = externalId;
+    return normalized;
   }
 
   function normalizeTradeChecklist(raw) {
@@ -612,6 +617,22 @@
     return out;
   }
 
+  function normalizeUpscaleSettings(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    // Strict whitelist: API keys and tokens must NEVER be persisted in journal settings.
+    const accountId = asString(raw.accountId).trim().slice(0, 80);
+    const intervalRaw = U.parseNum(raw.intervalSec);
+    const intervalSec = intervalRaw !== null ? U.clamp(Math.round(intervalRaw), 15, 60) : 20;
+    const lastSyncAt = U.normalizeUtc(raw.lastSyncAt) || '';
+    if (!accountId && !raw.autoSync && !lastSyncAt) return null;
+    return {
+      accountId: accountId,
+      autoSync: Boolean(raw.autoSync),
+      intervalSec: intervalSec,
+      lastSyncAt: lastSyncAt
+    };
+  }
+
   function normalizeSettings(raw) {
     raw = raw && typeof raw === 'object' ? raw : {};
     const currency = asString(raw.currency).trim().slice(0, 3);
@@ -619,7 +640,7 @@
     const risk = U.parseNum(raw.riskPercent);
     const daily = U.parseNum(raw.dailyLossLimit);
     const maxTrades = U.parseNum(raw.maxTradesPerDay);
-    return {
+    const settings = {
       currency: currency || '$',
       startBalance: startBalance !== null && startBalance >= 0 ? startBalance : 10000,
       riskPercent: risk !== null && risk >= 0 ? U.clamp(risk, 0, 100) : 1,
@@ -631,6 +652,9 @@
       feePresets: normalizeFeePresets(raw.feePresets),
       checklist: normalizeChecklistRules(raw.checklist)
     };
+    const upscale = normalizeUpscaleSettings(raw.upscale);
+    if (upscale) settings.upscale = upscale;
+    return settings;
   }
 
   function normalizeProfile(raw, legacyName) {

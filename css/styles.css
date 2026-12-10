@@ -2325,6 +2325,45 @@ body:has(.modal:not([hidden])) .toasts { top: 14px; right: auto; bottom: auto; l
   gap: 12px;
 }
 
+.upscale-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.upscale-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.upscale-key-row input {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+.upscale-key-badge {
+  font-size: 11px;
+  color: var(--muted);
+}
+.upscale-key-badge.is-connected {
+  color: var(--green);
+}
+.upscale-sync-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+.upscale-account-field {
+  flex: 1 1 240px;
+  min-width: 200px;
+}
+.upscale-interval-field {
+  flex: 0 0 110px;
+}
+.upscale-auto-toggle {
+  margin: 0 0 9px;
+}
+
 @media (max-width: 780px) {
   .report-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

@@ -222,6 +222,22 @@
 
     openReleasePage: function (url) {
       return call('open_release_page', { url: url || '' });
+    },
+
+    upscaleStatus: function (accountId) {
+      return call('upscale_status', { accountId: accountId });
+    },
+
+    upscaleSaveKey: function (accountId, apiKey) {
+      return call('upscale_save_key', { accountId: accountId, apiKey: apiKey });
+    },
+
+    upscaleDeleteKey: function (accountId) {
+      return call('upscale_delete_key', { accountId: accountId });
+    },
+
+    upscaleRequest: function (accountId, request) {
+      return call('upscale_request', { accountId: accountId, request: request });
     }
   };
 })();

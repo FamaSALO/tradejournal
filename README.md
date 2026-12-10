@@ -163,6 +163,14 @@ If WebView2 is missing from the system, the installer downloads and installs it.
 
 On first launch, the app shows a demo journal. Data from the web version or the old Electron version can be migrated through **Settings → Export JSON** and then **Settings → Import JSON / ZIP**. The import button accepts both JSON and a ZIP export: `journal.json` is extracted from the archive automatically. Before replacing the journal, the app shows a dry-run report: how many current trades will be replaced and how many trades from the file will be skipped, with reasons — for example, "no symbol: 2, invalid date: 1". Trades without a symbol or with an invalid date are not imported, so they cannot silently take today's date; other accounts, trades, notes, and screenshots are imported with warnings about losses. If `%APPDATA%\TradeJournal\journal.json` already exists, the app automatically migrates the old format to the new one: previous settings, trades, and notes go into the **Main account**, and embedded screenshots are moved to the `screenshots` folder.
 
+### Upscale prop-firm sync (Desktop)
+
+The Windows and macOS desktop apps include an optional read-only **Upscale** integration (**Settings → Upscale integration**):
+
+- Connects over HTTPS strictly to `https://api.upscale.trade` from the Rust backend using `GET`-only requests (accounts, markets, active positions, portfolio history, and position events) with exact `i128` parsing of Upscale `fp9` (`10^9`-scaled) numeric strings.
+- Automatically creates open trades and appends partial/full exits and fees while deduplicating by Upscale position ID (`externalId`) and preserving manual notes, tags, setup, emotion, discipline, and screenshots.
+- **API key security:** the `usk_...` key is stored exclusively in the OS credential store (Windows Credential Manager with DPAPI file fallback; macOS Keychain with `0600` file fallback outside `backups/`), is never written to `journal.json`, backups, or exports, is never returned back to the WebView (only a masked label such as `usk_••••1a2b`), and is deleted immediately on **Disconnect** or account deletion.
+
 ### Auto-update
 
 The Windows app checks for updates at startup and can update without manually downloading the installer:
@@ -376,6 +384,7 @@ js/store.js                 Storage, v4 data model, and metric calculations
 js/csv.js                   CSV parsing, delimiter detection, and import preview
 js/crypto.js                Local Web Crypto (PBKDF2 + AES-256-GCM) backup encryption
 js/zip.js                   ZIP archive creation without external libraries
+js/upscale.js               Read-only Upscale position sync and deduplication
 js/pwa.js                   Service worker registration and update banner
 js/desktop-bridge.js        Bridge between the UI and Tauri
 js/sample.js                Demo data generator
@@ -387,6 +396,7 @@ sw.js                       Service worker with versioned cache
 assets/icons/               PWA 192/512, maskable, and apple-touch-icon icons
 assets/og-image.png         Open Graph and Twitter cover
 src-tauri/src/lib.rs        Rust commands, file storage, backups, and updates
+src-tauri/src/upscale.rs    Read-only Upscale HTTPS client, fp9 parser, and OS secret store
 src-tauri/src/main.rs       Desktop app entry point
 src-tauri/tauri.conf.json   Window, CSP, NSIS, WebView2, and auto-update
 src-tauri/tauri.macos.conf.json  macOS build: DMG, icon.icns, minimum version

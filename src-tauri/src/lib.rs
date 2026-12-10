@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
 
+mod upscale;
+
 const MAX_STORAGE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES: usize = 6 * 1024 * 1024;
 const MAX_SCREENSHOT_B64_LEN: usize = MAX_SCREENSHOT_BYTES.div_ceil(3) * 4;
@@ -2032,7 +2034,11 @@ pub fn run() {
             save_download_abort,
             open_release_page,
             update_check,
-            update_install
+            update_install,
+            upscale::upscale_status,
+            upscale::upscale_save_key,
+            upscale::upscale_delete_key,
+            upscale::upscale_request
         ])
         .build(tauri::generate_context!())
         .expect("error while building TradeJournal")

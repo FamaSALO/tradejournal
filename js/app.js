@@ -3183,7 +3183,10 @@
     if (!desktop) renderWebStorageEstimate();
     renderBackupMeta();
 
-    if (desktop) refreshDesktopBackups();
+    if (desktop) {
+      refreshDesktopBackups();
+      renderUpscaleSettings();
+    }
     renderAppearance();
   }
 
@@ -3364,7 +3367,317 @@
       if (!button) return;
       restoreDesktopBackup(button.dataset.backup);
     });
+    initUpscaleUi();
     window.setTimeout(function () { checkDesktopUpdate(false); }, 2500);
+  }
+
+  const upscaleUi = {
+    connected: false,
+    maskedKey: '',
+    accounts: [],
+    syncing: false,
+    timer: null,
+    statusAccountId: ''
+  };
+
+  function getActiveUpscaleConfig() {
+    const cfg = store.state.settings && store.state.settings.upscale;
+    return {
+      accountId: cfg && cfg.accountId ? String(cfg.accountId) : '',
+      autoSync: Boolean(cfg && cfg.autoSync),
+      intervalSec: cfg && Number.isFinite(cfg.intervalSec) ? U.clamp(Math.round(cfg.intervalSec), 15, 60) : 20,
+      lastSyncAt: cfg && cfg.lastSyncAt ? String(cfg.lastSyncAt) : ''
+    };
+  }
+
+  function setActiveUpscaleConfig(patch) {
+    const account = store.activeAccount();
+    if (!account) return;
+    const next = Object.assign(getActiveUpscaleConfig(), patch || {});
+    if (!next.accountId && !next.autoSync && !next.lastSyncAt) {
+      delete account.settings.upscale;
+    } else {
+      account.settings.upscale = {
+        accountId: String(next.accountId || '').trim().slice(0, 80),
+        autoSync: Boolean(next.autoSync),
+        intervalSec: U.clamp(Math.round(Number(next.intervalSec) || 20), 15, 60),
+        lastSyncAt: next.lastSyncAt || ''
+      };
+    }
+  }
+
+  function setUpscaleStatusText(text, tone) {
+    const el = $('#upscaleSyncStatus');
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'muted small' + (tone ? ' ' + tone : '');
+  }
+
+  function renderUpscaleSettings() {
+    const card = $('#upscaleCard');
+    if (!card) return;
+    if (!desktop) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const cfg = getActiveUpscaleConfig();
+    const badge = $('#upscaleKeyStatus');
+    if (badge) {
+      badge.classList.toggle('is-connected', Boolean(upscaleUi.connected));
+      if (upscaleUi.connected) {
+        badge.innerHTML = U.escapeHtml(T('Подключён:')) + ' <code data-i18n-skip>' + U.escapeHtml(upscaleUi.maskedKey || 'usk_••••') + '</code>';
+      } else {
+        badge.textContent = T('Не подключён');
+      }
+    }
+    const select = $('#upscaleAccountSelect');
+    if (select) {
+      const options = [];
+      if (upscaleUi.accounts.length) {
+        upscaleUi.accounts.forEach(function (acc) {
+          const id = String(acc.accountId || '');
+          if (!id) return;
+          const phase = acc.currentPhase ? String(acc.currentPhase) : (acc.type || '');
+          const bal = acc.accountBalance ? ' · ' + acc.accountBalance : '';
+          const apiFlag = acc.apiTrading === false ? ' (' + T('api_trading выкл.') + ')' : '';
+          const label = id.slice(0, 8) + '…' + (phase ? ' · ' + phase : '') + bal + apiFlag;
+          options.push('<option value="' + U.escapeHtml(id) + '">' + U.escapeHtml(label) + '</option>');
+        });
+      } else if (cfg.accountId) {
+        options.push('<option value="' + U.escapeHtml(cfg.accountId) + '">' + U.escapeHtml(cfg.accountId) + '</option>');
+      } else {
+        options.push('<option value="">' + U.escapeHtml(T('Сначала нажмите «Проверить»')) + '</option>');
+      }
+      select.innerHTML = options.join('');
+      select.value = cfg.accountId || (upscaleUi.accounts[0] && upscaleUi.accounts[0].accountId) || '';
+    }
+    if ($('#upscaleAutoSyncToggle')) {
+      $('#upscaleAutoSyncToggle').checked = cfg.autoSync;
+      $('#upscaleAutoSyncToggle').disabled = !upscaleUi.connected || !cfg.accountId;
+    }
+    if ($('#upscaleIntervalSelect')) {
+      $('#upscaleIntervalSelect').value = String(cfg.intervalSec);
+    }
+    if ($('#upscaleDisconnectBtn')) {
+      $('#upscaleDisconnectBtn').disabled = !upscaleUi.connected;
+    }
+    if ($('#upscaleCheckBtn')) {
+      $('#upscaleCheckBtn').disabled = !upscaleUi.connected;
+    }
+    if ($('#upscaleSyncNowBtn')) {
+      $('#upscaleSyncNowBtn').disabled = !upscaleUi.connected || !cfg.accountId || upscaleUi.syncing;
+    }
+    if (cfg.lastSyncAt && $('#upscaleSyncStatus') && !upscaleUi.syncing) {
+      setUpscaleStatusText(T('Последняя синхронизация: {date}').replace('{date}', formatBackupTime(cfg.lastSyncAt)));
+    }
+  }
+
+  function stopUpscaleTimer() {
+    if (upscaleUi.timer) {
+      clearInterval(upscaleUi.timer);
+      upscaleUi.timer = null;
+    }
+  }
+
+  function scheduleUpscaleAutoSync(runImmediately) {
+    stopUpscaleTimer();
+    if (!desktop || !upscaleUi.connected) return;
+    const cfg = getActiveUpscaleConfig();
+    if (!cfg.autoSync || !cfg.accountId) return;
+    const ms = U.clamp(cfg.intervalSec, 15, 60) * 1000;
+    upscaleUi.timer = setInterval(function () {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      syncUpscaleNow({ manual: false });
+    }, ms);
+    if (runImmediately) {
+      window.setTimeout(function () { syncUpscaleNow({ manual: false }); }, 1500);
+    }
+  }
+
+  async function refreshUpscaleStatus(options) {
+    options = options || {};
+    if (!desktop || typeof desktop.upscaleStatus !== 'function') return;
+    const tjAccountId = store.state.activeAccountId;
+    if (!tjAccountId) return;
+    upscaleUi.statusAccountId = tjAccountId;
+    upscaleUi.accounts = [];
+    try {
+      const res = await desktop.upscaleStatus(tjAccountId);
+      if (upscaleUi.statusAccountId !== tjAccountId) return;
+      upscaleUi.connected = Boolean(res && res.connected);
+      upscaleUi.maskedKey = (res && res.maskedKey) ? String(res.maskedKey) : '';
+    } catch (err) {
+      upscaleUi.connected = false;
+      upscaleUi.maskedKey = '';
+    }
+    renderUpscaleSettings();
+    scheduleUpscaleAutoSync(Boolean(options.syncNow));
+  }
+
+  async function saveUpscaleKey() {
+    if (!desktop || typeof desktop.upscaleSaveKey !== 'function') return false;
+    const input = $('#upscaleApiKey');
+    const rawKey = input ? String(input.value || '').trim() : '';
+    if (input) input.value = '';
+    if (!rawKey) {
+      toast('Введите API-ключ Upscale.', 'error');
+      return false;
+    }
+    const tjAccountId = store.state.activeAccountId;
+    try {
+      const res = await desktop.upscaleSaveKey(tjAccountId, rawKey);
+      upscaleUi.connected = Boolean(res && res.connected);
+      upscaleUi.maskedKey = (res && res.maskedKey) ? String(res.maskedKey) : '';
+      renderUpscaleSettings();
+      toast('API-ключ Upscale сохранён в системном хранилище');
+      await checkUpscaleAccounts(false);
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : T('Не удалось сохранить ключ Upscale.');
+      setUpscaleStatusText(msg, 'error');
+      toast(msg, 'error', null, { skip: true });
+      return false;
+    }
+  }
+
+  async function checkUpscaleAccounts(showToast) {
+    if (!desktop || typeof desktop.upscaleRequest !== 'function') return false;
+    const tjAccountId = store.state.activeAccountId;
+    setUpscaleStatusText(T('Проверяем подключение Upscale…'));
+    try {
+      const list = await desktop.upscaleRequest(tjAccountId, { kind: 'accounts' });
+      const accounts = Array.isArray(list) ? list : [];
+      upscaleUi.accounts = accounts;
+      if (!accounts.length) {
+        setUpscaleStatusText(T('Ключ работает, но счета Upscale не найдены.'), 'warn');
+        renderUpscaleSettings();
+        return true;
+      }
+      const cfg = getActiveUpscaleConfig();
+      const stillValid = accounts.some(function (a) { return a && a.accountId === cfg.accountId; });
+      if (!stillValid) {
+        const preferred = accounts.find(function (a) { return a && a.status === 'active' && a.apiTrading !== false; })
+          || accounts.find(function (a) { return a && a.apiTrading !== false; })
+          || accounts[0];
+        if (preferred && preferred.accountId) {
+          setActiveUpscaleConfig({ accountId: preferred.accountId });
+          await persist();
+        }
+      }
+      const apiEnabledCount = accounts.filter(function (a) { return a && a.apiTrading !== false; }).length;
+      const msg = apiEnabledCount
+        ? T('Найдено счетов Upscale: {count}.').replace('{count}', accounts.length)
+        : T('Счета найдены, но api_trading выключена. Включите её в терминале Upscale.');
+      setUpscaleStatusText(msg, apiEnabledCount ? '' : 'warn');
+      renderUpscaleSettings();
+      scheduleUpscaleAutoSync(false);
+      if (showToast) toast(msg, apiEnabledCount ? 'success' : 'warn', null, { skip: true });
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : T('Не удалось проверить подключение Upscale.');
+      setUpscaleStatusText(msg, 'error');
+      if (showToast) toast(msg, 'error', null, { skip: true });
+      return false;
+    }
+  }
+
+  async function disconnectUpscale() {
+    if (!desktop || typeof desktop.upscaleDeleteKey !== 'function') return false;
+    const tjAccountId = store.state.activeAccountId;
+    stopUpscaleTimer();
+    try {
+      await desktop.upscaleDeleteKey(tjAccountId);
+    } catch (err) {
+      toast(err && err.message ? err.message : T('Не удалось удалить ключ Upscale.'), 'error', null, { skip: true });
+      return false;
+    }
+    upscaleUi.connected = false;
+    upscaleUi.maskedKey = '';
+    upscaleUi.accounts = [];
+    setActiveUpscaleConfig({ accountId: '', autoSync: false, lastSyncAt: '' });
+    await persist();
+    renderUpscaleSettings();
+    setUpscaleStatusText(T('Интеграция Upscale отключена, ключ удалён из хранилища ОС.'));
+    toast('Upscale отключён, API-ключ удалён');
+    return true;
+  }
+
+  async function syncUpscaleNow(options) {
+    options = options || {};
+    if (!desktop || !NS.upscale || upscaleUi.syncing || !upscaleUi.connected) return null;
+    const tjAccountId = store.state.activeAccountId;
+    const cfg = getActiveUpscaleConfig();
+    if (!cfg.accountId) {
+      if (options.manual) toast('Выберите счёт Upscale для синхронизации.', 'warn');
+      return null;
+    }
+    upscaleUi.syncing = true;
+    if (options.manual) setUpscaleStatusText(T('Синхронизация сделок Upscale…'));
+    renderUpscaleSettings();
+    try {
+      const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId);
+      const nowIso = new Date().toISOString();
+      if (store.state.activeAccountId === tjAccountId) {
+        setActiveUpscaleConfig({ lastSyncAt: nowIso });
+      }
+      if (result.changed) {
+        const saved = await persist();
+        if (saved) renderAll();
+      } else if (options.manual) {
+        await persist();
+      }
+      const summary = result.changed
+        ? T('Upscale: добавлено {added}, обновлено {updated}.').replace('{added}', result.added).replace('{updated}', result.updated)
+        : T('Upscale: новых изменений нет.');
+      setUpscaleStatusText(summary);
+      if (options.manual || result.changed) {
+        toast(summary, 'success', null, { skip: true });
+      }
+      return result;
+    } catch (err) {
+      const msg = err && err.message ? err.message : T('Ошибка синхронизации Upscale.');
+      setUpscaleStatusText(msg, 'error');
+      if (options.manual) toast(msg, 'error', null, { skip: true });
+      return null;
+    } finally {
+      upscaleUi.syncing = false;
+      renderUpscaleSettings();
+    }
+  }
+
+  function initUpscaleUi() {
+    if (!desktop) return;
+    const card = $('#upscaleCard');
+    if (card) card.hidden = false;
+    if ($('#upscaleSaveKeyBtn')) $('#upscaleSaveKeyBtn').addEventListener('click', saveUpscaleKey);
+    if ($('#upscaleCheckBtn')) $('#upscaleCheckBtn').addEventListener('click', function () { checkUpscaleAccounts(true); });
+    if ($('#upscaleDisconnectBtn')) $('#upscaleDisconnectBtn').addEventListener('click', disconnectUpscale);
+    if ($('#upscaleSyncNowBtn')) $('#upscaleSyncNowBtn').addEventListener('click', function () { syncUpscaleNow({ manual: true }); });
+    if ($('#upscaleAccountSelect')) {
+      $('#upscaleAccountSelect').addEventListener('change', async function (event) {
+        setActiveUpscaleConfig({ accountId: event.target.value || '' });
+        await persist();
+        renderUpscaleSettings();
+        scheduleUpscaleAutoSync(false);
+      });
+    }
+    if ($('#upscaleIntervalSelect')) {
+      $('#upscaleIntervalSelect').addEventListener('change', async function (event) {
+        setActiveUpscaleConfig({ intervalSec: Number(event.target.value) || 20 });
+        await persist();
+        scheduleUpscaleAutoSync(false);
+      });
+    }
+    if ($('#upscaleAutoSyncToggle')) {
+      $('#upscaleAutoSyncToggle').addEventListener('change', async function (event) {
+        setActiveUpscaleConfig({ autoSync: Boolean(event.target.checked) });
+        await persist();
+        renderUpscaleSettings();
+        scheduleUpscaleAutoSync(Boolean(event.target.checked));
+      });
+    }
+    refreshUpscaleStatus({ syncNow: true });
   }
 
   const desktopUpdate = {
@@ -3876,7 +4189,8 @@
       timezone: timezone,
       sessions: cleaned,
       feePresets: store.state.settings.feePresets || [],
-      checklist: readChecklistSettings()
+      checklist: readChecklistSettings(),
+      upscale: store.state.settings.upscale || null
     };
     state.selectedDay = todayInAccount();
     store.state.demo = false;
@@ -4061,6 +4375,7 @@
     state.calCursor = accountMonthStart();
     state.selectedDay = todayInAccount();
     renderAll();
+    if (desktop) refreshUpscaleStatus({ syncNow: false });
     const account = store.activeAccount();
     toast(T('Активный счёт') + ': ' + (account ? account.name : '—'), 'success', null, { skip: true });
   }
@@ -4093,11 +4408,16 @@
         return;
       }
       clearAccountDrafts(id);
+      if (desktop && typeof desktop.upscaleDeleteKey === 'function') {
+        stopUpscaleTimer();
+        await desktop.upscaleDeleteKey(id).catch(function () { /* ignore secret cleanup failure */ });
+      }
       applyCurrency();
       resetCalculatorAccountDefaults();
       state.calCursor = accountMonthStart();
       state.selectedDay = todayInAccount();
       renderAll();
+      if (desktop) refreshUpscaleStatus({ syncNow: false });
       toast('Счёт удалён', 'success', {
         label: 'Отменить',
         onClick: async function () {
@@ -7817,6 +8137,10 @@
     saveAccount: saveAccount,
     saveProfile: saveProfile,
     saveSettings: saveSettings,
+    deleteActiveAccount: deleteActiveAccount,
+    saveUpscaleKey: saveUpscaleKey,
+    disconnectUpscale: disconnectUpscale,
+    syncUpscaleNow: syncUpscaleNow,
     resolveConfirm: resolveConfirm
   };
 

@@ -16,6 +16,7 @@ const APP_SHELL = [
   './js/csv.js',
   './js/crypto.js',
   './js/zip.js',
+  './js/upscale.js',
   './js/pwa.js',
   './js/charts.js',
   './js/app.js',
