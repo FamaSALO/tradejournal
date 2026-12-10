@@ -129,15 +129,49 @@
   }
 
   function niceStep(value) {
-    if (!isFinite(value) || value <= 0) return 1;
+    if (!Number.isFinite(value) || value <= 0) return 1;
     const exp = Math.pow(10, Math.floor(Math.log10(value)));
+    if (!Number.isFinite(exp) || exp <= 0) return 1;
     const fraction = value / exp;
     let multiplier = 1;
     if (fraction > 5) multiplier = 10;
     else if (fraction > 2.5) multiplier = 5;
     else if (fraction > 2) multiplier = 2.5;
     else if (fraction > 1) multiplier = 2;
-    return multiplier * exp;
+    const step = multiplier * exp;
+    return Number.isFinite(step) && step > 0 ? step : value;
+  }
+
+  function safeMinMax(values) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (!Number.isFinite(v)) continue;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    return { min: min, max: max };
+  }
+
+  function safeLinearY(value, min, max, padTop, plotH) {
+    const span = max - min;
+    if (Number.isFinite(span) && span > 0) {
+      return padTop + ((max - value) / span) * plotH;
+    }
+    const scale = Math.max(Math.abs(min), Math.abs(max));
+    if (!Number.isFinite(scale) || scale === 0) return padTop + plotH / 2;
+    const sMin = min / scale;
+    const sMax = max / scale;
+    const sSpan = sMax - sMin;
+    if (!Number.isFinite(sSpan) || sSpan <= 0) return padTop + plotH / 2;
+    return padTop + ((sMax - value / scale) / sSpan) * plotH;
+  }
+
+  function gridValueAt(min, max, index, levels) {
+    const span = max - min;
+    if (Number.isFinite(span)) return min + (span * index) / levels;
+    return min + (max / levels - min / levels) * index;
   }
 
   function axisDate(label) {
@@ -171,11 +205,15 @@
   charts.drawdown = function (canvas, points, opts) {
     opts = opts || {};
     if (!canvas) return;
-    if (!points || points.length < 2) {
+    const finitePoints = Array.isArray(points)
+      ? points.filter(function (p) { return p && Number.isFinite(p.value); })
+      : [];
+    if (finitePoints.length < 2) {
       drawEmpty(canvas, opts.emptyText || 'Нет данных о просадках за период');
       hideTooltip(tooltipFor(canvas));
       return;
     }
+    points = finitePoints;
 
     const env = prepare(canvas);
     if (!env) return;
@@ -187,19 +225,24 @@
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
 
-    const values = points.map(function (p) { return Math.min(0, p.value || 0); });
-    const worst = Math.min.apply(null, values);
+    const values = new Array(points.length);
+    for (let i = 0; i < points.length; i++) {
+      values[i] = Math.min(0, points[i].value || 0);
+    }
+    const worst = safeMinMax(values).min;
     const max = 0;
     const rawSpan = Math.abs(worst) < 0.1 ? 1 : Math.abs(worst);
     const step = niceStep(rawSpan / 4);
-    const min = -Math.max(step, Math.ceil(rawSpan / step) * step);
-    const gridLevels = Math.max(1, Math.round((max - min) / step));
+    const roundedMin = -Math.max(step, Math.ceil(rawSpan / step) * step);
+    const min = Number.isFinite(roundedMin) && roundedMin < 0 ? roundedMin : -rawSpan;
+    const rawLevels = Number.isFinite(max - min) && step > 0 ? Math.round((max - min) / step) : 4;
+    const gridLevels = Math.min(20, Math.max(1, Number.isFinite(rawLevels) ? rawLevels : 4));
 
     const xAt = function (index) {
       return pad.l + (points.length === 1 ? plotW / 2 : (index / (points.length - 1)) * plotW);
     };
     const yAt = function (value) {
-      return pad.t + ((max - value) / (max - min)) * plotH;
+      return safeLinearY(value, min, max, pad.t, plotH);
     };
     const zeroY = yAt(0);
     const color = NEG;
@@ -319,11 +362,15 @@
   charts.equity = function (canvas, points, opts) {
     opts = opts || {};
     if (!canvas) return;
-    if (!points || points.length < 2) {
+    const finitePoints = Array.isArray(points)
+      ? points.filter(function (p) { return p && Number.isFinite(p.value); })
+      : [];
+    if (finitePoints.length < 2) {
       drawEmpty(canvas, opts.emptyText || 'Пока нет закрытых сделок за период');
       hideTooltip(tooltipFor(canvas));
       return;
     }
+    points = finitePoints;
 
     const env = prepare(canvas);
     if (!env) return;
@@ -335,24 +382,39 @@
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
 
-    const values = points.map(function (p) { return p.value; });
-    let min = Math.min.apply(null, values);
-    let max = Math.max.apply(null, values);
+    const values = new Array(points.length);
+    for (let i = 0; i < points.length; i++) values[i] = points[i].value;
+    const bounds = safeMinMax(values);
+    let min = bounds.min;
+    let max = bounds.max;
     if (min === max) {
       const delta = Math.max(1, Math.abs(max) * 0.01);
-      min -= delta;
-      max += delta;
+      if (Number.isFinite(min - delta) && Number.isFinite(max + delta)) {
+        min -= delta;
+        max += delta;
+      } else {
+        min = max > 0 ? max * 0.99 : -1;
+        max = max < 0 ? max * 0.99 : 1;
+      }
     }
-    const step = niceStep((max - min) / 4);
-    min = Math.floor(min / step) * step;
-    max = Math.ceil(max / step) * step;
-    const gridLevels = Math.max(1, Math.round((max - min) / step));
+    const span = max - min;
+    let gridLevels = 4;
+    if (Number.isFinite(span) && span > 0) {
+      const step = niceStep(span / 4);
+      const nextMin = Math.floor(min / step) * step;
+      const nextMax = Math.ceil(max / step) * step;
+      if (Number.isFinite(nextMin) && Number.isFinite(nextMax) && Number.isFinite(nextMax - nextMin) && nextMax > nextMin) {
+        min = nextMin;
+        max = nextMax;
+        gridLevels = Math.min(20, Math.max(1, Math.round((max - min) / step)));
+      }
+    }
 
     const xAt = function (index) {
       return pad.l + (points.length === 1 ? plotW / 2 : (index / (points.length - 1)) * plotW);
     };
     const yAt = function (value) {
-      return pad.t + ((max - value) / (max - min)) * plotH;
+      return safeLinearY(value, min, max, pad.t, plotH);
     };
 
     const isPositive = values[values.length - 1] >= values[0];
@@ -362,7 +424,7 @@
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (let i = 0; i <= gridLevels; i++) {
-      const value = min + ((max - min) * i) / gridLevels;
+      const value = gridValueAt(min, max, i, gridLevels);
       const y = yAt(value);
       ctx.strokeStyle = GRID;
       ctx.lineWidth = 1;
@@ -397,7 +459,7 @@
       ctx.clearRect(0, 0, w, h);
 
       for (let i = 0; i <= gridLevels; i++) {
-        const value = min + ((max - min) * i) / gridLevels;
+        const value = gridValueAt(min, max, i, gridLevels);
         const y = yAt(value);
         ctx.strokeStyle = GRID;
         ctx.lineWidth = 1;
@@ -512,11 +574,15 @@
   charts.bars = function (canvas, points, opts) {
     opts = opts || {};
     if (!canvas) return;
-    if (!points || !points.length) {
+    const finitePoints = Array.isArray(points)
+      ? points.filter(function (p) { return p && Number.isFinite(p.value); })
+      : [];
+    if (!finitePoints.length) {
       drawEmpty(canvas, opts.emptyText || 'Нет сделок за выбранный период');
       hideTooltip(tooltipFor(canvas));
       return;
     }
+    points = finitePoints;
 
     const env = prepare(canvas);
     if (!env) return;
@@ -528,20 +594,32 @@
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
 
-    const values = points.map(function (p) { return p.value; });
-    let min = Math.min.apply(null, values.concat([0]));
-    let max = Math.max.apply(null, values.concat([0]));
+    const values = new Array(points.length + 1);
+    for (let i = 0; i < points.length; i++) values[i] = points[i].value;
+    values[points.length] = 0;
+    const bounds = safeMinMax(values);
+    let min = bounds.min;
+    let max = bounds.max;
     if (min === max) {
       min = -10;
       max = 10;
     }
-    const step = niceStep((max - min) / 5);
-    min = Math.floor(min / step) * step;
-    max = Math.ceil(max / step) * step;
-    const zeroY = pad.t + ((max - 0) / (max - min)) * plotH;
+    const span = max - min;
+    let gridLevels = 5;
+    if (Number.isFinite(span) && span > 0) {
+      const step = niceStep(span / 5);
+      const nextMin = Math.floor(min / step) * step;
+      const nextMax = Math.ceil(max / step) * step;
+      if (Number.isFinite(nextMin) && Number.isFinite(nextMax) && Number.isFinite(nextMax - nextMin) && nextMax > nextMin) {
+        min = nextMin;
+        max = nextMax;
+        gridLevels = Math.min(20, Math.max(1, Math.round((max - min) / step)));
+      }
+    }
     const yAt = function (value) {
-      return pad.t + ((max - value) / (max - min)) * plotH;
+      return safeLinearY(value, min, max, pad.t, plotH);
     };
+    const zeroY = yAt(0);
 
     const slot = plotW / points.length;
     const barWidth = Math.max(3, Math.min(36, slot * 0.62));
@@ -550,13 +628,14 @@
       ctx.clearRect(0, 0, w, h);
 
       const gridValues = [];
-      for (let value = max; value >= min - step * 0.001; value -= step) {
-        gridValues.push(Math.abs(value) < step * 1e-9 ? 0 : value);
+      for (let i = 0; i <= gridLevels; i++) {
+        const value = gridValueAt(min, max, gridLevels - i, gridLevels);
+        gridValues.push(Math.abs(value) < 1e-12 ? 0 : value);
       }
       const seen = new Set();
       ctx.font = '9px ' + FONT;
       gridValues.forEach(function (value) {
-        const key = Math.round(value * 100);
+        const key = Number.isFinite(value) ? value.toPrecision(8) : '';
         if (seen.has(key)) return;
         seen.add(key);
         const y = yAt(value);
@@ -586,8 +665,10 @@
           ctx.fillRect(x, zeroY - 1.5, barWidth, 3);
           return;
         }
-        const barH = Math.max(2, Math.abs(value) / (max - min) * plotH);
         const positive = value >= 0;
+        const barTop = positive ? yAt(value) : zeroY;
+        const barBottom = positive ? zeroY : yAt(value);
+        const barH = Math.max(2, Math.abs(barBottom - barTop));
         const y = positive ? zeroY - barH : zeroY;
 
         let fill;

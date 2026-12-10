@@ -898,3 +898,63 @@ test('riskBase setting and riskCapital distinguish current vs initial capital', 
     s.state.trades = origTrades;
   }
 });
+
+test('hostile JSON objects without toString, non-positive entry/qty, huge numbers, and Object.prototype keys are handled safely (FIX-09)', async function () {
+  const nullProto = Object.create(null);
+  const hostile = { toString: null, valueOf: null };
+
+  // analyzeImport and normalizeTrade must not throw TypeError on hostile objects
+  const stats = store.analyzeImport({
+    version: 4,
+    activeAccountId: hostile,
+    profile: { name: hostile },
+    accounts: [{
+      id: hostile,
+      name: hostile,
+      settings: { currency: hostile },
+      trades: [{
+        id: hostile,
+        date: '2026-04-01',
+        symbol: hostile,
+        side: 'long',
+        entry: 100,
+        qty: 1,
+        notes: hostile,
+        setup: hostile,
+        tags: [hostile, nullProto]
+      }],
+      notes: [{
+        id: hostile,
+        date: '2026-04-01',
+        mood: 'toString',
+        title: hostile,
+        text: 'valid text'
+      }]
+    }]
+  });
+  assert.equal(stats.trades, 1);
+  assert.equal(stats.tradesAccepted, 0);
+
+  // Negative entry, non-positive qty, and numbers > 1e15 must be rejected
+  assert.equal(store.normalizeTrade({ date: '2026-04-01', symbol: 'BTC', entry: -10, qty: 1 }), null);
+  assert.equal(store.normalizeTrade({ date: '2026-04-01', symbol: 'BTC', entry: 100, qty: -5 }), null);
+  assert.equal(store.normalizeTrade({ date: '2026-04-01', symbol: 'BTC', entry: 100, qty: 0 }), null);
+  assert.equal(store.normalizeTrade({ date: '2026-04-01', symbol: 'BTC', entry: 1e20, qty: 1 }), null);
+  assert.equal(store.normalizeTrade({ date: '2026-04-01', symbol: 'BTC', entry: 100, qty: 1e20 }), null);
+
+  // Object.prototype keys in moodMeta / note normalization must fall back to neutral
+  assert.equal(U.moodMeta('toString').score, 3);
+  assert.equal(U.moodMeta('constructor').score, 3);
+  const { TJ: fresh } = loadTradeJournal();
+  await fresh.store.replaceData({
+    version: 4,
+    activeAccountId: 'acc-1',
+    accounts: [{
+      id: 'acc-1',
+      name: 'Main',
+      trades: [],
+      notes: [{ date: '2026-04-01', mood: 'constructor', text: 'hello' }]
+    }]
+  });
+  assert.equal(fresh.store.state.notes[0].mood, 'neutral');
+});

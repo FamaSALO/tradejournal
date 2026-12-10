@@ -18,6 +18,8 @@
   const MAX_FEE_PRESETS = 8;
   const MAX_CHECKLIST = 20;
   const MAX_SCREENSHOTS = 4;
+  const MAX_ACCOUNTS = 50;
+  const MAX_ABS_NUM = 1e15;
   const MULTIPLIER_MIN = 0.000000001;
   const MULTIPLIER_MAX = 1000000000;
   const QTY_EPSILON = 1e-9;
@@ -132,8 +134,18 @@
     return NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t(DEFAULT_ACCOUNT_NAME) : DEFAULT_ACCOUNT_NAME;
   }
 
+  function asString(value) {
+    return U.asString(value);
+  }
+
+  function boundedNum(value) {
+    const num = U.parseNum(value);
+    if (num === null || !Number.isFinite(num) || Math.abs(num) > MAX_ABS_NUM) return null;
+    return num;
+  }
+
   function accountName(value, index) {
-    const text = String(value || '').trim().slice(0, 40);
+    const text = asString(value).trim().slice(0, 40);
     if (text) return text;
     if (index === 0) return localizedDefaultName();
     return (NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t('Счёт') : 'Счёт') + ' ' + (index + 1);
@@ -203,10 +215,10 @@
 
   function parseTags(value) {
     if (Array.isArray(value)) {
-      return value.map(function (tag) { return String(tag).trim(); }).filter(Boolean).slice(0, 12);
+      return value.map(function (tag) { return asString(tag).trim().slice(0, 40); }).filter(Boolean).slice(0, 12);
     }
     if (typeof value === 'string') {
-      return value.split(',').map(function (tag) { return tag.trim(); }).filter(Boolean).slice(0, 12);
+      return value.split(',').map(function (tag) { return tag.trim().slice(0, 40); }).filter(Boolean).slice(0, 12);
     }
     return [];
   }
@@ -225,16 +237,17 @@
 
   function normalizeExit(raw, fallbackDate) {
     if (!raw || typeof raw !== 'object') return null;
-    const qty = U.parseNum(raw.qty);
-    let price = U.parseNum(raw.price);
-    if (price === null && raw.price === undefined) price = U.parseNum(raw.exit);
+    const qty = boundedNum(raw.qty);
+    let price = boundedNum(raw.price);
+    if (price === null && raw.price === undefined) price = boundedNum(raw.exit);
     if (qty === null || qty <= 0 || price === null) return null;
+    const rawId = asString(raw.id).trim().slice(0, 80);
     return {
-      id: raw.id ? String(raw.id) : U.uid(),
+      id: rawId || U.uid(),
       qty: qty,
       price: price,
       date: normalizeExitDate(raw.date, fallbackDate),
-      fees: Math.max(0, U.parseNum(raw.fees) || 0)
+      fees: Math.max(0, boundedNum(raw.fees) || 0)
     };
   }
 
@@ -295,12 +308,13 @@
 
   function normalizeEntry(raw, fallbackDate) {
     if (!raw || typeof raw !== 'object') return null;
-    const qty = U.parseNum(raw.qty);
-    let price = U.parseNum(raw.price);
-    if (price === null && raw.price === undefined) price = U.parseNum(raw.entry);
-    if (qty === null || qty <= 0 || price === null) return null;
+    const qty = boundedNum(raw.qty);
+    let price = boundedNum(raw.price);
+    if (price === null && raw.price === undefined) price = boundedNum(raw.entry);
+    if (qty === null || qty <= 0 || price === null || price <= 0) return null;
+    const rawId = asString(raw.id).trim().slice(0, 80);
     return {
-      id: raw.id ? String(raw.id) : U.uid(),
+      id: rawId || U.uid(),
       qty: qty,
       price: price,
       date: normalizeExitDate(raw.date, fallbackDate)
@@ -379,19 +393,31 @@
     }
     if (!timeUtc && date && time) timeUtc = U.zonedToUtc(date, time, timeZone);
 
-    const symbol = String(raw.symbol || '').trim().toUpperCase();
+    const symbol = asString(raw.symbol).trim().toUpperCase().slice(0, 40);
     if (!symbol) return null;
     const side = raw.side === 'short' ? 'short' : 'long';
     const discipline = U.clamp(Math.round(U.parseNum(raw.discipline) || 0), 0, 5);
     const screenshots = normalizeScreenshots(raw);
     const shot = screenshots.length ? screenshots[0].src : '';
     const entries = normalizeEntries(raw, { date: date });
-    const entryPrice = entries.length ? weightedPriceFromLegs(entries) : U.parseNum(raw.entry);
-    const qty = entries.length ? sumLegQty(entries) : U.parseNum(raw.qty);
-    let fees = U.parseNum(raw.fees);
+    const rawEntry = U.parseNum(raw.entry);
+    const entryPrice = entries.length ? weightedPriceFromLegs(entries) : boundedNum(raw.entry);
+    if (entries.length === 0 && raw.entry !== undefined && raw.entry !== null && raw.entry !== '') {
+      if (rawEntry === null || entryPrice === null || entryPrice < 0) return null;
+    } else if (entryPrice !== null && entryPrice < 0) {
+      return null;
+    }
+    const rawQty = U.parseNum(raw.qty);
+    const qty = entries.length ? sumLegQty(entries) : boundedNum(raw.qty);
+    if (entries.length === 0 && raw.qty !== undefined && raw.qty !== null && raw.qty !== '') {
+      if (rawQty === null || qty === null || qty <= 0) return null;
+    } else if (qty !== null && qty <= 0) {
+      return null;
+    }
+    let fees = boundedNum(raw.fees);
     if (fees === null) {
       fees = (Array.isArray(raw.exits) ? raw.exits : []).reduce(function (sum, exit) {
-        return sum + Math.max(0, U.parseNum(exit && exit.fees) || 0);
+        return sum + Math.max(0, boundedNum(exit && exit.fees) || 0);
       }, 0);
     }
     fees = Math.max(0, fees || 0);
@@ -400,10 +426,14 @@
     const fullyClosed = qty !== null && qty > 0 && sumExitQty(exits) >= qty - QTY_EPSILON;
     // A malformed legacy trade may have an exit price but no quantity. Keep the
     // original exit value instead of dropping data that cannot become a canonical exit.
-    const legacyExit = U.parseNum(raw.exit);
+    const legacyExit = boundedNum(raw.exit);
     const keepLegacyExit = !exits.length && legacyExit !== null && (qty === null || qty <= 0);
+    const rawId = asString(raw.id).trim().slice(0, 80);
+    const stopVal = boundedNum(raw.stop);
+    const currentStopVal = boundedNum(raw.currentStop);
+    const targetVal = boundedNum(raw.target);
     return {
-      id: raw.id ? String(raw.id) : U.uid(),
+      id: rawId || U.uid(),
       date: date,
       time: time,
       timeUtc: timeUtc,
@@ -411,19 +441,19 @@
       side: side,
       entry: entryPrice,
       exit: fullyClosed ? weightedExitFromExits(exits) : (keepLegacyExit ? legacyExit : null),
-      stop: U.parseNum(raw.stop),
-      currentStop: U.parseNum(raw.currentStop),
-      target: U.parseNum(raw.target),
+      stop: stopVal !== null && stopVal >= 0 ? stopVal : null,
+      currentStop: currentStopVal !== null && currentStopVal >= 0 ? currentStopVal : null,
+      target: targetVal !== null && targetVal >= 0 ? targetVal : null,
       qty: qty,
       multiplier: multiplier,
       fees: fees,
       entries: entries,
       exits: exits,
-      setup: String(raw.setup || '').trim(),
-      emotion: String(raw.emotion || '').trim(),
+      setup: asString(raw.setup).trim().slice(0, 80),
+      emotion: asString(raw.emotion).trim().slice(0, 40),
       discipline: discipline,
       tags: parseTags(raw.tags),
-      notes: String(raw.notes || ''),
+      notes: asString(raw.notes).slice(0, 20000),
       checklist: normalizeTradeChecklist(raw.checklist),
       screenshot: shot,
       screenshots: screenshots
@@ -440,7 +470,7 @@
         return;
       }
       if (item && typeof item === 'object') {
-        const text = String(item.text || '').trim().slice(0, 120);
+        const text = asString(item.text).trim().slice(0, 120);
         if (text) out.push({ text: text, done: !!item.done });
       }
     });
@@ -452,7 +482,7 @@
     const seen = new Set();
     (Array.isArray(raw) ? raw : []).forEach(function (item) {
       if (out.length >= MAX_CHECKLIST) return;
-      const text = String(item || '').trim().slice(0, 120);
+      const text = asString(item).trim().slice(0, 120);
       if (!text) return;
       const key = text.toLowerCase();
       if (seen.has(key)) return;
@@ -485,7 +515,7 @@
         const src = typeof item.src === 'string' ? item.src : '';
         if (src && !seen.has(src)) {
           seen.add(src);
-          list.push({ src: src, label: String(item.label || '').trim().slice(0, 32) });
+          list.push({ src: src, label: asString(item.label).trim().slice(0, 32) });
         }
       }
     });
@@ -517,17 +547,20 @@
     const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.date.slice(0, 10))
       ? raw.date.slice(0, 10)
       : U.todayISO();
-    const text = String(raw.text || '').trim();
+    const text = asString(raw.text).trim().slice(0, 50000);
     if (!text) return null;
-    const mood = NS.MOODS[raw.mood] ? raw.mood : 'neutral';
+    const rawMood = asString(raw.mood);
+    const mood = Object.prototype.hasOwnProperty.call(NS.MOODS, rawMood) ? rawMood : 'neutral';
+    const rawId = asString(raw.id).trim().slice(0, 80);
+    const rawCreated = asString(raw.createdAt).trim();
     return {
-      id: raw.id ? String(raw.id) : U.uid(),
+      id: rawId || U.uid(),
       date: date,
       mood: mood,
-      title: String(raw.title || '').trim(),
+      title: asString(raw.title).trim().slice(0, 120),
       text: text,
       tags: parseTags(raw.tags),
-      createdAt: raw.createdAt ? String(raw.createdAt) : new Date().toISOString()
+      createdAt: rawCreated || new Date().toISOString()
     };
   }
 
@@ -559,9 +592,9 @@
   }
 
   function normalizeSettings(raw) {
-    raw = raw || {};
-    const currency = String(raw.currency || '$').slice(0, 3);
-    const startBalance = U.parseNum(raw.startBalance);
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const currency = asString(raw.currency).trim().slice(0, 3);
+    const startBalance = boundedNum(raw.startBalance);
     const risk = U.parseNum(raw.riskPercent);
     const daily = U.parseNum(raw.dailyLossLimit);
     const maxTrades = U.parseNum(raw.maxTradesPerDay);
@@ -580,8 +613,8 @@
   }
 
   function normalizeProfile(raw, legacyName) {
-    raw = raw || {};
-    const name = String(raw.name !== undefined ? raw.name : (legacyName || '')).trim().slice(0, 40);
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const name = asString(raw.name !== undefined ? raw.name : legacyName).trim().slice(0, 40);
     let avatar = typeof raw.avatar === 'string' ? raw.avatar : '';
     if (avatar && (avatar.length > MAX_AVATAR_LENGTH || !SAFE_AVATAR_RE.test(avatar))) avatar = '';
     return { name: name, avatar: avatar };
@@ -615,10 +648,12 @@
       return note;
     });
 
+    const rawId = asString(raw.id).trim().slice(0, 80);
+    const rawCreated = asString(raw.createdAt).trim();
     return {
-      id: raw.id ? String(raw.id) : U.uid(),
+      id: rawId || U.uid(),
       name: accountName(raw.name, index),
-      createdAt: raw.createdAt ? String(raw.createdAt) : new Date().toISOString(),
+      createdAt: rawCreated || new Date().toISOString(),
       demo: raw.demo !== undefined ? !!raw.demo : !!legacy.demo,
       settings: settings,
       trades: trades,
@@ -659,7 +694,7 @@
     if (!isJournalData(raw)) return stats;
 
     const accounts = Array.isArray(raw.accounts)
-      ? raw.accounts
+      ? raw.accounts.slice(0, MAX_ACCOUNTS)
       : [{ trades: raw.trades, notes: raw.notes }];
 
     accounts.forEach(function (account) {
@@ -671,7 +706,7 @@
       trades.forEach(function (trade) {
         if (!trade || typeof trade !== 'object') return;
         stats.trades++;
-        const symbol = String(trade.symbol || '').trim();
+        const symbol = asString(trade.symbol).trim();
         const hasDate = !!U.validDateISO(trade.date);
         const hasUtc = !!U.normalizeUtc(trade.timeUtc);
         if (!symbol) stats.missingSymbols++;
@@ -742,7 +777,7 @@
     let accounts;
 
     if (isV2) {
-      accounts = raw.accounts.map(function (account, index) {
+      accounts = raw.accounts.slice(0, MAX_ACCOUNTS).map(function (account, index) {
         return normalizeAccount(account, index, null, options);
       });
     } else {
@@ -765,7 +800,7 @@
     });
 
     const profile = normalizeProfile(raw.profile, raw.settings && raw.settings.name);
-    let activeAccountId = raw.activeAccountId ? String(raw.activeAccountId) : '';
+    let activeAccountId = asString(raw.activeAccountId).trim();
     if (!accounts.some(function (account) { return account.id === activeAccountId; })) {
       activeAccountId = accounts[0].id;
     }

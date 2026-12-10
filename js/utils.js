@@ -246,8 +246,14 @@
     return 'session-' + Date.now().toString(36) + '-' + sessionKeySeq.toString(36);
   }
 
+  function asString(value) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return '';
+  }
+
   function sessionList(sessions) {
-    const source = Array.isArray(sessions) ? sessions : [];
+    const source = Array.isArray(sessions) ? sessions.slice(0, 24) : [];
     const key = JSON.stringify(source);
     if (sessionCache && key === sessionCacheKey) return sessionCache;
     const seenKeys = new Set();
@@ -255,12 +261,12 @@
     source.forEach(function (item, index) {
       if (!item || typeof item !== 'object') return;
       const definition = DEFAULT_SESSIONS.find(function (session) { return session.key === item.key; });
-      let itemKey = String(item.key || '').trim();
+      let itemKey = asString(item.key).trim();
       if (!validSessionKey(itemKey) || seenKeys.has(itemKey)) {
         itemKey = 'session-' + (index + 1);
         while (seenKeys.has(itemKey)) itemKey += '-x';
       }
-      const name = String(item.name || '').trim().slice(0, 24) || (definition ? definition.name : '');
+      const name = asString(item.name).trim().slice(0, 24) || (definition ? definition.name : '');
       const start = validTimeHM(item.start) || (definition ? definition.start : '');
       if (!name || !start) return;
       seenKeys.add(itemKey);
@@ -517,7 +523,7 @@
   }
 
   function moodMeta(key) {
-    const base = MOODS[key] || MOODS.neutral;
+    const base = typeof key === 'string' && Object.prototype.hasOwnProperty.call(MOODS, key) ? MOODS[key] : MOODS.neutral;
     return Object.assign({}, base, { label: tr(base.label) });
   }
 
@@ -668,6 +674,7 @@
   }
 
   NS.utils = {
+    asString: asString,
     escapeHtml: escapeHtml,
     locale: locale,
     parseNum: parseNum,

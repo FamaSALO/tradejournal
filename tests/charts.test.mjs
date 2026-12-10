@@ -185,3 +185,31 @@ test('drawdown chart renders negative curve and duration tooltip (FEAT-03)', fun
   assert.match(mock.tooltip.innerHTML, /-8[.,]2%/);
   assert.match(mock.tooltip.innerHTML, /6 дн/);
 });
+
+test('charts handle 150k points without stack overflow and survive Infinity/1e308 values without hanging (FIX-09)', function () {
+  const charts = loadCharts(true);
+
+  // 150,000 points must not throw RangeError from Math.min.apply / Math.max.apply
+  const huge = new Array(150000);
+  for (let i = 0; i < huge.length; i++) {
+    huge[i] = { label: '2026-01-01', value: -(i % 10), dd: i % 10, ddPct: i % 10, durationDays: 1, durationTrades: 1 };
+  }
+  const ddMock = makeCanvas(500, 220, false);
+  charts.drawdown(ddMock.canvas, huge);
+  assert.ok(ddMock.calls.clears >= 1);
+
+  const start = Date.now();
+  const eqMock = makeCanvas(500, 220, false);
+  charts.equity(eqMock.canvas, [
+    { label: '2026-01-01', value: -1e308 },
+    { label: '2026-01-02', value: Infinity },
+    { label: '2026-01-03', value: 1e308 }
+  ]);
+  const barMock = makeCanvas(500, 220, false);
+  charts.bars(barMock.canvas, [
+    { label: '2026-01-01', value: -1e308 },
+    { label: '2026-01-02', value: Infinity },
+    { label: '2026-01-03', value: 1e308 }
+  ]);
+  assert.ok(Date.now() - start < 2000, 'charts must not hang on extreme/non-finite values');
+});

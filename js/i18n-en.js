@@ -487,6 +487,7 @@ window.TJ_I18N_EN = {
   "Не удалось подготовить установку обновления:": "Failed to prepare update installation:",
   "Не удалось подготовить файл для сохранения.": "Failed to prepare file for saving.",
   "Не удалось подготовить экспорт:": "Failed to prepare export:",
+  "Не удалось обработать импорт: {error}": "Failed to process import: {error}",
   "Не удалось подготовить экспорт: {error}": "Failed to prepare export: {error}",
   "Не удалось подготовить ZIP-архив: {error}": "Failed to prepare ZIP archive: {error}",
   "Не удалось получить путь к данным": "Failed to get data path",

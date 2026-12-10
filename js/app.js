@@ -161,7 +161,7 @@
     }
 
     const hashView = String(location.hash || '').replace('#', '');
-    const initialView = VIEW_META[hashView] ? hashView : 'dashboard';
+    const initialView = Object.prototype.hasOwnProperty.call(VIEW_META, hashView) ? hashView : 'dashboard';
     navigate(initialView, { push: false, scroll: false });
     maybeRemindBackup();
   }
@@ -377,7 +377,7 @@
 
   function navigate(view, options) {
     options = options || {};
-    if (!VIEW_META[view]) view = 'dashboard';
+    if (!Object.prototype.hasOwnProperty.call(VIEW_META, view)) view = 'dashboard';
     state.view = view;
 
     $$('.view').forEach(function (panel) {
@@ -1462,7 +1462,11 @@
     const offset = (first.getDay() + 6) % 7;
     const gridStart = new Date(year, month, 1 - offset);
     const today = todayInAccount();
-    const maxAbs = dayValues.length ? Math.max.apply(null, dayValues.map(Math.abs)) : 0;
+    let maxAbs = 0;
+    for (let i = 0; i < dayValues.length; i++) {
+      const a = Math.abs(dayValues[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
 
     let html = '';
     for (let i = 0; i < 42; i++) {
@@ -2705,14 +2709,15 @@
   }
 
   function desktopReasonLabel(reason) {
-    return {
+    const map = {
       auto: 'Автоматическая копия',
       manual: 'Ручная копия',
       'before-restore': 'Перед восстановлением',
       removed: 'Перед сбросом',
       smoke: 'Тестовая копия',
       backup: 'Резервная копия'
-    }[reason] || 'Резервная копия';
+    };
+    return Object.prototype.hasOwnProperty.call(map, reason) ? map[reason] : 'Резервная копия';
   }
 
   function formatBackupDate(timestamp) {
@@ -3880,7 +3885,11 @@
         toast('Не удалось прочитать файл: это не корректный JSON.', 'error');
         return;
       }
-      importJSONData(data);
+      try {
+        importJSONData(data);
+      } catch (err) {
+        toast(T('Не удалось обработать импорт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+      }
     };
     reader.onerror = function () { toast('Не удалось открыть файл.', 'error'); };
     reader.readAsText(file);
@@ -3894,7 +3903,11 @@
       toast(T('Не удалось открыть ZIP-архив: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
       return;
     }
-    importJSONData(data);
+    try {
+      importJSONData(data);
+    } catch (err) {
+      toast(T('Не удалось обработать импорт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+    }
   }
 
   function importJSONData(data) {
@@ -5881,7 +5894,7 @@
   }
 
   function setNoteMood(mood) {
-    state.noteMood = NS.MOODS[mood] ? mood : 'neutral';
+    state.noteMood = typeof mood === 'string' && Object.prototype.hasOwnProperty.call(NS.MOODS, mood) ? mood : 'neutral';
     $('#noteMood').value = state.noteMood;
     $$('#moodPicker .mood-btn').forEach(function (button) {
       button.classList.toggle('active', button.dataset.mood === state.noteMood);
@@ -6140,7 +6153,7 @@
     });
     window.addEventListener('hashchange', function () {
       const view = String(location.hash || '').replace('#', '');
-      if (VIEW_META[view] && view !== state.view) navigate(view, { push: false });
+      if (Object.prototype.hasOwnProperty.call(VIEW_META, view) && view !== state.view) navigate(view, { push: false });
     });
     window.addEventListener('resize', U.debounce(function () {
       if (state.view === 'dashboard') redrawDashboardCharts();
