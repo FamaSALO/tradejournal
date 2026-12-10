@@ -9,6 +9,7 @@
   const KEY = 'tradejournal.v1';
   const META_KEY = 'tradejournal.meta';
   const SYNC_KEY = 'tradejournal.sync';
+  const DRAFT_PREFIX = 'tradejournal.draft.v1.';
   const TAB_ID = U.uid();
   const SCHEMA_VERSION = 4;
   const DEFAULT_ACCOUNT_NAME = 'Основной счёт';
@@ -1181,6 +1182,7 @@
     const blobs = getBlobStore();
     if (!blobs) return Promise.resolve(value);
     return blobs.save(value).then(function (ref) {
+      sessionScreenshotRefs.add(ref);
       // The browser prompt is only useful after a screenshot has actually
       // landed in IndexedDB, so startup and migrations stay silent.
       requestPersistentStorageOnce();
@@ -1290,12 +1292,40 @@
     return refs;
   }
 
+  function draftScreenshotRefs(pattern) {
+    const refs = [];
+    try {
+      const len = typeof localStorage !== 'undefined' && localStorage ? localStorage.length : 0;
+      for (let i = 0; i < len; i++) {
+        const key = localStorage.key(i);
+        if (!key || key.indexOf(DRAFT_PREFIX) !== 0) continue;
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        let draft;
+        try { draft = JSON.parse(raw); } catch (err) { continue; }
+        if (!draft || typeof draft !== 'object') continue;
+        if (typeof draft.screenshot === 'string' && pattern.test(draft.screenshot)) {
+          refs.push(draft.screenshot);
+        }
+        if (Array.isArray(draft.screenshots)) {
+          draft.screenshots.forEach(function (item) {
+            const src = typeof item === 'string' ? item : (item && typeof item.src === 'string' ? item.src : '');
+            if (src && pattern.test(src)) refs.push(src);
+          });
+        }
+      }
+    } catch (err) { /* ignore storage enumeration errors */ }
+    return refs;
+  }
+
   async function gcScreenshots() {
     const blobs = getBlobStore();
     if (!blobs) return { deleted: 0, bytes: 0 };
     const refs = screenshotRefs();
     refs.forEach(function (ref) { sessionScreenshotRefs.add(ref); });
-    return blobs.gc(Array.from(sessionScreenshotRefs));
+    const keep = new Set(sessionScreenshotRefs);
+    draftScreenshotRefs(IDB_SCREENSHOT_RE).forEach(function (ref) { keep.add(ref); });
+    return blobs.gc(Array.from(keep));
   }
 
   function requestPersistentStorage() {

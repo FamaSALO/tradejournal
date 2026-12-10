@@ -3022,6 +3022,37 @@
     renderUnusedScreenshots(data);
   }
 
+  const DESKTOP_SHOT_REF_RE = /^file:screenshots\/[a-z0-9_-]{1,80}\.(?:jpe?g|png|webp)$/i;
+
+  function collectProtectedScreenshotRefs() {
+    const refs = new Set();
+    const addIfValid = function (src) {
+      if (typeof src === 'string' && DESKTOP_SHOT_REF_RE.test(src)) refs.add(src);
+    };
+    (Array.isArray(state.screenshots) ? state.screenshots : []).forEach(function (item) {
+      addIfValid(item && item.src);
+    });
+    try {
+      const len = typeof localStorage !== 'undefined' && localStorage ? localStorage.length : 0;
+      for (let i = 0; i < len; i++) {
+        const key = localStorage.key(i);
+        if (!key || key.indexOf(DRAFT_PREFIX) !== 0) continue;
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        let draft;
+        try { draft = JSON.parse(raw); } catch (err) { continue; }
+        if (!draft || typeof draft !== 'object') continue;
+        addIfValid(draft.screenshot);
+        if (Array.isArray(draft.screenshots)) {
+          draft.screenshots.forEach(function (item) {
+            addIfValid(typeof item === 'string' ? item : (item && item.src));
+          });
+        }
+      }
+    } catch (err) { /* ignore storage enumeration errors */ }
+    return Array.from(refs);
+  }
+
   async function scanStorageHealth(manual) {
     if (!desktop || typeof desktop.storageHealth !== 'function' || state.storageHealthScanning) return;
     state.storageHealthScanning = true;
@@ -3032,7 +3063,7 @@
     }
     if (manual) setStorageHealthStatus(T('Проверяем журнал, скриншоты и резервные копии…'));
     try {
-      const data = await desktop.storageHealth();
+      const data = await desktop.storageHealth(collectProtectedScreenshotRefs());
       renderStorageHealth(data || {});
       if (manual) toast('Хранилище проверено');
     } catch (err) {
@@ -3071,7 +3102,10 @@
         button.textContent = T('Удаляем…');
       }
       try {
-        const result = await desktop.cleanupUnusedScreenshots(unused.map(function (file) { return file.name; }));
+        const result = await desktop.cleanupUnusedScreenshots(
+          unused.map(function (file) { return file.name; }),
+          collectProtectedScreenshotRefs()
+        );
         const deleted = result && result.deletedCount ? result.deletedCount : 0;
         const skippedRecent = result && result.skippedRecent ? result.skippedRecent : 0;
         const message = [];
@@ -6799,7 +6833,8 @@
     openTradeScreenshot: openTradeScreenshot,
     stepLightbox: stepLightbox,
     handleCrossTabSync: handleCrossTabSync,
-    reloadFromOtherTab: reloadFromOtherTab
+    reloadFromOtherTab: reloadFromOtherTab,
+    collectProtectedScreenshotRefs: collectProtectedScreenshotRefs
   };
 
   if (document.readyState === 'loading') {

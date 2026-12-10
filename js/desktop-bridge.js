@@ -151,15 +151,20 @@
       });
     },
 
-    storageHealth: function () {
+    storageHealth: function (protectedRefs) {
       return waitForSaves().then(function () {
-        return call('storage_health');
+        return call('storage_health', {
+          protectedRefs: Array.isArray(protectedRefs) ? protectedRefs : []
+        });
       });
     },
 
-    cleanupUnusedScreenshots: function (names) {
+    cleanupUnusedScreenshots: function (names, protectedRefs) {
       return waitForSaves().then(function () {
-        return call('storage_cleanup_unused', { names: names || [] });
+        return call('storage_cleanup_unused', {
+          names: names || [],
+          protectedRefs: Array.isArray(protectedRefs) ? protectedRefs : []
+        });
       });
     },
 

@@ -747,10 +747,22 @@ fn backups_stats(dir: &Path) -> (u64, usize) {
     (size, count)
 }
 
-fn collect_storage_health(state: &AppState) -> Result<StorageHealth, String> {
+fn merge_protected_refs(referenced: &mut HashSet<String>, protected_refs: &[String]) {
+    for raw in protected_refs.iter().take(2_000) {
+        if let Some(file_name) = screenshot_file_name(raw) {
+            referenced.insert(file_name.to_ascii_lowercase());
+        }
+    }
+}
+
+fn collect_storage_health(
+    state: &AppState,
+    protected_refs: &[String],
+) -> Result<StorageHealth, String> {
     let _guard = lock_or_recover(&state.save_lock);
     let scan = scan_referenced_screenshots(&state.paths);
-    let referenced = scan.refs;
+    let mut referenced = scan.refs;
+    merge_protected_refs(&mut referenced, protected_refs);
     let warnings = scan.warnings;
     let files = list_screenshot_files(&state.paths.screenshots)?;
 
@@ -807,11 +819,13 @@ fn collect_storage_health(state: &AppState) -> Result<StorageHealth, String> {
 fn cleanup_unused_screenshots(
     state: &AppState,
     names: Vec<String>,
+    protected_refs: &[String],
 ) -> Result<CleanupResult, String> {
     let _guard = lock_or_recover(&state.save_lock);
     // Re-scan under the save lock: a journal save between the preview and the
     // click may have started referencing a file that was previously unused.
-    let referenced = gather_referenced_screenshots(&state.paths)?;
+    let mut referenced = gather_referenced_screenshots(&state.paths)?;
+    merge_protected_refs(&mut referenced, protected_refs);
 
     let now = now_millis();
     let mut deleted = Vec::new();
@@ -1029,9 +1043,13 @@ async fn storage_clear(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn storage_health(state: State<'_, AppState>) -> Result<StorageHealth, String> {
+async fn storage_health(
+    state: State<'_, AppState>,
+    protected_refs: Option<Vec<String>>,
+) -> Result<StorageHealth, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || collect_storage_health(&state))
+    let protected = protected_refs.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || collect_storage_health(&state, &protected))
         .await
         .map_err(|error| format!("Не удалось проверить хранилище: {error}"))?
 }
@@ -1040,11 +1058,15 @@ async fn storage_health(state: State<'_, AppState>) -> Result<StorageHealth, Str
 async fn storage_cleanup_unused(
     state: State<'_, AppState>,
     names: Vec<String>,
+    protected_refs: Option<Vec<String>>,
 ) -> Result<CleanupResult, String> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || cleanup_unused_screenshots(&state, names))
-        .await
-        .map_err(|error| format!("Не удалось очистить скриншоты: {error}"))?
+    let protected = protected_refs.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        cleanup_unused_screenshots(&state, names, &protected)
+    })
+    .await
+    .map_err(|error| format!("Не удалось очистить скриншоты: {error}"))?
 }
 
 #[tauri::command]
@@ -1843,7 +1865,7 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(backups[0].reason, "removed");
         assert!(backups[0].name.ends_with("-removed.json"));
-        let health = collect_storage_health(&store.state).unwrap();
+        let health = collect_storage_health(&store.state, &[]).unwrap();
         assert_eq!(health.backups_count, 1);
         assert_eq!(health.referenced_count, 1);
     }
@@ -1918,14 +1940,14 @@ mod tests {
         )
         .unwrap();
 
-        let health = collect_storage_health(&store.state).unwrap();
+        let health = collect_storage_health(&store.state, &[]).unwrap();
         assert_eq!(health.backups_count, 1);
         assert!(health.backups_size > 0);
         assert_eq!(health.unused_count, 0);
         assert_eq!(health.warnings.len(), 1);
         assert!(health.warnings[0].contains("journal-external-broken.json"));
 
-        let err = cleanup_unused_screenshots(&store.state, vec!["kept.png".to_string()])
+        let err = cleanup_unused_screenshots(&store.state, vec!["kept.png".to_string()], &[])
             .err()
             .unwrap();
         assert!(err.contains("journal-external-broken.json"));
@@ -1958,6 +1980,7 @@ mod tests {
                 "old-orphan.png".to_string(),
                 "../escape.png".to_string(),
             ],
+            &[],
         )
         .unwrap();
 
@@ -1970,6 +1993,37 @@ mod tests {
         assert!(kept_path.exists());
         assert!(fresh_path.exists());
         assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn cleanup_unused_screenshots_protects_draft_and_form_refs() {
+        let store = TempStore::new("cleanup-protected");
+        save_journal(&store.state, sample_journal("clean")).unwrap();
+
+        let draft_path = store.state.paths.screenshots.join("draft-old.png");
+        fs::write(&draft_path, b"draft-bytes").unwrap();
+        let past = std::time::SystemTime::now()
+            - std::time::Duration::from_millis(UNUSED_SCREENSHOT_GRACE_MS + 60_000);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&draft_path)
+            .unwrap();
+        file.set_modified(past).unwrap();
+        drop(file);
+
+        let protected = vec![
+            "file:screenshots/draft-old.png".to_string(),
+            "file:screenshots/../evil.png".to_string(),
+        ];
+        let health = collect_storage_health(&store.state, &protected).unwrap();
+        assert_eq!(health.unused_count, 0);
+
+        let result =
+            cleanup_unused_screenshots(&store.state, vec!["draft-old.png".to_string()], &protected)
+                .unwrap();
+        assert_eq!(result.deleted_count, 0);
+        assert_eq!(result.skipped_referenced, 1);
+        assert!(draft_path.exists());
     }
 
     #[test]

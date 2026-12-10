@@ -819,3 +819,34 @@ test('two tabs sharing storage detect revision conflict, preserve Tab B trade an
   );
   assert.equal(blobAdapter.data.has(shotIdB), true);
 });
+
+test('saveScreenshot and localStorage drafts protect screenshots from GC across saves and reload (FIX-05)', async function () {
+  const blobAdapter = memoryAdapter();
+  const journalAdapter = memoryAdapter();
+  const first = loadTradeJournal();
+  first.TJ.blobStore.configure(blobAdapter);
+  first.TJ.blobStore.configureJournal(journalAdapter);
+
+  // 1) Uploaded in open trade modal (not saved to trade yet) must survive store.save() / GC
+  const openModalRef = await first.TJ.store.saveScreenshot(PNG);
+  const openModalId = first.TJ.blobStore.idFromRef(openModalRef);
+  assert.equal(await first.TJ.store.save(), true);
+  assert.equal(blobAdapter.data.has(openModalId), true);
+
+  // 2) Screenshot stored in a trade draft must survive GC even in a fresh session (reload)
+  const draftRef = await first.TJ.store.saveScreenshot(PNG);
+  const draftId = first.TJ.blobStore.idFromRef(draftRef);
+  first.storage.setItem('tradejournal.draft.v1.acc-1.new', JSON.stringify({
+    screenshots: [{ src: draftRef, label: 'HTF' }],
+    screenshot: draftRef
+  }));
+
+  const reloaded = loadTradeJournal(null, { storage: first.storage });
+  reloaded.TJ.blobStore.configure(blobAdapter);
+  reloaded.TJ.blobStore.configureJournal(journalAdapter);
+  await reloaded.TJ.store.load();
+  await reloaded.TJ.store.gcScreenshots();
+
+  assert.equal(blobAdapter.data.has(draftId), true);
+  assert.equal(blobAdapter.data.has(openModalId), false);
+});

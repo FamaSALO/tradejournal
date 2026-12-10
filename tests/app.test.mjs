@@ -1150,3 +1150,24 @@ test('handleCrossTabSync shows conflict banner while trade modal is open and ign
   assert.equal(await TJ.app.handleCrossTabSync({ type: 'saved', rev: 5, tabId: 'other-tab' }), false);
   assert.equal(banner.hidden, false);
 });
+
+test('collectProtectedScreenshotRefs gathers open-modal and localStorage draft file refs (FIX-05)', function () {
+  const { TJ, storage } = loadApp();
+  TJ.app.state.screenshots = [
+    { src: 'file:screenshots/modal-1.png', label: 'Entry' },
+    { src: 'file:screenshots/../escape.png', label: 'Bad' }
+  ];
+  storage.setItem('tradejournal.draft.v1.acc-1.new', JSON.stringify({
+    screenshot: 'file:screenshots/legacy-draft.webp',
+    screenshots: [
+      { src: 'file:screenshots/draft-2.jpg', label: 'HTF' },
+      { src: 'idb:screenshots/web-only', label: '' }
+    ]
+  }));
+  const refs = Array.from(TJ.app.collectProtectedScreenshotRefs()).sort();
+  assert.deepEqual(refs, [
+    'file:screenshots/draft-2.jpg',
+    'file:screenshots/legacy-draft.webp',
+    'file:screenshots/modal-1.png'
+  ]);
+});
