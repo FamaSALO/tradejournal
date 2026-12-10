@@ -1171,3 +1171,179 @@ test('collectProtectedScreenshotRefs gathers open-modal and localStorage draft f
     'file:screenshots/modal-1.png'
   ]);
 });
+
+test('discardTradeDraft restores state.screenshots from baseline and clears previews (FIX-06)', async function () {
+  const noopEl = function () {
+    const classes = new Set();
+    return {
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      classList: {
+        add: function (c) { classes.add(c); },
+        remove: function (c) { classes.delete(c); },
+        toggle: function (c, force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        contains: function (c) { return classes.has(c); }
+      },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      setAttribute: function () {},
+      removeAttribute: function () {},
+      getAttribute: function () { return null; },
+      remove: function () {}
+    };
+  };
+  const els = {};
+  const ids = [
+    '#tradeDate', '#tradeTime', '#tradeSymbol', '#tradeSide', '#tradeEntry', '#tradeExit',
+    '#tradeExitDate', '#tradeStop', '#tradeCurrentStop', '#tradeTarget', '#tradeQty',
+    '#tradeMultiplier', '#tradeFees', '#tradeSetup', '#tradeEmotion', '#tradePlan',
+    '#tradeTags', '#tradeNotes', '#tradeError', '#tradeEntriesList', '#tradeEntriesSummary',
+    '#tradeExitsList', '#tradeExitsSummary', '#tradeEntriesWrap', '#tradeExitsWrap',
+    '#tradeChecklistWrap', '#tradeChecklistList', '#tradeDraftBanner', '#discardDraftBtn',
+    '#previewPnl', '#previewR', '#previewRR', '#previewRisk', '#previewRiskCompare',
+    '#previewStatus', '#tradeCapitalMeta', '#tradeRiskBar', '#tradeFeeBar',
+    '#shotGrid', '#shotEmpty', '#shotAddBtn', '#shotCountBadge', '#shotField', '#toasts',
+    '#tradeRiskBaseToggle'
+  ];
+  ids.forEach(function (id) { els[id] = noopEl(); });
+  const { TJ, sandbox } = loadApp(els);
+  sandbox.setTimeout = function (fn, ms) {
+    const t = setTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  sandbox.document.createElement = function () { return noopEl(); };
+  sandbox.document.querySelectorAll = function () { return []; };
+  sandbox.document.getElementById = function (id) { return els['#' + id] || noopEl(); };
+  sandbox.document.contains = function () { return true; };
+  const origQuery1 = sandbox.document.querySelector;
+  sandbox.document.querySelector = function (sel) { return origQuery1(sel) || noopEl(); };
+
+  TJ.app.state.tradeBaseline = {
+    date: '2026-04-01', time: '10:00', symbol: 'BTCUSD', side: 'long',
+    entry: '100', exit: '', exitDate: '', stop: '95', currentStop: '', target: '115',
+    qty: '1', multiplier: '1', fees: '0', setup: '', emotion: '', plan: '5', tags: '', notes: '',
+    entries: [], exits: [], checklist: []
+  };
+  TJ.app.state.tradeBaselineScreenshots = [{ src: 'data:image/png;base64,AAAA', label: 'Entry' }];
+  TJ.app.state.screenshots = [];
+  TJ.app.state.screenshotPreviews = { stale: 'data:image/png;base64,BBBB' };
+  TJ.app.state.tradeDirty = true;
+
+  TJ.app.discardTradeDraft();
+  await new Promise(function (resolve) { setTimeout(resolve, 10); });
+
+  assert.equal(TJ.app.state.screenshots.length, 1);
+  assert.equal(TJ.app.state.screenshots[0].src, 'data:image/png;base64,AAAA');
+  assert.equal(TJ.app.state.screenshots[0].label, 'Entry');
+  assert.equal(Object.prototype.hasOwnProperty.call(TJ.app.state.screenshotPreviews, 'stale'), false);
+});
+
+test('undo after deleting a trade or note restores into original account even after switching accounts (FIX-06)', async function () {
+  const undoCallbacks = [];
+  const noopEl = function () {
+    const classes = new Set();
+    return {
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: true,
+      disabled: false,
+      dataset: {},
+      style: {},
+      classList: {
+        add: function (c) { classes.add(c); },
+        remove: function (c) { classes.delete(c); },
+        toggle: function (c, force) { if (force === undefined ? !classes.has(c) : force) classes.add(c); else classes.delete(c); },
+        contains: function (c) { return classes.has(c); }
+      },
+      querySelector: function (sel) {
+        if (sel === '.toast-action') {
+          return {
+            addEventListener: function (evt, fn) {
+              if (evt === 'click') undoCallbacks.push(fn);
+            }
+          };
+        }
+        return null;
+      },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      setAttribute: function () {},
+      removeAttribute: function () {},
+      getAttribute: function () { return null; },
+      focus: function () {},
+      remove: function () {}
+    };
+  };
+  const els = {
+    '#confirmModal': noopEl(),
+    '#confirmTitle': noopEl(),
+    '#confirmText': noopEl(),
+    '#confirmOk': noopEl(),
+    '#confirmCancel': noopEl(),
+    '#tradeModal': noopEl(),
+    '#noteModal': noopEl(),
+    '#toasts': noopEl()
+  };
+  const { TJ, sandbox } = loadApp(els);
+  sandbox.setTimeout = function (fn, ms) {
+    const t = setTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  TJ.app.state.view = 'trades';
+  sandbox.document.body = noopEl();
+  sandbox.document.createElement = function () { return noopEl(); };
+  sandbox.document.querySelectorAll = function () { return []; };
+  sandbox.document.getElementById = function (id) { return els['#' + id] || noopEl(); };
+  sandbox.document.contains = function () { return true; };
+  const origQuery2 = sandbox.document.querySelector;
+  sandbox.document.querySelector = function (sel) { return origQuery2(sel) || noopEl(); };
+
+  const store = TJ.store;
+  const accA = store.activeAccount();
+  accA.trades = [store.normalizeTrade({
+    id: 't-acc-a', date: '2026-04-01', symbol: 'ETHUSD', side: 'long', entry: 100, qty: 1
+  })];
+  accA.notes = [{ id: 'n-acc-a', date: '2026-04-01', mood: 'calm', title: 'A', text: 'Note A', tags: [] }];
+  const accB = store.addAccount('Account B');
+  store.setActiveAccount(accA.id);
+
+  // Delete trade in Account A
+  TJ.app.state.tradeId = 't-acc-a';
+  TJ.app.state.tradeAccountId = accA.id;
+  TJ.app.deleteTrade();
+  TJ.app.resolveConfirm(true);
+  await new Promise(function (r) { setTimeout(r, 20); });
+  assert.equal(accA.trades.length, 0);
+
+  // Delete note in Account A
+  TJ.app.deleteNote('n-acc-a');
+  TJ.app.resolveConfirm(true);
+  await new Promise(function (r) { setTimeout(r, 20); });
+  assert.equal(accA.notes.length, 0);
+
+  // Switch active account to Account B before clicking Undo
+  store.setActiveAccount(accB.id);
+  assert.equal(undoCallbacks.length, 2);
+
+  await undoCallbacks[0]();
+  await undoCallbacks[1]();
+  await new Promise(function (r) { setTimeout(r, 20); });
+
+  assert.equal(accA.trades.length, 1);
+  assert.equal(accA.trades[0].id, 't-acc-a');
+  assert.equal(accB.trades.length, 0);
+  assert.equal(accA.notes.length, 1);
+  assert.equal(accA.notes[0].id, 'n-acc-a');
+  assert.equal(accB.notes.length, 0);
+});

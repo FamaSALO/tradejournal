@@ -512,6 +512,8 @@ window.TJ_I18N_EN = {
   "Не удалось создать папку резервных копий:": "Failed to create backups folder:",
   "Не удалось создать папку скриншотов:": "Failed to create screenshots folder:",
   "Не удалось создать резервную копию:": "Failed to create backup:",
+  "Не удалось восстановить запись: исходный счёт был удалён.": "Failed to restore entry: the original account was deleted.",
+  "Не удалось восстановить сделку: исходный счёт был удалён.": "Failed to restore trade: the original account was deleted.",
   "Не удалось создать резервную копию: {error}": "Failed to create backup: {error}",
   "Не удалось создать резервную копию.": "Failed to create backup.",
   "Не удалось сохранить демо-данные. Проверьте папку данных.": "Could not save demo data. Check the data folder.",

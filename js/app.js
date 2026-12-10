@@ -5790,8 +5790,10 @@
   function discardTradeDraft() {
     if (state.tradeSaving || state.tradeInitializing) return;
     clearCurrentTradeDraft();
-    state.screenshot = state.tradeBaselineScreenshot || '';
-    state.screenshotPreview = '';
+    state.screenshots = (state.tradeBaselineScreenshots || []).map(function (item) {
+      return { src: item.src, label: item.label || '' };
+    });
+    state.screenshotPreviews = {};
     applyTradeFields(state.tradeBaseline || tradeFieldsFromTrade(null));
     state.tradeDirty = false;
     updateDraftUi();
@@ -5809,7 +5811,10 @@
 
   function deleteTrade() {
     if (!state.tradeId) return;
-    const trade = store.state.trades.find(function (t) { return t.id === state.tradeId; });
+    const targetAccountId = state.tradeAccountId || store.state.activeAccountId;
+    const sourceAccount = store.accountById(targetAccountId);
+    if (!sourceAccount) return;
+    const trade = sourceAccount.trades.find(function (t) { return t.id === state.tradeId; });
     if (!trade) return;
     askConfirm({
       title: 'Удалить сделку?',
@@ -5820,23 +5825,34 @@
       okLabel: 'Удалить'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const index = store.state.trades.findIndex(function (t) { return t.id === trade.id; });
-      store.state.trades = store.state.trades.filter(function (t) { return t.id !== trade.id; });
+      const account = store.accountById(targetAccountId);
+      if (!account) return;
+      const index = account.trades.findIndex(function (t) { return t.id === trade.id; });
+      if (index === -1) return;
+      account.trades = account.trades.filter(function (t) { return t.id !== trade.id; });
+      store.invalidateCache();
       const ok = await persist();
       if (!ok) {
-        store.state.trades.splice(Math.max(0, index), 0, trade);
+        account.trades.splice(Math.max(0, index), 0, trade);
+        store.invalidateCache();
         renderAll();
         toast('Не удалось удалить сделку: данные не сохранены.', 'error');
         return;
       }
-      clearTradeDraft(trade.id, state.tradeAccountId || store.state.activeAccountId);
+      clearTradeDraft(trade.id, targetAccountId);
       closeModal('tradeModal');
       renderAll();
       toast('Сделка удалена', 'success', {
         label: 'Отменить',
         onClick: async function () {
-          if (!store.state.trades.some(function (t) { return t.id === trade.id; })) {
-            store.state.trades.splice(Math.min(Math.max(0, index), store.state.trades.length), 0, trade);
+          const targetAccount = store.accountById(targetAccountId);
+          if (!targetAccount) {
+            toast('Не удалось восстановить сделку: исходный счёт был удалён.', 'warn');
+            return;
+          }
+          if (!targetAccount.trades.some(function (t) { return t.id === trade.id; })) {
+            targetAccount.trades.splice(Math.min(Math.max(0, index), targetAccount.trades.length), 0, trade);
+            store.invalidateCache();
           }
           const restored = await persist();
           renderAll();
@@ -5930,7 +5946,10 @@
   }
 
   function deleteNote(id) {
-    const note = store.state.notes.find(function (n) { return n.id === id; });
+    const targetAccountId = store.state.activeAccountId;
+    const sourceAccount = store.accountById(targetAccountId);
+    if (!sourceAccount) return;
+    const note = sourceAccount.notes.find(function (n) { return n.id === id; });
     if (!note) return;
     askConfirm({
       title: 'Удалить запись?',
@@ -5940,11 +5959,16 @@
       okLabel: 'Удалить'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const index = store.state.notes.findIndex(function (n) { return n.id === id; });
-      store.state.notes = store.state.notes.filter(function (n) { return n.id !== id; });
+      const account = store.accountById(targetAccountId);
+      if (!account) return;
+      const index = account.notes.findIndex(function (n) { return n.id === id; });
+      if (index === -1) return;
+      account.notes = account.notes.filter(function (n) { return n.id !== id; });
+      store.invalidateCache();
       const ok = await persist();
       if (!ok) {
-        store.state.notes.splice(Math.max(0, index), 0, note);
+        account.notes.splice(Math.max(0, index), 0, note);
+        store.invalidateCache();
         renderAll();
         toast('Не удалось удалить запись: данные не сохранены.', 'error');
         return;
@@ -5957,8 +5981,14 @@
       toast('Запись удалена', 'success', {
         label: 'Отменить',
         onClick: async function () {
-          if (!store.state.notes.some(function (n) { return n.id === note.id; })) {
-            store.state.notes.splice(Math.min(Math.max(0, index), store.state.notes.length), 0, note);
+          const targetAccount = store.accountById(targetAccountId);
+          if (!targetAccount) {
+            toast('Не удалось восстановить запись: исходный счёт был удалён.', 'warn');
+            return;
+          }
+          if (!targetAccount.notes.some(function (n) { return n.id === note.id; })) {
+            targetAccount.notes.splice(Math.min(Math.max(0, index), targetAccount.notes.length), 0, note);
+            store.invalidateCache();
           }
           const restored = await persist();
           renderAll();
@@ -6834,7 +6864,11 @@
     stepLightbox: stepLightbox,
     handleCrossTabSync: handleCrossTabSync,
     reloadFromOtherTab: reloadFromOtherTab,
-    collectProtectedScreenshotRefs: collectProtectedScreenshotRefs
+    collectProtectedScreenshotRefs: collectProtectedScreenshotRefs,
+    discardTradeDraft: discardTradeDraft,
+    deleteTrade: deleteTrade,
+    deleteNote: deleteNote,
+    resolveConfirm: resolveConfirm
   };
 
   if (document.readyState === 'loading') {
