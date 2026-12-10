@@ -1347,3 +1347,58 @@ test('undo after deleting a trade or note restores into original account even af
   assert.equal(accA.notes[0].id, 'n-acc-a');
   assert.equal(accB.notes.length, 0);
 });
+
+test('exportCSV preserves micro-qty/multiplier, empty emotion, and neutralizes formula injection with leading whitespace/newline (FIX-08)', async function () {
+  let capturedCsv = '';
+  const desktopMock = {
+    isDesktop: true,
+    saveDownload: function (_filename, content) {
+      capturedCsv = String(content || '');
+      return Promise.resolve({ ok: true, canceled: false, path: '/tmp/out.csv' });
+    }
+  };
+  const doc = fakeDocument();
+  doc.readyState = 'loading';
+  doc.createElement = function () {
+    return { className: '', classList: { add: function () {} }, innerHTML: '', remove: function () {} };
+  };
+  const origQ = doc.querySelector;
+  doc.querySelector = function (sel) {
+    if (sel === '#toasts') return { appendChild: function () {} };
+    return origQ.call(doc, sel);
+  };
+  const { TJ } = loadTradeJournal(['js/app.js'], {
+    globals: { document: doc, setTimeout: function () { return 0; } },
+    desktop: desktopMock
+  });
+
+  TJ.store.state.trades = [
+    TJ.store.normalizeTrade({
+      id: 'c1', date: '2026-04-01', symbol: 'BTCUSD', side: 'long',
+      entry: 65000.123456, qty: 0.01564, multiplier: 1e-9, emotion: '', notes: '\n=CMD()',
+      exits: [{ id: 'e1', qty: 0.01564, price: 66000, date: '2026-04-01' }]
+    }),
+    TJ.store.normalizeTrade({
+      id: 'c2', date: '2026-04-02', symbol: 'BTCUSD', side: 'long',
+      entry: 65000, qty: 0.01566, multiplier: 1, emotion: '', notes: ' =SUM(1,2)',
+      exits: [{ id: 'e2', qty: 0.01566, price: 66000, date: '2026-04-02' }]
+    })
+  ];
+
+  await TJ.app.exportCSV();
+  assert.ok(capturedCsv.length > 0);
+  // Formula cells starting with newline or space + '=' must be prefixed with apostrophe
+  assert.match(capturedCsv, /"'\n=CMD\(\)"/);
+  assert.match(capturedCsv, /"' =SUM\(1,2\)"/);
+
+  // Round-trip via csv.analyze preserves precision and empty emotion
+  const analyzed = TJ.csv.analyze(capturedCsv, [], { timeZone: 'UTC' });
+  assert.equal(analyzed.errors.length, 0, analyzed.errors.join('; '));
+  assert.equal(analyzed.trades.length, 2);
+  const byQty = analyzed.trades.slice().sort(function (a, b) { return a.qty - b.qty; });
+  assert.equal(byQty[0].qty, 0.01564);
+  assert.equal(byQty[0].multiplier, 1e-9);
+  assert.equal(byQty[0].emotion, '');
+  assert.equal(byQty[1].qty, 0.01566);
+  assert.equal(byQty[1].emotion, '');
+});

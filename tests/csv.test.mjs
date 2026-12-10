@@ -151,3 +151,42 @@ test('imports multi-entry scale-in legs and computes weighted entry price (FEAT-
   assert.equal(dup.duplicates, 1);
   assert.equal(dup.trades.length, 0);
 });
+
+test('parses thousands separators, YYYY/MM/DD dates, snake_case headers, and rejects bad dates/quotes (FIX-08)', function () {
+  // Thousands separators must not shrink 1000x
+  assert.equal(csv.number('1,000'), 1000);
+  assert.equal(csv.number('$50,000'), 50000);
+  assert.equal(csv.number('1,000,000'), 1000000);
+  assert.equal(csv.number('1.000.000'), 1000000);
+  assert.equal(csv.number('0,125'), 0.125);
+  assert.equal(csv.number('1,0850'), 1.085);
+  assert.equal(csv.number('3,50'), 3.5);
+
+  // YYYY/MM/DD and YYYY.MM.DD with trailing boundary checks
+  assert.equal(csv.date('2026/02/01'), '2026-02-01');
+  assert.equal(csv.date('2026.02.01'), '2026-02-01');
+  assert.equal(csv.date('2026-02-01extra'), '');
+
+  // Unrecognized date becomes an error (not silently replaced with today)
+  const badDateCsv = 'trade_date,symbol,side,entry_price,qty,stop_loss,take_profit\nnot-a-date,BTCUSD,Long,50000,1,49000,52000\n2026/02/01,BTCUSD,Long,50000,1,49000,52000';
+  const res = csv.analyze(badDateCsv, [], { timeZone: 'UTC' });
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.trades.length, 1);
+  assert.equal(res.trades[0].date, '2026-02-01');
+  assert.equal(res.trades[0].stop, 49000);
+  assert.equal(res.trades[0].target, 52000);
+
+  // Unclosed quote is reported as error
+  const unclosed = csv.analyze('Date,Symbol,Entry,Qty,Notes\n2026-02-01,BTCUSD,100,1,"unclosed note', [], { timeZone: 'UTC' });
+  assert.ok(unclosed.errors.length >= 1);
+  assert.equal(unclosed.trades.length, 0);
+
+  // Windows-1251 Cyrillic decoding
+  assert.equal(typeof csv.decodeBytes, 'function');
+  // "Дата;Инструмент" in Windows-1251
+  const cp1251 = new Uint8Array([
+    0xc4, 0xe0, 0xf2, 0xe0, 0x3b,
+    0xc8, 0xed, 0xf1, 0xf2, 0xf0, 0xf3, 0xec, 0xe5, 0xed, 0xf2
+  ]);
+  assert.equal(csv.decodeBytes(cp1251.buffer), 'Дата;Инструмент');
+});

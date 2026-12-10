@@ -54,6 +54,9 @@
     'euphoria': 'euphoria'
   };
 
+  const MAX_ROWS = 50000;
+  const MAX_CELL_LENGTH = 50000;
+
   function todayISO(timeZone) {
     if (U && typeof U.todayISO === 'function') return U.todayISO(timeZone);
     const now = new Date();
@@ -66,85 +69,164 @@
       .trim()
       .toLowerCase()
       .replace(/[.:()]/g, '')
+      .replace(/[_-]+/g, ' ')
       .replace(/\s+/g, ' ');
   }
 
-  function detectDelimiter(text) {
-    const sample = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).slice(0, 12).join('\n');
-    const counts = { ';': 0, ',': 0, '\t': 0 };
-    let quoted = false;
-    for (let i = 0; i < sample.length; i++) {
-      const ch = sample[i];
-      if (ch === '"') {
-        if (quoted && sample[i + 1] === '"') { i++; continue; }
-        quoted = !quoted;
-        continue;
-      }
-      if (quoted) continue;
-      if (counts[ch] !== undefined) counts[ch]++;
-    }
-    let best = ';';
-    let bestCount = -1;
-    [';', ',', '\t'].forEach(function (delimiter) {
-      if (counts[delimiter] > bestCount) {
-        best = delimiter;
-        bestCount = counts[delimiter];
-      }
-    });
-    return best;
-  }
-
-  function parse(text, options) {
-    const source = String(text === null || text === undefined ? '' : text).replace(/^\uFEFF/, '');
-    const delimiter = (options && options.delimiter) || detectDelimiter(source);
-    const rows = [];
-    let row = [];
+  function splitSampleLine(line, delimiter) {
+    const cells = [];
     let field = '';
     let quoted = false;
-
-    for (let i = 0; i < source.length; i++) {
-      const ch = source[i];
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
       if (quoted) {
         if (ch === '"') {
-          if (source[i + 1] === '"') { field += '"'; i++; }
+          if (line[i + 1] === '"') { field += '"'; i++; }
           else quoted = false;
         } else {
           field += ch;
         }
         continue;
       }
-      if (ch === '"') {
+      if (ch === '"' && field === '') {
+        quoted = true;
+      } else if (ch === delimiter) {
+        cells.push(field);
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+    cells.push(field);
+    return cells;
+  }
+
+  function detectDelimiter(text) {
+    const lines = String(text || '')
+      .replace(/^\uFEFF/, '')
+      .replace(/\0/g, '')
+      .split(/\r\n|\r|\n/)
+      .filter(function (line) { return line.trim() !== ''; })
+      .slice(0, 12);
+    if (!lines.length) return ';';
+    const candidates = [';', ',', '\t'];
+    let best = ';';
+    let bestScore = -1;
+    candidates.forEach(function (delimiter) {
+      const counts = lines.map(function (line) { return splitSampleLine(line, delimiter).length; });
+      const headerCols = counts[0];
+      if (headerCols <= 1) return;
+      const mapped = Object.keys(mapHeaders(splitSampleLine(lines[0], delimiter))).length;
+      let consistent = 0;
+      let totalDelims = headerCols - 1;
+      for (let i = 1; i < counts.length; i++) {
+        totalDelims += counts[i] - 1;
+        if (counts[i] === headerCols) consistent++;
+      }
+      const consistency = counts.length > 1 ? consistent / (counts.length - 1) : 1;
+      const score = mapped * 1000 + Math.round(consistency * 100) + Math.min(totalDelims, 50) * 0.01;
+      if (score > bestScore) {
+        bestScore = score;
+        best = delimiter;
+      }
+    });
+    return best;
+  }
+
+  function parse(text, options) {
+    const source = String(text === null || text === undefined ? '' : text)
+      .replace(/^\uFEFF/, '')
+      .replace(/\0/g, '');
+    const delimiter = (options && options.delimiter) || detectDelimiter(source);
+    const rows = [];
+    let row = [];
+    let field = '';
+    let quoted = false;
+    let rowLimitExceeded = false;
+    let cellLimitExceeded = false;
+
+    function pushRow() {
+      row.push(field);
+      field = '';
+      if (rows.length >= MAX_ROWS) {
+        rowLimitExceeded = true;
+        row = [];
+        return false;
+      }
+      rows.push(row);
+      row = [];
+      return true;
+    }
+
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      if (quoted) {
+        if (ch === '"') {
+          if (source[i + 1] === '"') {
+            if (field.length < MAX_CELL_LENGTH) field += '"';
+            else cellLimitExceeded = true;
+            i++;
+          } else {
+            quoted = false;
+          }
+        } else if (field.length < MAX_CELL_LENGTH) {
+          field += ch;
+        } else {
+          cellLimitExceeded = true;
+        }
+        continue;
+      }
+      if (ch === '"' && field === '') {
         quoted = true;
       } else if (ch === delimiter) {
         row.push(field);
         field = '';
       } else if (ch === '\n') {
-        row.push(field);
-        rows.push(row);
-        row = [];
-        field = '';
+        if (!pushRow()) break;
       } else if (ch === '\r') {
         // CRLF is handled by the following \n. A lone CR also ends a row.
         if (source[i + 1] !== '\n') {
-          row.push(field);
-          rows.push(row);
-          row = [];
-          field = '';
+          if (!pushRow()) break;
         }
-      } else {
+      } else if (field.length < MAX_CELL_LENGTH) {
         field += ch;
+      } else {
+        cellLimitExceeded = true;
       }
     }
-    if (field !== '' || row.length) {
-      row.push(field);
-      rows.push(row);
+    if (!rowLimitExceeded && (field !== '' || row.length)) {
+      pushRow();
     }
 
     while (rows.length && rows[rows.length - 1].every(function (cell) { return String(cell).trim() === ''; })) {
       rows.pop();
     }
 
-    return { delimiter: delimiter, rows: rows };
+    return {
+      delimiter: delimiter,
+      rows: rows,
+      unclosedQuote: quoted,
+      rowLimitExceeded: rowLimitExceeded,
+      cellLimitExceeded: cellLimitExceeded
+    };
+  }
+
+  function decodeBytes(arrayBuffer) {
+    const bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer || 0);
+    if (typeof TextDecoder === 'function') {
+      try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch (err) {
+        try {
+          return new TextDecoder('windows-1251').decode(bytes);
+        } catch (err2) {
+          return new TextDecoder('utf-8').decode(bytes);
+        }
+      }
+    }
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
   }
 
   function mapHeaders(headers) {
@@ -173,20 +255,28 @@
     if (/^\(.*\)$/.test(text)) { negative = true; text = text.slice(1, -1); }
     text = text
       .replace(/[\u2212\u2013]/g, '-')
-      .replace(/[\s']/g, '')
+      .replace(/[\s\u00a0\u202f']/g, '')
       .replace(/[€$£¥₽₸]/g, '')
       .replace(/%$/, '');
     if (!text) return null;
-    if (text.indexOf(',') !== -1 && text.indexOf('.') !== -1) {
-      if (text.lastIndexOf(',') > text.lastIndexOf('.')) {
-        text = text.replace(/\./g, '').replace(',', '.');
+    const signMatch = /^([+-])(.*)$/.exec(text);
+    const sign = signMatch ? signMatch[1] : '';
+    let body = signMatch ? signMatch[2] : text;
+    if (!body) return null;
+    if (body.indexOf(',') !== -1 && body.indexOf('.') !== -1) {
+      if (body.lastIndexOf(',') > body.lastIndexOf('.')) {
+        body = body.replace(/\./g, '').replace(',', '.');
       } else {
-        text = text.replace(/,/g, '');
+        body = body.replace(/,/g, '');
       }
-    } else if (text.indexOf(',') !== -1) {
-      text = text.replace(',', '.');
+    } else if (/^[1-9]\d{0,2}(?:,\d{3})+$/.test(body)) {
+      body = body.replace(/,/g, '');
+    } else if (/^[1-9]\d{0,2}(?:\.\d{3}){2,}$/.test(body)) {
+      body = body.replace(/\./g, '');
+    } else if (body.indexOf(',') !== -1) {
+      body = body.replace(',', '.');
     }
-    const parsed = Number(text);
+    const parsed = Number(sign + body);
     if (!Number.isFinite(parsed)) return null;
     if (parsed === 0) return 0;
     return negative ? (parsed < 0 ? parsed : -parsed) : parsed;
@@ -194,17 +284,17 @@
 
   function isoDate(year, month, day) {
     if (month < 1 || month > 12 || day < 1 || day > 31) return '';
-    const date = new Date(year, month - 1, day);
-    if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return '';
+    const dateValue = new Date(Date.UTC(year, month - 1, day));
+    if (dateValue.getUTCFullYear() !== year || dateValue.getUTCMonth() !== month - 1 || dateValue.getUTCDate() !== day) return '';
     return year + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
   }
 
   function date(value) {
     const text = String(value === null || value === undefined ? '' : value).trim();
     if (!text) return '';
-    const iso = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    const iso = text.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:$|[\sT])/);
     if (iso) return isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
-    const dotted = text.match(/^(\d{1,2})[./](\d{1,2})[./](\d{2,4})/);
+    const dotted = text.match(/^(\d{1,2})[./](\d{1,2})[./](\d{2,4})(?:$|[\sT])/);
     if (dotted) {
       let day = Number(dotted[1]);
       let month = Number(dotted[2]);
@@ -247,8 +337,9 @@
 
   function emotion(value) {
     const text = String(value === null || value === undefined ? '' : value).trim();
-    if (!text) return '';
-    return EMOTION_ALIASES[text.toLowerCase()] || text;
+    if (!text || text === '—' || text === '-') return '';
+    const lower = text.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(EMOTION_ALIASES, lower) ? EMOTION_ALIASES[lower] : text;
   }
 
   function tags(value) {
@@ -355,6 +446,14 @@
       result.stats.errors = 1;
       return result;
     }
+    if (parsed.unclosedQuote) {
+      result.errors.push(tr('В CSV-файле обнаружена незакрытая кавычка.'));
+      result.stats.errors = 1;
+      return result;
+    }
+    if (parsed.rowLimitExceeded) {
+      result.warnings.push(tr('CSV-файл обрезан до {max} строк.').replace('{max}', MAX_ROWS));
+    }
 
     result.headers = parsed.rows[0].map(function (header) { return String(header).trim(); });
     result.mapping = mapHeaders(result.headers);
@@ -389,12 +488,13 @@
       const rawDateText = String(rawDate === null || rawDate === undefined ? '' : rawDate).trim();
       let tradeDate = date(rawDate);
       let tradeTime = time(cell(row, result.mapping, 'time'));
-      if (rawDate && !tradeDate) {
-        result.warnings.push(
-          tr('Строка {line}: дата «{date}» не распознана, использована сегодняшняя.')
+      if (rawDateText && !tradeDate) {
+        result.errors.push(
+          tr('Строка {line}: дата «{date}» не распознана.')
             .replace('{line}', line)
-            .replace('{date}', rawDate)
+            .replace('{date}', rawDateText)
         );
+        return;
       } else if (tradeDate && !tradeTime && rawDateText) {
         const tzMatch = rawDateText.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})$/i);
         if (tzMatch) {
@@ -536,6 +636,7 @@
   NS.csv = {
     HEADER_ALIASES: HEADER_ALIASES,
     detectDelimiter: detectDelimiter,
+    decodeBytes: decodeBytes,
     parse: parse,
     mapHeaders: mapHeaders,
     number: number,

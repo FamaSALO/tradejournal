@@ -3563,7 +3563,8 @@
 
   function csvText(value) {
     const text = String(value === null || value === undefined ? '' : value);
-    const safe = /^[=+\-@\t\r]/.test(text) ? "'" + text : text;
+    const trimmedLead = text.replace(/^[\t\r\n ]+/, '');
+    const safe = (/^[\t\r\n]/.test(text) || /^[=+\-@]/.test(trimmedLead)) ? "'" + text : text;
     return '"' + safe.replace(/"/g, '""') + '"';
   }
 
@@ -3623,22 +3624,22 @@
         csvText(trade.time),
         csvText(trade.symbol),
         csvText(trade.side === 'long' ? 'Long' : 'Short'),
-        csvNumber(trade.entry, 6),
-        store.weightedExit(trade) === null ? '' : csvNumber(store.weightedExit(trade), 6),
-        trade.stop === null ? '' : csvNumber(trade.stop, 6),
-        trade.currentStop === null ? '' : csvNumber(trade.currentStop, 6),
-        trade.target === null ? '' : csvNumber(trade.target, 6),
-        csvNumber(trade.qty, 4),
-        csvNumber(trade.multiplier, 8),
-        csvNumber(trade.fees, 2),
+        plainNumber(trade.entry),
+        store.weightedExit(trade) === null ? '' : plainNumber(store.weightedExit(trade)),
+        trade.stop === null ? '' : plainNumber(trade.stop),
+        trade.currentStop === null ? '' : plainNumber(trade.currentStop),
+        trade.target === null ? '' : plainNumber(trade.target),
+        plainNumber(trade.qty),
+        plainNumber(trade.multiplier),
+        plainNumber(trade.fees),
         csvText(entriesForCsv(trade)),
         csvText(exitsForCsv(trade)),
-        store.remainingQty(trade) === null ? '' : csvNumber(store.remainingQty(trade), 4),
+        store.remainingQty(trade) === null ? '' : plainNumber(store.remainingQty(trade)),
         csvText(statusLabels[status] || status),
         pnl === null ? '' : csvNumber(pnl, 2),
         r === null ? '' : csvNumber(r, 2),
         csvText(trade.setup),
-        csvText(emotion.label),
+        csvText(trade.emotion ? emotion.label : ''),
         trade.discipline ? csvNumber(trade.discipline, 0) : '',
         csvText(trade.tags.join(', ')),
         csvText(trade.notes)
@@ -3709,14 +3710,20 @@
     }
     const reader = new FileReader();
     reader.onload = function () {
-      const text = String(reader.result || '');
+      const text = reader.result instanceof ArrayBuffer
+        ? NS.csv.decodeBytes(reader.result)
+        : String(reader.result || '');
       const result = NS.csv.analyze(text, store.state.trades, { timeZone: accountTimeZone() });
       state.csvImport = { fileName: file.name, result: result };
       renderCsvPreview();
       openModal('csvModal', '#confirmCsvImport');
     };
     reader.onerror = function () { toast('Не удалось прочитать CSV-файл.', 'error'); };
-    reader.readAsText(file, 'utf-8');
+    if (typeof reader.readAsArrayBuffer === 'function') {
+      reader.readAsArrayBuffer(file);
+    } else {
+      reader.readAsText(file, 'utf-8');
+    }
   }
 
   function renderCsvPreview() {
