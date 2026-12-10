@@ -322,7 +322,7 @@
 
   function sessionOf(time, sessions) {
     const info = sessionInfo(time, sessions);
-    return info ? info.label : 'Без времени';
+    return info ? info.label : tr('Без времени');
   }
 
   function sessionNames(sessions) {

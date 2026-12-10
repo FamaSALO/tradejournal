@@ -13,6 +13,10 @@
   let defaultStore;
   let defaultJournalStore;
 
+  function tr(text) {
+    return NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t(text) : text;
+  }
+
   function refFor(id) {
     return PREFIX + id;
   }
@@ -34,14 +38,14 @@
   function createBlobStore(adapter) {
     if (!adapter || typeof adapter.put !== 'function' || typeof adapter.get !== 'function' ||
         typeof adapter.remove !== 'function' || typeof adapter.list !== 'function') {
-      throw new Error('Некорректный адаптер хранилища скриншотов.');
+      throw new Error(tr('Некорректный адаптер хранилища скриншотов.'));
     }
     let persistResult = null;
 
     function save(dataUrl) {
       const value = String(dataUrl || '');
       if (!DATA_URL_RE.test(value)) {
-        return Promise.reject(new Error('Некорректное изображение скриншота.'));
+        return Promise.reject(new Error(tr('Некорректное изображение скриншота.')));
       }
       const id = NS.utils.uid();
       return Promise.resolve(adapter.put(id, value)).then(function () {
@@ -205,11 +209,11 @@
         };
         request.onerror = function () {
           if (dbPromise === pending) dbPromise = null;
-          reject(request.error || new Error('Не удалось открыть IndexedDB.'));
+          reject(request.error || new Error(tr('Не удалось открыть IndexedDB.')));
         };
         request.onblocked = function () {
           if (dbPromise === pending) dbPromise = null;
-          reject(new Error('IndexedDB заблокирована другой вкладкой.'));
+          reject(new Error(tr('IndexedDB заблокирована другой вкладкой.')));
         };
       });
       dbPromise = pending;
@@ -241,11 +245,11 @@
           }
           if (request) {
             request.onsuccess = function () { value = request.result; };
-            request.onerror = function () { reject(request.error || tx.error || new Error('Ошибка IndexedDB.')); };
+            request.onerror = function () { reject(request.error || tx.error || new Error(tr('Ошибка IndexedDB.'))); };
           }
           tx.oncomplete = function () { resolve(value); };
-          tx.onerror = function () { reject(tx.error || new Error('Ошибка IndexedDB.')); };
-          tx.onabort = function () { reject(tx.error || new Error('Транзакция IndexedDB отменена.')); };
+          tx.onerror = function () { reject(tx.error || new Error(tr('Ошибка IndexedDB.'))); };
+          tx.onabort = function () { reject(tx.error || new Error(tr('Транзакция IndexedDB отменена.'))); };
         });
       });
     }
@@ -287,10 +291,10 @@
             items.push({ id: String(cursor.key), size: dataUrlSize(cursor.value) });
             cursor.continue();
           };
-          request.onerror = function () { reject(request.error || tx.error || new Error('Ошибка IndexedDB.')); };
+          request.onerror = function () { reject(request.error || tx.error || new Error(tr('Ошибка IndexedDB.'))); };
           tx.oncomplete = function () { resolve(items); };
-          tx.onerror = function () { reject(tx.error || new Error('Ошибка IndexedDB.')); };
-          tx.onabort = function () { reject(tx.error || new Error('Транзакция IndexedDB отменена.')); };
+          tx.onerror = function () { reject(tx.error || new Error(tr('Ошибка IndexedDB.'))); };
+          tx.onabort = function () { reject(tx.error || new Error(tr('Транзакция IndexedDB отменена.'))); };
         });
       });
     }

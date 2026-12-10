@@ -1838,3 +1838,21 @@ test('FIX-16: partial trade capital risk preview, zero limits, target===entry er
   await TJ.app.saveTrade({ preventDefault: function () {} });
   assert.equal(s.state.trades[0].timeUtc, '2026-10-25T00:30:00.000Z');
 });
+
+test('FIX-17: buildInsights is safe against $-metacharacters and {pnl} injection and skips user text from i18n', function () {
+  const els = { '#kpiGrid': { innerHTML: '' } };
+  const { TJ } = loadApp(els);
+  const s = TJ.store;
+  const evilSetup = '$`{pnl}$&';
+  const trades = [
+    s.normalizeTrade({ id: 'i1', date: '2026-04-01', symbol: 'BTCUSD', side: 'long', entry: 100, qty: 1, setup: evilSetup, exits: [{ qty: 1, price: 150, date: '2026-04-01' }] }),
+    s.normalizeTrade({ id: 'i2', date: '2026-04-02', symbol: 'BTCUSD', side: 'long', entry: 100, qty: 1, setup: evilSetup, exits: [{ qty: 1, price: 160, date: '2026-04-02' }] }),
+    s.normalizeTrade({ id: 'i3', date: '2026-04-03', symbol: 'BTCUSD', side: 'long', entry: 100, qty: 1, setup: evilSetup, exits: [{ qty: 1, price: 170, date: '2026-04-03' }] })
+  ];
+  const m = s.metrics(trades, 10000);
+  const insights = TJ.app.buildInsights(m);
+  const best = insights.find(function (item) { return item.text.indexOf('Лучший сетап') !== -1; });
+  assert.ok(best, 'expected best setup insight');
+  assert.match(best.text, /<span data-i18n-skip>\$`\{pnl\}\$&amp;<\/span>/);
+  assert.doesNotMatch(best.text, /Лучший сетап.*Лучший сетап/);
+});

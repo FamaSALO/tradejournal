@@ -341,15 +341,15 @@
       const pctText = isZero ? '0%' : '-' + U.percent(point.ddPct || 0, 1);
       const moneyText = isZero ? U.money(0) : '-' + U.money(point.dd || 0);
       const metaParts = [];
-      if (point.symbol) metaParts.push(point.symbol);
-      metaParts.push(isZero
+      if (point.symbol) metaParts.push('<span data-i18n-skip>' + U.escapeHtml(point.symbol) + '</span>');
+      metaParts.push(U.escapeHtml(isZero
         ? tr('Пик капитала')
         : tr('Длительность: {days} дн. · {trades} сд.')
           .replace('{days}', point.durationDays || 0)
-          .replace('{trades}', point.durationTrades || 0));
+          .replace('{trades}', point.durationTrades || 0)));
       const html = '<div class="tt-label">' + U.escapeHtml(dateLabel) + '</div>' +
         '<strong class="' + (isZero ? 'pos' : 'neg') + '">' + U.escapeHtml(pctText + ' (' + moneyText + ')') + '</strong>' +
-        '<div class="tt-meta">' + U.escapeHtml(metaParts.join(' · ')) + '</div>';
+        '<div class="tt-meta">' + metaParts.join(' · ') + '</div>';
       showTooltip(tooltip, html, xAt(index), yAt(Math.min(0, point.value || 0)), w, h);
     };
     canvas._tjLeave = function () {
@@ -561,7 +561,7 @@
       const label = point.label && /^\d{4}-\d{2}-\d{2}$/.test(point.label) ? U.formatDate(point.label, 'long') : (point.label || '');
       const html = '<div class="tt-label">' + U.escapeHtml(label) + '</div>' +
         '<strong class="' + valueClass + '">' + U.escapeHtml(U.money(point.value)) + '</strong>' +
-        (pnlMeta ? '<div class="tt-meta">' + pnlMeta + '</div>' : '');
+        (pnlMeta ? '<div class="tt-meta" data-i18n-skip>' + pnlMeta + '</div>' : '');
       showTooltip(tooltip, html, xAt(index), yAt(point.value), w, h);
     };
     canvas._tjLeave = function () {
@@ -719,7 +719,7 @@
       const label = point.label && /^\d{4}-\d{2}-\d{2}$/.test(point.label) ? U.formatDate(point.label, 'long') : point.label;
       const html = '<div class="tt-label">' + U.escapeHtml(label) + '</div>' +
         '<strong class="' + cl + '">' + U.escapeHtml(U.money(value, { sign: true })) + '</strong>' +
-        (point.meta ? '<div class="tt-meta">' + U.escapeHtml(point.meta) + '</div>' : '');
+        (point.meta ? '<div class="tt-meta" data-i18n-skip>' + U.escapeHtml(point.meta) + '</div>' : '');
       const valueY = value >= 0 ? yAt(value) : yAt(value);
       showTooltip(tooltip, html, pad.l + slot * index + slot / 2, valueY, w, h);
     };

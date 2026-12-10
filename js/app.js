@@ -24,6 +24,12 @@
   const $ = function (selector, root) { return (root || document).querySelector(selector); };
   const $$ = function (selector, root) { return Array.prototype.slice.call((root || document).querySelectorAll(selector)); };
   const T = function (text) { return NS.i18n && NS.i18n.t ? NS.i18n.t(text) : text; };
+  function formatTemplate(tpl, vars) {
+    const map = vars || {};
+    return String(tpl || '').replace(/\{(\w+)\}/g, function (match, key) {
+      return Object.prototype.hasOwnProperty.call(map, key) ? String(map[key]) : match;
+    });
+  }
 
   const VIEW_META = {
     dashboard: { title: 'Обзор', subtitle: 'Статистика счёта и последние результаты' },
@@ -602,7 +608,7 @@
     )).sort();
 
     const setups = Array.from(new Set(
-      NS.SETUPS.concat(store.state.trades.map(function (t) { return t.setup; }))
+      NS.SETUPS.map(T).concat(store.state.trades.map(function (t) { return t.setup; }))
         .filter(Boolean)
     ));
 
@@ -912,7 +918,7 @@
     $('#kpiGrid').innerHTML = cards.map(function (card) {
       return '<div class="kpi"><div class="kpi-label">' + U.escapeHtml(card.label) + '</div>' +
         '<div class="kpi-value ' + (card.tone || '') + '">' + U.escapeHtml(card.value) + '</div>' +
-        '<div class="kpi-sub">' + card.sub + '</div></div>';
+        '<div class="kpi-sub">' + U.escapeHtml(card.sub) + '</div></div>';
     }).join('');
   }
 
@@ -1756,19 +1762,25 @@
         label: 'Лучшая сделка',
         value: m.best ? U.money(m.best.pnl, { sign: true }) : '—',
         tone: m.best ? 'pos' : '',
-        sub: m.best ? m.best.trade.symbol + ' · ' + U.formatDate(m.best.trade.date, 'med') : 'Нет данных'
+        sub: m.best ? '' : T('Нет данных'),
+        subHtml: m.best
+          ? '<span data-i18n-skip>' + U.escapeHtml(m.best.trade.symbol) + '</span> · ' + U.escapeHtml(U.formatDate(m.best.trade.date, 'med'))
+          : ''
       },
       {
         label: 'Худшая сделка',
         value: m.worst ? U.money(m.worst.pnl, { sign: true }) : '—',
         tone: m.worst ? 'neg' : '',
-        sub: m.worst ? m.worst.trade.symbol + ' · ' + U.formatDate(m.worst.trade.date, 'med') : 'Нет данных'
+        sub: m.worst ? '' : T('Нет данных'),
+        subHtml: m.worst
+          ? '<span data-i18n-skip>' + U.escapeHtml(m.worst.trade.symbol) + '</span> · ' + U.escapeHtml(U.formatDate(m.worst.trade.date, 'med'))
+          : ''
       }
     ];
     $('#analyticsKpis').innerHTML = cards.map(function (card) {
       return '<div class="kpi"><div class="kpi-label">' + U.escapeHtml(card.label) + '</div>' +
         '<div class="kpi-value ' + (card.tone || '') + '">' + U.escapeHtml(card.value) + '</div>' +
-        '<div class="kpi-sub">' + U.escapeHtml(card.sub) + '</div></div>';
+        '<div class="kpi-sub">' + (card.subHtml || U.escapeHtml(card.sub)) + '</div></div>';
     }).join('');
 
     renderHistogram(rows);
@@ -1808,7 +1820,7 @@
 
     const sessions = store.state.settings.sessions;
     const sessionGroups = store.groupRows(rows, function (t) { return U.sessionOf(t.time, sessions); });
-    const sessionOrder = U.sessionNames(sessions).concat('Без времени');
+    const sessionOrder = U.sessionNames(sessions).concat(T('Без времени'));
     sessionGroups.sort(function (a, b) { return sessionOrder.indexOf(a.key) - sessionOrder.indexOf(b.key); });
     renderBreakdown($('#sessionBreakdown'), sessionGroups, { preserveOrder: true, labelSkip: true, empty: 'Нет сделок за период' });
 
@@ -1833,12 +1845,13 @@
       if (best.pnl > 0.004) {
         out.push({
           tone: 'pos', icon: '★',
-          text: T('Лучший сетап — <b>{setup}</b>: <b class="pos">{pnl}</b> за {count} {unit}, винрейт {wr}.')
-            .replace('{setup}', U.escapeHtml(best.key))
-            .replace('{pnl}', U.escapeHtml(U.money(best.pnl, { sign: true })))
-            .replace('{count}', best.count)
-            .replace('{unit}', pluralTrades(best.count))
-            .replace('{wr}', U.percent(best.winRate, 0))
+          text: formatTemplate(T('Лучший сетап — <b>{setup}</b>: <b class="pos">{pnl}</b> за {count} {unit}, винрейт {wr}.'), {
+            setup: '<span data-i18n-skip>' + U.escapeHtml(best.key) + '</span>',
+            pnl: U.escapeHtml(U.money(best.pnl, { sign: true })),
+            count: best.count,
+            unit: pluralTrades(best.count),
+            wr: U.percent(best.winRate, 0)
+          })
         });
       }
       if (setups.length > 1) {
@@ -1846,11 +1859,12 @@
         if (worst.pnl < -0.004) {
           out.push({
             tone: 'neg', icon: '!',
-            text: T('Проблемный сетап — <b>{setup}</b>: <b class="neg">{pnl}</b> за {count} {unit}. Стоит пересмотреть условия входа.')
-              .replace('{setup}', U.escapeHtml(worst.key))
-              .replace('{pnl}', U.escapeHtml(U.money(worst.pnl, { sign: true })))
-              .replace('{count}', worst.count)
-              .replace('{unit}', pluralTrades(worst.count))
+            text: formatTemplate(T('Проблемный сетап — <b>{setup}</b>: <b class="neg">{pnl}</b> за {count} {unit}. Стоит пересмотреть условия входа.'), {
+              setup: '<span data-i18n-skip>' + U.escapeHtml(worst.key) + '</span>',
+              pnl: U.escapeHtml(U.money(worst.pnl, { sign: true })),
+              count: worst.count,
+              unit: pluralTrades(worst.count)
+            })
           });
         }
       }
@@ -1867,11 +1881,12 @@
         const weekdayLabels = U.weekdayLabels();
         out.push({
           tone: 'warn', icon: '◷',
-          text: T('Самый слабый день — <b>{day}</b>: <b class="neg">{pnl}</b> за {count} {unit}. Возможно, стоит торговать в этот день меньшим объёмом.')
-            .replace('{day}', weekdayLabels[Number(worstDay.key)])
-            .replace('{pnl}', U.escapeHtml(U.money(worstDay.pnl, { sign: true })))
-            .replace('{count}', worstDay.count)
-            .replace('{unit}', pluralTrades(worstDay.count))
+          text: formatTemplate(T('Самый слабый день — <b>{day}</b>: <b class="neg">{pnl}</b> за {count} {unit}. Возможно, стоит торговать в этот день меньшим объёмом.'), {
+            day: U.escapeHtml(weekdayLabels[Number(worstDay.key)]),
+            pnl: U.escapeHtml(U.money(worstDay.pnl, { sign: true })),
+            count: worstDay.count,
+            unit: pluralTrades(worstDay.count)
+          })
         });
       }
     }
@@ -1885,11 +1900,12 @@
         const meta = U.emotionMeta(worstEmotion.key);
         out.push({
           tone: 'warn', icon: '🧠',
-          text: T('Эмоция <b>{emotion}</b> стоит вам <b class="neg">{pnl}</b> за {count} {unit}. Замечайте её до входа.')
-            .replace('{emotion}', U.escapeHtml(meta.label))
-            .replace('{pnl}', U.escapeHtml(U.money(worstEmotion.pnl, { sign: true })))
-            .replace('{count}', worstEmotion.count)
-            .replace('{unit}', pluralTrades(worstEmotion.count))
+          text: formatTemplate(T('Эмоция <b>{emotion}</b> стоит вам <b class="neg">{pnl}</b> за {count} {unit}. Замечайте её до входа.'), {
+            emotion: U.escapeHtml(meta.label),
+            pnl: U.escapeHtml(U.money(worstEmotion.pnl, { sign: true })),
+            count: worstEmotion.count,
+            unit: pluralTrades(worstEmotion.count)
+          })
         });
       }
     }
@@ -1903,11 +1919,12 @@
       if (better.pnl > 0.004) {
         out.push({
           tone: '', icon: '↗',
-          text: T('Сильнее работает направление <b>{side}</b>: <b class="pos">{pnl}</b> и винрейт {wr} против {otherWr} у противоположного.')
-            .replace('{side}', label)
-            .replace('{pnl}', U.escapeHtml(U.money(better.pnl, { sign: true })))
-            .replace('{wr}', U.percent(better.winRate, 0))
-            .replace('{otherWr}', U.percent((better === longGroup ? shortGroup : longGroup).winRate, 0))
+          text: formatTemplate(T('Сильнее работает направление <b>{side}</b>: <b class="pos">{pnl}</b> и винрейт {wr} против {otherWr} у противоположного.'), {
+            side: label,
+            pnl: U.escapeHtml(U.money(better.pnl, { sign: true })),
+            wr: U.percent(better.winRate, 0),
+            otherWr: U.percent((better === longGroup ? shortGroup : longGroup).winRate, 0)
+          })
         });
       }
     }
@@ -1916,14 +1933,16 @@
       if (m.avgDiscipline < 3.5) {
         out.push({
           tone: 'warn', icon: '◎',
-          text: T('Средняя дисциплина <b>{score} / 5</b>. Сделки вне плана заметно ухудшают результат — начните с чек-листа перед входом.')
-            .replace('{score}', decimal(m.avgDiscipline, 1))
+          text: formatTemplate(T('Средняя дисциплина <b>{score} / 5</b>. Сделки вне плана заметно ухудшают результат — начните с чек-листа перед входом.'), {
+            score: decimal(m.avgDiscipline, 1)
+          })
         });
       } else if (m.avgDiscipline >= 4.2) {
         out.push({
           tone: 'pos', icon: '✓',
-          text: T('Средняя дисциплина <b>{score} / 5</b>. Вы стабильно следуете плану — это важнее отдельной прибыльной сделки.')
-            .replace('{score}', decimal(m.avgDiscipline, 1))
+          text: formatTemplate(T('Средняя дисциплина <b>{score} / 5</b>. Вы стабильно следуете плану — это важнее отдельной прибыльной сделки.'), {
+            score: decimal(m.avgDiscipline, 1)
+          })
         });
       }
     }
@@ -1931,9 +1950,10 @@
     if (!out.length && m.best) {
       out.push({
         tone: 'pos', icon: '★',
-        text: T('Лучшая сделка периода — <b>{symbol}</b> на <b class="pos">{pnl}</b>. Продолжайте собирать статистику: для выводов нужно больше сделок.')
-          .replace('{symbol}', U.escapeHtml(m.best.trade.symbol))
-          .replace('{pnl}', U.escapeHtml(U.money(m.best.pnl, { sign: true })))
+        text: formatTemplate(T('Лучшая сделка периода — <b>{symbol}</b> на <b class="pos">{pnl}</b>. Продолжайте собирать статистику: для выводов нужно больше сделок.'), {
+          symbol: '<span data-i18n-skip>' + U.escapeHtml(m.best.trade.symbol) + '</span>',
+          pnl: U.escapeHtml(U.money(m.best.pnl, { sign: true }))
+        })
       });
     }
 
@@ -2992,7 +3012,7 @@
         badge.textContent = labels[info.platform] || 'Desktop';
       }
     } catch (err) {
-      $('#desktopDataPath').textContent = 'Не удалось получить путь к данным';
+      $('#desktopDataPath').textContent = T('Не удалось получить путь к данным');
     }
   }
 
@@ -3502,7 +3522,7 @@
     }
     askConfirm({
       title: 'Удалить счёт?',
-      text: T('Счёт «{name}» и все его сделки и записи будут удалены. Сразу после удаления действие можно будет отменить.').replace('{name}', account.name),
+      text: formatTemplate(T('Счёт «{name}» и все его сделки и записи будут удалены. Сразу после удаления действие можно будет отменить.'), { name: account.name }),
       textReady: true,
       okLabel: 'Удалить'
     }).then(async function (confirmed) {
@@ -3849,8 +3869,9 @@
     }
     const account = store.activeAccount();
     alertHtml.push('<div class="csv-alert info">' +
-      T('Сделки будут добавлены в активный счёт «{name}». Существующие сделки не изменятся.')
-        .replace('{name}', '<span data-i18n-skip>' + U.escapeHtml(account ? account.name : '—') + '</span>') +
+      formatTemplate(T('Сделки будут добавлены в активный счёт «{name}». Существующие сделки не изменятся.'), {
+        name: '<span data-i18n-skip>' + U.escapeHtml(account ? account.name : '—') + '</span>'
+      }) +
       '</div>');
     if (!result.trades.length) {
       alertHtml.push('<div class="csv-alert warn">' + U.escapeHtml(T('Нет строк, готовых к импорту. Исправьте файл и попробуйте снова.')) + '</div>');

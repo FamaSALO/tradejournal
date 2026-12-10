@@ -101,7 +101,7 @@
   }
 
   function validColor(value) {
-    return parseHex(value) ? String(value).toLowerCase() : '';
+    return parseHex(value) ? String(value).trim().toLowerCase() : '';
   }
 
   function normalize(raw) {

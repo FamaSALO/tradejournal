@@ -133,8 +133,9 @@
     }
     if (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11) return;
     if (root.nodeType === 1) {
-      if (typeof root.closest === 'function' && root.closest(SKIP_SELECTOR)) return;
+      if (typeof root.closest === 'function' && root.closest(ATTR_SKIP_SELECTOR)) return;
       translateAttributes(root);
+      if (typeof root.closest === 'function' && root.closest(SKIP_SELECTOR)) return;
     }
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
     let node = walker.nextNode();

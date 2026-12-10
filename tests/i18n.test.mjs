@@ -253,3 +253,56 @@ test('utils, csv, zip and desktop-bridge return English messages in EN mode', as
     }
   );
 });
+
+test('FIX-17: EN sessionOf fallback, textarea placeholder translation, trimmed validColor, blobstore EN errors, and fixed dictionary entries', async function () {
+  const { TJ } = loadI18n('en');
+  assert.equal(dictionary['От него считается R'], 'Used to calculate R');
+  assert.equal(dictionary['Оставить демо'], 'Keep demo');
+  assert.equal(dictionary['Скриншот ещё сохраняется, подождите пару секунд.'], 'The screenshot is still saving, wait a couple of seconds.');
+  assert.equal(dictionary['Оценка браузера:'], 'Browser estimate:');
+
+  // validColor trims surrounding spaces
+  const norm = TJ.prefs.normalize({ accent: ' #AABBCC ', bg: ' #112233 ', panel: ' #445566 ' });
+  assert.equal(norm.accent, '#aabbcc');
+  assert.equal(norm.bg, '#112233');
+  assert.equal(norm.panel, '#445566');
+
+  // translateDom translates attributes on dynamically added <textarea>, while preserving its text content
+  const attrs = new Map([['placeholder', 'Опишите день, эмоции и выводы']]);
+  const textNode = { nodeType: 3, nodeValue: 'Настройки', parentElement: null };
+  const textarea = {
+    nodeType: 1,
+    tagName: 'TEXTAREA',
+    closest: function (sel) {
+      if (sel.indexOf('textarea') !== -1) return this;
+      return null;
+    },
+    hasAttribute: function (n) { return attrs.has(n); },
+    getAttribute: function (n) { return attrs.get(n); },
+    setAttribute: function (n, v) { attrs.set(n, v); }
+  };
+  textNode.parentElement = textarea;
+  TJ.i18n.translateDom(textarea);
+  assert.equal(attrs.get('placeholder'), 'Describe the day, emotions and conclusions');
+  assert.equal(textNode.nodeValue, 'Настройки');
+
+  // U.sessionOf fallback & blobstore errors are localized in EN
+  const doc = fakeDocument();
+  const storage = {
+    values: new Map([['tradejournal.preferences.v1', JSON.stringify({ lang: 'en' })]]),
+    getItem: function (k) { return this.values.has(k) ? this.values.get(k) : null; },
+    setItem: function (k, v) { this.values.set(k, String(v)); },
+    removeItem: function (k) { this.values.delete(k); }
+  };
+  const loaded = loadTradeJournal(['js/preferences.js', 'js/i18n-en.js', 'js/i18n.js', 'js/utils.js', 'js/blobstore.js'], {
+    globals: { document: doc, NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 } },
+    storage: storage
+  });
+  assert.equal(loaded.TJ.utils.sessionOf('', []), 'No time');
+  assert.throws(function () {
+    loaded.TJ.blobStore.createStore(null);
+  }, function (err) {
+    assert.doesNotMatch(err.message, /[А-Яа-яЁё]/);
+    return true;
+  });
+});
