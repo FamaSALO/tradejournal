@@ -704,3 +704,71 @@ test('concurrent web store.save() calls serialize so the newer snapshot wins wit
   const saved = JSON.parse(data.get(store.KEY));
   assert.deepEqual(saved.accounts[0].trades.map(function (t) { return t.id; }), ['first-1', 'second-2']);
 });
+
+test('load picks fresher localStorage snapshot over stale IndexedDB after fallback save and resyncs IDB (FIX-03)', async function () {
+  let failPut = false;
+  let failRemove = false;
+  const idbData = new Map();
+  const flakyAdapter = {
+    put: function (id, value) {
+      if (failPut) return Promise.reject(new Error('QuotaExceededError'));
+      idbData.set(id, value);
+      return Promise.resolve();
+    },
+    get: function (id) {
+      return Promise.resolve(idbData.has(id) ? idbData.get(id) : null);
+    },
+    remove: function (id) {
+      if (failRemove) return Promise.reject(new Error('IDB locked'));
+      idbData.delete(id);
+      return Promise.resolve();
+    },
+    persist: function () { return Promise.resolve(false); },
+    persisted: function () { return Promise.resolve(false); },
+    estimate: function () { return Promise.resolve(null); }
+  };
+
+  const first = loadTradeJournal();
+  first.TJ.blobStore.configureJournal(flakyAdapter);
+  const store1 = first.TJ.store;
+
+  store1.state.trades = [store1.normalizeTrade(Object.assign(trade(), { id: 'old-1', screenshot: '' }))];
+  assert.equal(await store1.save(), true);
+  assert.equal(store1.usesIdbJournal, true);
+
+  // Now IDB fails both put and remove so stale old-1 stays in IDB while fallback writes to localStorage.
+  failPut = true;
+  failRemove = true;
+  store1.state.trades = [
+    store1.normalizeTrade(Object.assign(trade(), { id: 'old-1', screenshot: '' })),
+    store1.normalizeTrade(Object.assign(trade(), { id: 'new-2', screenshot: '' }))
+  ];
+  const originalWarn = console.warn;
+  console.warn = function () {};
+  try {
+    assert.equal(await store1.save(), true);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(store1.usesIdbJournal, false);
+  assert.ok(first.storage.getItem(store1.KEY));
+
+  // Page reloads and IDB is healthy again, still holding stale old-1 alongside fresher localStorage.
+  failPut = false;
+  failRemove = false;
+  const second = loadTradeJournal(null, { storage: first.storage });
+  second.TJ.blobStore.configureJournal(flakyAdapter);
+  assert.equal(await second.TJ.store.load(), true);
+  assert.deepEqual(
+    Array.from(second.TJ.store.state.trades, function (t) { return t.id; }),
+    ['old-1', 'new-2']
+  );
+  // Fresher snapshot must be resynced back to IDB and localStorage cleaned up.
+  assert.equal(second.TJ.store.usesIdbJournal, true);
+  assert.equal(first.storage.getItem(store1.KEY), null);
+  const resynced = JSON.parse(idbData.get(store1.KEY));
+  assert.deepEqual(
+    resynced.accounts[0].trades.map(function (t) { return t.id; }),
+    ['old-1', 'new-2']
+  );
+});
