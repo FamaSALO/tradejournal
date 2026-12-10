@@ -55,3 +55,11 @@ test('view switching and the sticky header avoid flicker-prone effects', functio
   assert.doesNotMatch(app, /scrollTo\(\{[^}]*behavior:\s*'smooth'/,
     'navigation must return to the top of the section instantly');
 });
+
+test('FIX-18: mobile 390px layout preserves circular avatar, non-overlapping toolbar select, and spaced partial badges', function () {
+  assert.match(block('.profile-avatar'), /flex-shrink:\s*0/);
+  assert.match(block('.exit-remain'), /display:\s*block|margin-left:/);
+  const mobileSelect = block('.trades-toolbar .select-wrap select');
+  assert.match(mobileSelect, /min-width:\s*140px/);
+  assert.match(mobileSelect, /text-overflow:\s*ellipsis/);
+});

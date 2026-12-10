@@ -27,9 +27,9 @@ The app uses no UI frameworks or interface bundler: the same interface is writte
 - **UI-to-system bridge** — Tauri `invoke` through `js/desktop-bridge.js`. The UI has no access to Node.js and can only call commands registered in Rust.
 - **Security** — Content Security Policy, Tauri permissions in `src-tauri/capabilities/default.json`, no remote content loading, and atomic file writes.
 - **Charts** — custom Canvas 2D rendering without third-party libraries.
-- **Storage** — JSON files in `%APPDATA%\TradeJournal`: atomic writes, `journal.previous.json`, automatic and manual backups, and a separate `screenshots/` folder for images. In the web version, the journal is stored in `localStorage` and screenshots in IndexedDB. Data schema v4; v1, v2, and v3 journals are migrated automatically without losing trades, notes, or screenshots.
+- **Storage** — JSON files in `%APPDATA%\TradeJournal` (Windows) or `~/Library/Application Support/TradeJournal` (macOS): atomic writes, `journal.previous.json`, automatic and manual backups, and a separate `screenshots/` folder for images. In the web version, both the journal (`tradejournal.journal`) and screenshots (`tradejournal.screenshots`) are stored in IndexedDB with automatic migration from `localStorage` and fallback when IndexedDB is unavailable. Data schema v4; v1, v2, and v3 journals are migrated automatically without losing trades, notes, or screenshots.
 - **Build** — Tauri CLI 2.12, stable Rust, an NSIS installer for Windows x64 (`windows-latest`), and a universal macOS DMG (`macos-15`).
-- **Publishing** — GitHub Pages for the web version; GitHub Releases for Windows builds, and GitHub Actions artifacts (`TradeJournal-macos-<sha>`) for macOS DMG builds (optionally attached to releases).
+- **Publishing** — GitHub Pages for the web version; GitHub Releases for Windows builds and universal macOS DMG builds with combined `SHA256SUMS.txt`.
 
 ```text
 index.html + css/ + js/          interface
@@ -45,9 +45,9 @@ src-tauri/src/lib.rs             Rust: window, files, backups, dialogs
 
 ## Features
 
-- **Overview** — net P&L, win rate, profit factor, average R, drawdown, trade streaks, equity curve, and daily P&L. Partially closed positions are counted by their realized portion.
-- **Daily result** — daily P&L, the calendar, the equity curve, and daily limits are calculated by exit date; the trade list and period filters use the entry date.
-- **Trades** — add, edit, and delete trades; filters, search, and sorting; screenshots with clipboard paste (`Ctrl+V`), drag-and-drop, and a full-screen viewer; automatic P&L, R, and RR calculation. R is calculated from the initial stop; the current stop is stored separately. In the web version, screenshots are stored in IndexedDB, so the journal in `localStorage` stays compact.
+- **Overview** — net P&L, win rate, breakeven win rate, profit factor, average R, open portfolio risk, drawdown, trade streaks, equity curve, and daily P&L. Partially closed positions are counted by their realized portion.
+- **Date axis and custom range** — switch Overview and Analytics between **By entry** and **By exit** dates, plus a custom **From — To** date range for accurate analysis of swing trades closed in a period.
+- **Trades** — add, edit, and delete trades; filters, search, and sorting; scale-in entries (`entries[]`), quick risk-% sizing (from current or initial capital), breakeven stop button, fee presets, pre-trade checklist; up to 4 labeled screenshots per trade with clipboard paste (`Ctrl+V`), drag-and-drop, and a full-screen lightbox carousel; automatic P&L, R, and RR calculation. R is calculated from the initial stop; the current stop is stored separately. In the web version, both the journal and screenshots are stored in IndexedDB.
 - **Contract multiplier** — for futures and options: P&L and risk are multiplied by the number of units of the asset in the contract. The multiplier defaults to 1.
 - **Partial exits and open positions** — multiple exits with their own quantity, price, and date; a **Close remaining** button; **Open** and **Partially closed** statuses; remaining position size and realized P&L. Commission is allocated by volume: a partially closed position carries only the share of the commission for the closed volume, and the remainder is charged on the next exit. After the update, P&L of saved partially closed trades may be recalculated downward.
 - **Thumbnails and pagination** — the screenshot is visible directly in the trade row, and the journal is split into pages while preserving filters and sorting.
@@ -59,9 +59,9 @@ src-tauri/src/lib.rs             Rust: window, files, backups, dialogs
 - **Journal** — notes with mood, tags, and consistency statistics.
 - **Calculator** — position size, risk per trade, stop loss, and take profit.
 - **Settings** — trader profile with an avatar, multiple named accounts with their own trades, notes, and risk settings; starting balance, risk, daily limits, currency, time zone, trading session boundaries, CSV/JSON export, a ZIP archive with screenshots, CSV/JSON import, demo data, and cleanup.
-- **ZIP backups** — the archive contains `journal.json` with embedded screenshots and a `README.txt` with restore instructions. One file moves the entire journal to another device.
+- **ZIP backups** — the archive contains `journal.json`, a `screenshots/` folder with extracted images (so large backups >50 MB round-trip cleanly; legacy ZIPs with inline screenshots remain fully supported), and a `README.txt` with restore instructions. One file moves the entire journal to another device.
 - **PWA and offline** — the web version can be installed as an app from the browser; a service worker caches the interface, and an update banner with an **Update** button appears when a new version is available.
-- **Windows auto-update** — the app checks for signed updates in GitHub Releases, downloads the installer, and restarts. A check can also be started manually in settings.
+- **Desktop updates** — Windows checks for signed updates in GitHub Releases, downloads the installer, and restarts; macOS checks GitHub Releases on launch or manually and notifies when a new version is available with a direct link to the release page to download the DMG.
 - **Interface language and themes** — Russian and English interfaces, dark and light themes, eight ready-made templates, accent presets or a custom accent, and custom background and panel colors in **Settings → Interface**. Changes are saved on the device; notes, journal entries, account names, symbols, and setups are never translated.
 - **Drafts** — the trade form automatically saves unsaved changes, restores them when reopened, and warns when closing. Drafts are tied to an account and a trade.
 - **Discipline and emotions** — an execution quality score and analysis of how psychology affects results.
@@ -191,7 +191,7 @@ RAM usage depends on the WebView2 version, the open section, and the amount of d
 
 ### Where data is stored
 
-The Windows app does not use the browser's `localStorage`. The journal lives in a separate user folder:
+The desktop app stores all journal data, screenshots, and backups in a separate user folder (WebView `localStorage` is used only for local UI appearance/language preferences, unsaved trade-form drafts, and backup reminder metadata):
 
 ```text
 %APPDATA%\TradeJournal\
@@ -246,14 +246,16 @@ The portable build is produced by packing `TradeJournal.exe` into a ZIP. This is
 Checks before building:
 
 ```powershell
-npm.cmd test                  # node:test for storage, CSV, ZIP, and PWA
+npm.cmd run lint              # ESLint static checks
+npm.cmd test                  # node:test for storage, CSV, ZIP, i18n, and PWA
 npm.cmd run check:versions    # version must match in all files
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
-npm.cmd run web:build         # prepare dist/ for Tauri and cargo test
+npm.cmd run web:build         # prepare desktop dist/ for Tauri and cargo test
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-`npm.cmd run web:build` copies the interface, `manifest.webmanifest`, `sw.js`, and PWA icons into `dist/`. CI also runs the same checks, builds the installer with the update signature, and generates `latest.json` and `SHA256SUMS.txt`.
+`npm.cmd run web:build` copies the desktop interface assets into `dist/` and strips the web-only CSP meta tag and PWA service worker registration. CI also runs these checks (plus `npm audit` and `cargo audit`), builds the Windows installer with updater signature and the macOS universal DMG, and generates `latest.json` and `SHA256SUMS.txt`.
 
 If MSVC Build Tools are not installed locally, use the ready CI build: push changes to the `main` branch, wait for the **Build Tauri app** workflow to finish, and download the artifact.
 
@@ -310,7 +312,7 @@ The path and the **Open data folder**, **Create backup**, and **Restore** button
 
 ### Updates
 
-Automatic updates are available in the Windows version only. On macOS, a new version is installed manually: download the new `TradeJournal_2.6.3_universal.dmg` from the **Build macOS app** CI artifact (`TradeJournal-macos-<sha>`, or from the releases page when attached), replace the app in **Applications**, and confirm the launch in **Privacy & Security** again if needed. The journal and settings are preserved.
+On macOS, TradeJournal checks GitHub Releases automatically on launch (and on demand in **Settings → App and local files**) and shows an update banner when a newer version is published. Clicking install opens the GitHub Release page so you can download the new `TradeJournal_2.6.3_universal.dmg`, replace the app in **Applications**, and confirm launch in **Privacy & Security** if needed. The journal and settings are preserved.
 
 ### Building the universal DMG
 
@@ -345,11 +347,11 @@ The web version remains static: it needs no server, Node.js, or installed app. D
 - The browser may offer to install TradeJournal as a separate app (Chrome/Edge: install icon in the address bar; Android: "Add to Home screen"; iOS Safari: "Add to Home Screen").
 - The cache is versioned: when a new version is released, the service worker downloads the update in the background, and an **Update available** banner with an **Update** button appears in the UI.
 - The service worker and PWA manifest work only when opened over HTTP(S) (GitHub Pages or a local server). Opening `index.html` directly via `file://` works as a regular page, but without offline caching and installation.
-- Data is still stored only in the browser (journal in `localStorage`, screenshots in IndexedDB) and is not synchronized between devices.
+- Data is still stored only in the browser (journal and screenshots in IndexedDB, with `localStorage` fallback) and is not synchronized between devices.
 
 ## Data storage in the web version
 
-The journal is stored in the browser's `localStorage` under the `tradejournal.v1` key; the stored value contains the current v4 schema with the profile, accounts, contract multiplier, partial exits, UTC trade times, time zone, and configurable trading sessions. Web-version screenshots are stored separately in IndexedDB under `idb:screenshots/<id>` references. Old v1, v2, and v3 schemas are read and migrated automatically on first open: local date and time of old trades are converted to UTC in the selected time zone, and embedded screenshots are moved to IndexedDB. Nothing is sent to a server.
+The journal is stored in the browser's IndexedDB (`tradejournal.journal`, with automatic migration from `localStorage` under `tradejournal.v1` and fallback when IndexedDB is unavailable); the stored value contains the current v4 schema with the profile, accounts, contract multiplier, scale-in entries, partial exits, UTC trade times, time zone, fee presets, pre-trade checklist, and configurable trading sessions. Web-version screenshots are stored separately in IndexedDB (`tradejournal.screenshots`) under `idb:screenshots/<id>` references. Old v1, v2, and v3 schemas are read and migrated automatically on first open: local date and time of old trades are converted to UTC in the selected time zone, and embedded screenshots are moved to IndexedDB. Nothing is sent to a server.
 
 - Unsaved trade-form drafts are stored separately under `tradejournal.draft.v1.<accountId>.<tradeId|new>`.
 - Data is tied to the browser and page address: `file://` and GitHub Pages use different storage.
@@ -365,8 +367,11 @@ The journal is stored in the browser's `localStorage` under the `tradejournal.v1
 ```text
 index.html                  App markup and modal windows
 css/styles.css              Styles and responsive layout
+js/preferences.js           Theme, palette presets, and language preferences
+js/i18n-en.js               English translation dictionary
+js/i18n.js                  Runtime RU/EN translation engine
 js/utils.js                 Formatting, reference data, date handling
-js/blobstore.js             IndexedDB screenshots and storage adapter
+js/blobstore.js             IndexedDB journal & screenshots storage adapter
 js/store.js                 Storage, v4 data model, and metric calculations
 js/csv.js                   CSV parsing, delimiter detection, and import preview
 js/zip.js                   ZIP archive creation without external libraries
@@ -375,6 +380,7 @@ js/desktop-bridge.js        Bridge between the UI and Tauri
 js/sample.js                Demo data generator
 js/charts.js                Canvas charts
 js/app.js                   UI logic and routing
+eslint.config.mjs           ESLint configuration
 manifest.webmanifest        Installable web app manifest
 sw.js                       Service worker with versioned cache
 assets/icons/               PWA 192/512, maskable, and apple-touch-icon icons

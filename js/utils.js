@@ -111,6 +111,7 @@
 
   const zoneValidity = new Map();
   const zoneFormatters = new Map();
+  let sessionCacheRef = null;
   let sessionCacheKey = '';
   let sessionCache = null;
 
@@ -259,10 +260,41 @@
     return '';
   }
 
+  function sessionsSignature(source) {
+    if (!source.length) return '__DEFAULT__';
+    let sig = String(source.length);
+    for (let i = 0; i < source.length; i++) {
+      const item = source[i];
+      if (!item || typeof item !== 'object') {
+        sig += '|_';
+      } else {
+        sig += '|' + String(item.key || '') + '\x1f' + String(item.name || '') + '\x1f' + String(item.start || '');
+      }
+    }
+    return sig;
+  }
+
   function sessionList(sessions) {
-    const source = Array.isArray(sessions) ? sessions.slice(0, 24) : [];
-    const key = JSON.stringify(source);
-    if (sessionCache && key === sessionCacheKey) return sessionCache;
+    const isArr = Array.isArray(sessions);
+    const len = isArr ? Math.min(sessions.length, 24) : 0;
+    if (sessionCache && isArr && sessions === sessionCacheRef && len === sessionCache.length) {
+      let unchanged = true;
+      for (let i = 0; i < len; i++) {
+        const raw = sessions[i];
+        const cached = sessionCache[i];
+        if (!raw || raw.key !== cached.key || raw.name !== cached.name || raw.start !== cached.start) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) return sessionCache;
+    }
+    const source = isArr ? (sessions.length > 24 ? sessions.slice(0, 24) : sessions) : [];
+    const key = sessionsSignature(source);
+    if (sessionCache && key === sessionCacheKey) {
+      if (isArr && len === sessionCache.length) sessionCacheRef = sessions;
+      return sessionCache;
+    }
     const seenKeys = new Set();
     const list = [];
     source.forEach(function (item, index) {
@@ -287,6 +319,7 @@
     list.sort(function (a, b) {
       return a.start.localeCompare(b.start) || a.key.localeCompare(b.key);
     });
+    sessionCacheRef = isArr && len === list.length ? sessions : null;
     sessionCacheKey = key;
     sessionCache = list;
     return list;

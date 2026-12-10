@@ -20,6 +20,7 @@
   const SHOT_MAX_CHARS_WEB = 2800000;
   const SHOT_PNG_MAX_CHARS_DESKTOP = 2000000;
   const SHOT_LOSSY_QUALITY = 0.92;
+  const MAX_IMAGE_FILE_BYTES = 25 * 1024 * 1024;
 
   const $ = function (selector, root) { return (root || document).querySelector(selector); };
   const $$ = function (selector, root) { return Array.prototype.slice.call((root || document).querySelectorAll(selector)); };
@@ -600,15 +601,26 @@
     }
   }
 
+  let datalistsCacheKey = '';
+  let datalistsTradesRef = null;
+
   function refreshDatalists() {
+    const trades = store.state.trades;
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    const lang = NS.i18n && NS.i18n.lang ? NS.i18n.lang() : 'ru';
+    const key = [rev, store.state.activeAccountId, lang, trades.length, trades[0] && trades[0].id, trades[trades.length - 1] && trades[trades.length - 1].id].join('|');
+    if (key === datalistsCacheKey && trades === datalistsTradesRef) return;
+    datalistsCacheKey = key;
+    datalistsTradesRef = trades;
+
     const symbols = Array.from(new Set(
       ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY']
-        .concat(store.state.trades.map(function (t) { return t.symbol; }))
+        .concat(trades.map(function (t) { return t.symbol; }))
         .filter(Boolean)
     )).sort();
 
     const setups = Array.from(new Set(
-      NS.SETUPS.map(T).concat(store.state.trades.map(function (t) { return t.setup; }))
+      NS.SETUPS.map(T).concat(trades.map(function (t) { return t.setup; }))
         .filter(Boolean)
     ));
 
@@ -708,10 +720,29 @@
     });
   }
 
+  let periodMetricsCache = null;
+
   function buildPeriodMetrics() {
     const settings = store.state.settings;
+    const trades = store.state.trades;
     const range = currentRange();
-    const closedAll = store.sortTrades(store.state.trades.filter(store.hasRealized), 'asc');
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    const cacheKey = [
+      rev,
+      store.state.activeAccountId,
+      state.dateMode,
+      state.period,
+      range.from || '',
+      range.to || '',
+      settings.startBalance,
+      trades.length,
+      trades[0] && trades[0].id,
+      trades[trades.length - 1] && trades[trades.length - 1].id
+    ].join('|');
+    if (periodMetricsCache && periodMetricsCache.key === cacheKey && periodMetricsCache.trades === trades) {
+      return periodMetricsCache.result;
+    }
+    const closedAll = store.sortTrades(trades.filter(store.hasRealized), 'asc');
     const filtered = filterByRange(closedAll, range);
     let beforePnl = 0;
     if (range.from) {
@@ -732,7 +763,9 @@
     }
     const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
     const m = store.metrics(filtered, base);
-    return { range: range, closedAll: closedAll, filtered: filtered, base: base, m: m };
+    const result = { range: range, closedAll: closedAll, filtered: filtered, base: base, m: m };
+    periodMetricsCache = { key: cacheKey, trades: trades, result: result };
+    return result;
   }
 
   function renderPeriodControls() {
@@ -1200,7 +1233,66 @@
     return textCollator;
   }
 
+  let filteredTradesCache = null;
+
+  function filteredTradesKey(trades) {
+    const filters = state.filters;
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    return [
+      rev,
+      store.state.activeAccountId,
+      filters.search || '',
+      filters.side || 'all',
+      filters.setup || 'all',
+      filters.result || 'all',
+      state.sort.key || 'date',
+      state.sort.dir || 'desc',
+      trades.length,
+      trades[0] && trades[0].id,
+      trades[trades.length - 1] && trades[trades.length - 1].id
+    ].join('|');
+  }
+
+  function getFilteredTradesWithTotals() {
+    const trades = store.state.trades;
+    const cacheKey = filteredTradesKey(trades);
+    if (filteredTradesCache && filteredTradesCache.key === cacheKey && filteredTradesCache.trades === trades) {
+      return filteredTradesCache;
+    }
+    const list = computeFilteredTrades();
+    let net = 0;
+    let rSum = 0;
+    let rCount = 0;
+    let realizedCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const trade = list[i];
+      const pnl = store.tradePnl(trade);
+      if (pnl === null) continue;
+      net += pnl;
+      realizedCount++;
+      const risk = store.tradeRisk(trade);
+      if (risk !== null && risk > 0) {
+        rSum += pnl / risk;
+        rCount++;
+      }
+    }
+    filteredTradesCache = {
+      key: cacheKey,
+      trades: trades,
+      list: list,
+      net: net,
+      rSum: rSum,
+      rCount: rCount,
+      realizedCount: realizedCount
+    };
+    return filteredTradesCache;
+  }
+
   function getFilteredTrades() {
+    return getFilteredTradesWithTotals().list;
+  }
+
+  function computeFilteredTrades() {
     const filters = state.filters;
     let list = store.state.trades.slice();
 
@@ -1327,11 +1419,11 @@
     const exitHtml = status === 'open'
       ? '<span class="open-badge">' + T('Открыта') + '</span>'
       : '<span class="exit-value">' + U.escapeHtml(U.price(weighted)) + '</span>' +
-        (status === 'partial' ? '<small class="exit-remain">' + U.escapeHtml(T('ост. {qty}').replace('{qty}', U.qty(remaining))) + '</small>' : '');
+        (status === 'partial' ? ' <small class="exit-remain">' + U.escapeHtml(T('ост. {qty}').replace('{qty}', U.qty(remaining))) + '</small>' : '');
     const pnlHtml = pnl === null
       ? '<span class="muted">—</span>'
       : '<span class="' + toneClass(pnl) + '">' + U.escapeHtml(U.money(pnl, { sign: true })) + '</span>' +
-        (status === 'partial' ? '<small class="exit-remain">' + T('реализовано') + '</small>' : '');
+        (status === 'partial' ? ' <small class="exit-remain">' + T('реализовано') + '</small>' : '');
     const shots = store.tradeScreenshots(trade);
     const hasShot = shots.length > 0;
     const statusHtml = status === 'partial'
@@ -1410,7 +1502,8 @@
     $('#filterSide').value = state.filters.side;
     $('#filterResult').value = state.filters.result;
 
-    const list = getFilteredTrades();
+    const filteredData = getFilteredTradesWithTotals();
+    const list = filteredData.list;
     const tbody = $('#tradesTbody');
     const table = $('#tradesTable');
     const empty = $('#tradesEmpty');
@@ -1455,17 +1548,10 @@
 
     $('#tradesCountLabel').textContent = list.length + ' ' + pluralTrades(list.length);
 
-    let net = 0;
-    let rSum = 0;
-    let rCount = 0;
-    let realizedCount = 0;
-    list.forEach(function (trade) {
-      if (!store.hasRealized(trade)) return;
-      const pnl = store.tradePnl(trade);
-      const r = store.tradeR(trade);
-      if (pnl !== null) { net += pnl; realizedCount++; }
-      if (r !== null) { rSum += r; rCount++; }
-    });
+    const net = filteredData.net;
+    const rSum = filteredData.rSum;
+    const rCount = filteredData.rCount;
+    const realizedCount = filteredData.realizedCount;
 
     const from = startIndex + 1;
     const to = startIndex + pageTrades.length;
@@ -3350,6 +3436,12 @@
     }
     cleaned.sort(function (a, b) { return a.start.localeCompare(b.start); });
 
+    const prevActive = store.activeAccount();
+    const prevSettings = prevActive ? JSON.parse(JSON.stringify(prevActive.settings)) : null;
+    const prevTrades = prevActive ? JSON.parse(JSON.stringify(prevActive.trades)) : null;
+    const prevDemo = store.state.demo;
+    const prevSelectedDay = state.selectedDay;
+
     store.state.settings = {
       currency: currency,
       startBalance: balance,
@@ -3366,27 +3458,48 @@
     store.state.demo = false;
     applyCurrency();
     const ok = await persist();
+    if (!ok) {
+      if (prevActive && prevSettings) {
+        prevActive.settings = prevSettings;
+        if (prevTrades) prevActive.trades = prevTrades;
+      }
+      store.state.demo = prevDemo;
+      state.selectedDay = prevSelectedDay;
+      store.invalidateCache();
+      applyCurrency();
+      renderSidebar();
+      renderCurrentView();
+      return;
+    }
     renderSidebar();
     renderCurrentView();
-    if (ok) {
+    if ($('#settingsSavedAt')) {
       $('#settingsSavedAt').textContent = T('Сохранено в') + ' ' + new Date().toLocaleTimeString(U.locale(), { hour: '2-digit', minute: '2-digit' });
-      toast('Настройки сохранены');
     }
+    toast('Настройки сохранены');
   }
 
   async function saveProfile(event) {
     event.preventDefault();
     const name = $('#profileName').value.trim().slice(0, 40);
+    const prevProfile = Object.assign({}, store.state.profile || {});
     store.state.profile = {
       name: name,
       avatar: state.profileAvatarDraft || ''
     };
     const ok = await persist();
-    if (!ok) return;
+    if (!ok) {
+      store.state.profile = prevProfile;
+      renderSidebar();
+      renderProfileAvatar();
+      return;
+    }
     state.profileAvatarDraft = store.state.profile.avatar || '';
     renderSidebar();
     renderProfileAvatar();
-    $('#profileSavedAt').textContent = T('Сохранено в') + ' ' + new Date().toLocaleTimeString(U.locale(), { hour: '2-digit', minute: '2-digit' });
+    if ($('#profileSavedAt')) {
+      $('#profileSavedAt').textContent = T('Сохранено в') + ' ' + new Date().toLocaleTimeString(U.locale(), { hour: '2-digit', minute: '2-digit' });
+    }
     toast('Профиль сохранён');
   }
 
@@ -3394,6 +3507,10 @@
     if (!file) return;
     if (!/^image\//.test(file.type)) {
       toast('Можно загрузить только изображение.', 'error');
+      return;
+    }
+    if (file.size > MAX_IMAGE_FILE_BYTES) {
+      toast('Файл изображения слишком большой (максимум 25 МБ).', 'error');
       return;
     }
     const reader = new FileReader();
@@ -3459,6 +3576,9 @@
     }
     const rename = state.accountModalMode === 'rename';
     const account = store.activeAccount();
+    const prevName = account ? account.name : '';
+    const prevActiveId = store.state.activeAccountId;
+    let created = null;
     if (rename) {
       if (!account || !store.renameAccount(account.id, name)) {
         $('#accountError').hidden = false;
@@ -3466,10 +3586,18 @@
         return;
       }
     } else {
-      store.addAccount(name);
+      created = store.addAccount(name);
     }
     const ok = await persist();
     if (!ok) {
+      if (rename && account) {
+        store.renameAccount(account.id, prevName);
+      } else if (created) {
+        store.deleteAccount(created.id);
+        if (prevActiveId) store.setActiveAccount(prevActiveId);
+      }
+      store.invalidateCache();
+      renderSidebar();
       $('#accountError').hidden = false;
       $('#accountError').textContent = 'Не удалось сохранить счёт. Проверьте папку данных.';
       return;
@@ -5491,12 +5619,22 @@
       toast('Можно прикрепить только изображение.', 'error');
       return Promise.resolve();
     }
+    if (file.size > MAX_IMAGE_FILE_BYTES) {
+      toast('Файл изображения слишком большой (максимум 25 МБ).', 'error');
+      return Promise.resolve();
+    }
     setScreenshotBusy(true);
     return new Promise(function (resolve) {
       const reader = new FileReader();
       reader.onload = function () {
         const image = new Image();
         image.onload = function () {
+          if (!image.width || !image.height || image.width <= 0 || image.height <= 0) {
+            setScreenshotBusy(false);
+            toast('Не удалось обработать изображение.', 'error');
+            resolve();
+            return;
+          }
           const maxSide = desktop ? SHOT_MAX_SIDE_DESKTOP : SHOT_MAX_SIDE_WEB;
           const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
           const canvas = document.createElement('canvas');
@@ -7059,6 +7197,9 @@
     discardTradeDraft: discardTradeDraft,
     deleteTrade: deleteTrade,
     deleteNote: deleteNote,
+    saveAccount: saveAccount,
+    saveProfile: saveProfile,
+    saveSettings: saveSettings,
     resolveConfirm: resolveConfirm
   };
 

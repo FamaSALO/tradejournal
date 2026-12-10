@@ -23,10 +23,17 @@
   const MULTIPLIER_MIN = 0.000000001;
   const MULTIPLIER_MAX = 1000000000;
   const QTY_EPSILON = 1e-9;
-  // Desktop exports can embed screenshots up to 7.2M chars (see app.js), so the
-  // import limit must be at least that high or restoring a backup silently
-  // drops screenshots. Web keeps a lower limit because localStorage is small.
-  const MAX_SCREENSHOT_LENGTH = desktop ? 8000000 : 3000000;
+  // Desktop exports can embed screenshots up to 7.2M chars (see app.js). Web
+  // with IndexedDB raises the limit to 7.5M chars so desktop backups restore
+  // cleanly; localStorage-only fallback keeps the conservative 3M limit.
+  const MAX_SCREENSHOT_LENGTH_DESKTOP = 8000000;
+  const MAX_SCREENSHOT_LENGTH_WEB_IDB = 7500000;
+  const MAX_SCREENSHOT_LENGTH_WEB_LS = 3000000;
+  function maxScreenshotLength() {
+    if (desktop) return MAX_SCREENSHOT_LENGTH_DESKTOP;
+    if (getBlobStore()) return MAX_SCREENSHOT_LENGTH_WEB_IDB;
+    return MAX_SCREENSHOT_LENGTH_WEB_LS;
+  }
   const SAFE_SCREENSHOT_RE = /^data:image\/(?:png|jpe?g|webp);base64,[a-z0-9+/=]+$/i;
   const SAFE_SCREENSHOT_FILE_RE = /^file:screenshots\/([a-z0-9_-]{1,80})\.(?:jpe?g|png|webp)$/i;
   const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -497,7 +504,7 @@
     const fileMatch = SAFE_SCREENSHOT_FILE_RE.exec(value);
     if (fileMatch) return !WINDOWS_RESERVED_NAME_RE.test(fileMatch[1]);
     if (!desktop && IDB_SCREENSHOT_RE.test(value)) return true;
-    return value.length <= MAX_SCREENSHOT_LENGTH && SAFE_SCREENSHOT_RE.test(value);
+    return value.length <= maxScreenshotLength() && SAFE_SCREENSHOT_RE.test(value);
   }
 
   function rawScreenshotList(rawTrade) {
@@ -753,20 +760,22 @@
           stats.screenshots += excessShots;
           stats.screenshotsDropped += excessShots;
         }
+        const shotLimit = maxScreenshotLength();
         limitedShots.forEach(function (item) {
           const shot = item.src;
           stats.screenshots++;
-          if (SAFE_SCREENSHOT_FILE_RE.test(shot)) {
+          const fileMatch = SAFE_SCREENSHOT_FILE_RE.exec(shot);
+          if (fileMatch && !WINDOWS_RESERVED_NAME_RE.test(fileMatch[1])) {
             stats.fileScreenshots++;
             stats.screenshotsAccepted++;
           } else if (!desktop && IDB_SCREENSHOT_RE.test(shot)) {
             stats.idbScreenshots++;
             stats.screenshotsAccepted++;
-          } else if (shot.length <= MAX_SCREENSHOT_LENGTH && SAFE_SCREENSHOT_RE.test(shot)) {
+          } else if (shot.length <= shotLimit && SAFE_SCREENSHOT_RE.test(shot)) {
             stats.screenshotsAccepted++;
           } else {
             stats.screenshotsDropped++;
-            if (shot.length > MAX_SCREENSHOT_LENGTH) stats.screenshotsTooLarge++;
+            if (shot.length > shotLimit) stats.screenshotsTooLarge++;
             else stats.screenshotsInvalid++;
           }
         });
@@ -1835,20 +1844,34 @@
   function sortTrades(list, dir) {
     const factor = dir === 'asc' ? 1 : -1;
     return (list || []).slice().sort(function (a, b) {
-      return sortKey(a).localeCompare(sortKey(b)) * factor;
+      const ka = sortKey(a);
+      const kb = sortKey(b);
+      if (ka === kb) return 0;
+      return (ka < kb ? -1 : 1) * factor;
     });
   }
 
   function metrics(trades, startBalance) {
-    const realized = sortTrades((trades || []).filter(hasRealized), 'asc');
-    const closed = realized.filter(isClosed);
+    const realized = [];
+    const pnlByTrade = new Map();
+    (trades || []).forEach(function (trade) {
+      const pnl = tradePnl(trade);
+      if (pnl !== null) {
+        realized.push(trade);
+        pnlByTrade.set(trade, pnl);
+      }
+    });
+    const realizedAsc = sortTrades(realized, 'asc');
+    const closed = [];
     const rows = [];
     let partials = 0;
-    realized.forEach(function (trade) {
-      const pnl = tradePnl(trade);
-      if (pnl === null) return;
-      if (isPartial(trade)) partials++;
-      rows.push({ trade: trade, pnl: pnl, r: tradeR(trade) });
+    realizedAsc.forEach(function (trade) {
+      const pnl = pnlByTrade.get(trade);
+      if (isClosed(trade)) closed.push(trade);
+      else if (isPartial(trade)) partials++;
+      const riskAmt = tradeRisk(trade);
+      const r = riskAmt !== null && riskAmt > 0 ? pnl / riskAmt : null;
+      rows.push({ trade: trade, pnl: pnl, r: r, _risk: riskAmt });
     });
 
     let wins = 0, losses = 0, be = 0;
@@ -1866,7 +1889,7 @@
       else if (pnl < -0.004) { losses++; grossLoss += pnl; }
       else { be++; }
       fees += tradeFees(row.trade);
-      const riskAmt = tradeRisk(row.trade);
+      const riskAmt = row._risk;
       if (riskAmt !== null && riskAmt > 0) {
         closedRisk += riskAmt;
         closedRiskNet += pnl;
@@ -1902,7 +1925,7 @@
     const returnOnClosedRisk = closedRisk > 0 ? (closedRiskNet / closedRisk) * 100 : null;
 
     let equity = 0, peak = 0, maxDD = 0, maxDDPct = 0;
-    pnlEventRows(realized).forEach(function (event) {
+    pnlEventRows(realizedAsc).forEach(function (event) {
       equity += event.pnl;
       if (equity > peak) peak = equity;
       const dd = peak - equity;
@@ -2190,6 +2213,7 @@
     dayEventPnlMap: dayEventPnlMap,
     pnlEventRows: pnlEventRows,
     invalidateCache: invalidateCache,
+    cacheVersion: function () { return cacheRevision; },
     tradeFees: tradeFees,
     tradeRisk: tradeRisk,
     tradeRiskPct: tradeRiskPct,

@@ -732,6 +732,7 @@ svg { display: block; }
 .side-badge .arr { font-size: 10px; line-height: 1; }
 .open-badge { padding: 3px 7px; border-radius: 6px; background: var(--amber-soft); color: var(--amber); font-size: 9.5px; font-weight: 600; }
 .pnl-cell { font-weight: 600; font-variant-numeric: tabular-nums; }
+.exit-remain { display: block; margin-top: 2px; font-size: 10.5px; font-weight: 400; color: var(--muted); }
 .setup-chip {
   display: inline-block;
   max-width: 170px;
@@ -1006,6 +1007,7 @@ svg { display: block; }
 .profile-avatar {
   width: 82px;
   height: 82px;
+  flex-shrink: 0;
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -1965,8 +1967,8 @@ body:has(.modal:not([hidden])) .toasts { top: 14px; right: auto; bottom: auto; l
   .profile-avatar-actions { justify-content: flex-start; }
   .trades-toolbar { padding: 0 12px 12px; }
   .search { min-width: 100%; }
-  .trades-toolbar .select-wrap { flex: 1; }
-  .trades-toolbar .select-wrap select { width: 100%; }
+  .trades-toolbar .select-wrap { flex: 1 1 140px; min-width: 140px; }
+  .trades-toolbar .select-wrap select { width: 100%; min-width: 140px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
   .toolbar-spacer { display: none; }
   .trades-toolbar .muted { margin-left: auto; }
   .data-table thead th:first-child, .data-table tbody td:first-child { padding-left: 14px; }

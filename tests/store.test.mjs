@@ -1069,3 +1069,32 @@ test('FIX-16: same-day exit order, BE grossProfit/PF, BE-adjusted beWinRate, dir
   });
   assert.notEqual(s.state.notes[0].date, '2026-02-31');
 });
+
+test('FIX-18: Web with IndexedDB imports 4MB desktop screenshot without dropping it', function () {
+  const { TJ: fresh } = loadTradeJournal([], {
+    globals: {
+      indexedDB: { open: function () {} }
+    }
+  });
+  const bigBase64 = 'data:image/png;base64,' + 'A'.repeat(4200000);
+  const stats = fresh.store.analyzeImport({
+    version: 4,
+    activeAccountId: 'a1',
+    accounts: [{
+      id: 'a1',
+      name: 'Main',
+      trades: [{
+        id: 't-big',
+        date: '2026-04-01',
+        symbol: 'BTCUSD',
+        side: 'long',
+        entry: 100,
+        qty: 1,
+        screenshots: [{ src: bigBase64, label: '4MB' }]
+      }],
+      notes: []
+    }]
+  });
+  assert.equal(stats.screenshotsTooLarge, 0);
+  assert.equal(stats.screenshots, 1);
+});

@@ -1856,3 +1856,58 @@ test('FIX-17: buildInsights is safe against $-metacharacters and {pnl} injection
   assert.match(best.text, /<span data-i18n-skip>\$`\{pnl\}\$&amp;<\/span>/);
   assert.doesNotMatch(best.text, /Лучший сетап.*Лучший сетап/);
 });
+
+test('FIX-18: saveAccount/saveProfile/saveSettings roll back state on persist failure and partial rows separate labels', async function () {
+  const els = {
+    '#accountName': { value: 'Duplicate Test' },
+    '#accountError': { hidden: true, textContent: '' },
+    '#profileName': { value: 'New Trader' },
+    '#profileSavedAt': { textContent: '' },
+    '#sidebarBalance': { textContent: '' },
+    '#sidebarDelta': { textContent: '', classList: { toggle: function () {} } },
+    '#sidebarToday': { innerHTML: '' },
+    '#navTradesCount': { textContent: '' },
+    '#sidebarAccountSelect': { innerHTML: '', value: '' },
+    '#toasts': { appendChild: function () {} }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  sandbox.document.createElement = function () {
+    return {
+      className: '', innerHTML: '', textContent: '',
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      style: {}, setAttribute: function () {}, remove: function () {}
+    };
+  };
+  const s = TJ.store;
+  const origSave = s.save;
+  s.save = async function () { return false; };
+
+  try {
+    const initialCount = s.state.accounts.length;
+    const origProfile = Object.assign({}, s.state.profile);
+    TJ.app.state.accountModalMode = 'create';
+    await TJ.app.saveAccount({ preventDefault: function () {} });
+    assert.equal(s.state.accounts.length, initialCount, 'failed saveAccount create must roll back added account');
+
+    TJ.app.state.profileAvatarDraft = 'data:image/png;base64,AAAA';
+    await TJ.app.saveProfile({ preventDefault: function () {} });
+    assert.equal(s.state.profile.name, origProfile.name, 'failed saveProfile must roll back profile name');
+    assert.equal(s.state.profile.avatar, origProfile.avatar, 'failed saveProfile must roll back avatar');
+  } finally {
+    s.save = origSave;
+  }
+
+  // Partial trade row must separate price/PnL from .exit-remain badge with whitespace
+  const partialTrade = s.normalizeTrade({
+    id: 'p-1', date: '2026-04-10', symbol: 'BTC', side: 'long', entry: 100, qty: 10,
+    exits: [{ id: 'x1', qty: 4, price: 110, date: '2026-04-10' }]
+  });
+  const html = TJ.app.tradeRowHtml(partialTrade);
+  assert.match(html, /<\/span> <small class="exit-remain">/);
+});

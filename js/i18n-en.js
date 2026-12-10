@@ -1165,6 +1165,7 @@ window.TJ_I18N_EN = {
   "Не удалось открыть поток ответа проверки обновлений.": "Failed to open update check response stream.",
   "Не удалось завершить проверку обновлений:": "Failed to finish update check:",
   "Превышен максимальный размер файла экспорта (512 МБ).": "Export file exceeds maximum size limit (512 MB).",
+  "Файл изображения слишком большой (максимум 25 МБ).": "Image file is too large (maximum 25 MB).",
   "Файл слишком большой для прямого сохранения (лимит 128 МБ).": "File is too large for direct save (128 MB limit).",
   "Ответ сервера обновлений не является UTF-8.": "Update server response is not valid UTF-8.",
   "Скриншоты графика": "Chart screenshots",
