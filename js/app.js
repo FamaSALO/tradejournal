@@ -4,7 +4,7 @@
   const U = NS.utils;
   const store = NS.store;
   const desktop = window.tradeJournalDesktop || null;
-  const APP_VERSION = '2.6.6';
+  const APP_VERSION = '2.6.7';
   const DRAFT_PREFIX = 'tradejournal.draft.v1.';
   const META_KEY = store.META_KEY;
   // Drafts live in localStorage even on desktop, so a full screenshot data URL
@@ -176,6 +176,13 @@
     if (NS.ui) {
       NS.ui.refresh(document);
       if ($('#tradeSymbol')) NS.ui.enhanceSymbolInput($('#tradeSymbol'), getSymbolCatalog);
+      if ($('#tradeSetup')) {
+        NS.ui.enhanceComboInput($('#tradeSetup'), getSetupCatalog, {
+          ariaLabel: T('Список сетапов'),
+          emptyText: T('Нажмите Enter, чтобы использовать введённое значение'),
+          minWidth: 220
+        });
+      }
     }
     initDesktopUi();
     if (NS.pwa && typeof NS.pwa.init === 'function') {
@@ -254,6 +261,7 @@
         '<p class="recovery-hint">Сброс удалит повреждённые данные и загрузит демо-журнал.</p>' +
       '</div>';
     document.body.appendChild(screen);
+    if (NS.ui) NS.ui.refresh(screen);
 
     const downloadBtn = $('#recoveryDownload');
     if (!rawData) {
@@ -300,12 +308,14 @@
       [select, restoreButton, previousButton, folderButton].forEach(function (element) {
         if (element) element.disabled = value;
       });
+      if (NS.ui && select) NS.ui.syncSelect(select);
     }
 
     desktop.listBackups().then(function (backups) {
       const list = Array.isArray(backups) ? backups : [];
       if (!list.length) {
         select.innerHTML = '<option value="">Резервных копий нет</option>';
+        if (NS.ui) NS.ui.syncSelect(select);
         return;
       }
       select.innerHTML = list.map(function (backup) {
@@ -314,8 +324,10 @@
       }).join('');
       select.disabled = false;
       restoreButton.disabled = false;
+      if (NS.ui) NS.ui.syncSelect(select);
     }).catch(function (err) {
       select.innerHTML = '<option value="">Не удалось прочитать копии</option>';
+      if (NS.ui) NS.ui.syncSelect(select);
       setStatus(err && err.message ? err.message : 'Не удалось прочитать список резервных копий.', 'error');
     });
 
@@ -523,6 +535,7 @@
       return '<option data-i18n-skip value="' + U.escapeHtml(account.id) + '">' + U.escapeHtml(account.name) + '</option>';
     }).join('');
     select.value = store.state.activeAccountId;
+    if (NS.ui) NS.ui.syncSelect(select);
   }
 
   function toneClass(value) {
@@ -627,10 +640,18 @@
       return NS.symbols.getCatalog(userSymbols);
     }
     return Array.from(new Set(
-      ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols)
+      ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols)
     )).sort().map(function (sym) {
-      return { symbol: sym, group: 'classic' };
+      return { symbol: sym, group: 'forex' };
     });
+  }
+
+  function getSetupCatalog() {
+    const trades = store.state.trades || [];
+    return Array.from(new Set(
+      NS.SETUPS.map(T).concat(trades.map(function (t) { return t.setup; }))
+        .filter(Boolean)
+    ));
   }
 
   function refreshDatalists() {
@@ -645,12 +666,9 @@
     const userSymbols = trades.map(function (t) { return t.symbol; }).filter(Boolean);
     const symbols = (NS.symbols && typeof NS.symbols.allSymbols === 'function')
       ? NS.symbols.allSymbols(userSymbols)
-      : Array.from(new Set(['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols))).sort();
+      : Array.from(new Set(['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols))).sort();
 
-    const setups = Array.from(new Set(
-      NS.SETUPS.map(T).concat(trades.map(function (t) { return t.setup; }))
-        .filter(Boolean)
-    ));
+    const setups = getSetupCatalog();
 
     const symbolList = $('#symbolList');
     if (symbolList) symbolList.innerHTML = symbols.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
@@ -658,6 +676,9 @@
     if (setupList) setupList.innerHTML = setups.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
     if ($('#tradeSymbol') && $('#tradeSymbol')._tjCombo) {
       $('#tradeSymbol')._tjCombo.refresh();
+    }
+    if ($('#tradeSetup') && $('#tradeSetup')._tjCombo) {
+      $('#tradeSetup')._tjCombo.refresh();
     }
   }
 
@@ -1444,6 +1465,7 @@
     } else {
       select.value = current;
     }
+    if (NS.ui) NS.ui.syncSelect(select);
   }
 
   let thumbHydrationToken = 0;
@@ -1541,6 +1563,10 @@
 
     $('#filterSide').value = state.filters.side;
     $('#filterResult').value = state.filters.result;
+    if (NS.ui) {
+      NS.ui.syncSelect($('#filterSide'));
+      NS.ui.syncSelect($('#filterResult'));
+    }
 
     const filteredData = getFilteredTradesWithTotals();
     const list = filteredData.list;
@@ -1609,6 +1635,10 @@
     $('#tradeSearch').value = '';
     $('#filterSide').value = 'all';
     $('#filterResult').value = 'all';
+    if (NS.ui) {
+      NS.ui.syncSelect($('#filterSide'));
+      NS.ui.syncSelect($('#filterResult'));
+    }
     renderTrades();
   }
 
@@ -2929,6 +2959,7 @@
       }).join('');
       moodSel.value = (currentMood !== 'all' && moods.indexOf(currentMood) !== -1) ? currentMood : 'all';
       state.journalFilters.mood = moodSel.value;
+      if (NS.ui) NS.ui.syncSelect(moodSel);
     }
 
     const tagSel = $('#journalTagFilter');
@@ -2948,6 +2979,7 @@
       } else {
         tagSel.value = currentTag;
       }
+      if (NS.ui) NS.ui.syncSelect(tagSel);
     }
   }
 
@@ -2972,8 +3004,14 @@
   function resetJournalFilters() {
     state.journalFilters = { search: '', mood: 'all', tag: 'all' };
     if ($('#journalSearch')) $('#journalSearch').value = '';
-    if ($('#journalMoodFilter')) $('#journalMoodFilter').value = 'all';
-    if ($('#journalTagFilter')) $('#journalTagFilter').value = 'all';
+    if ($('#journalMoodFilter')) {
+      $('#journalMoodFilter').value = 'all';
+      if (NS.ui) NS.ui.syncSelect($('#journalMoodFilter'));
+    }
+    if ($('#journalTagFilter')) {
+      $('#journalTagFilter').value = 'all';
+      if (NS.ui) NS.ui.syncSelect($('#journalTagFilter'));
+    }
     renderJournal();
   }
 
@@ -3329,6 +3367,7 @@
     const sessions = store.state.settings.sessions || U.normalizeSessions();
     box.innerHTML = sessions.map(sessionRowHtml).join('');
     syncSessionRemoveButtons();
+    if (NS.ui) NS.ui.refresh(box);
   }
 
   function readSessionSettings() {
@@ -3383,7 +3422,9 @@
     box.insertAdjacentHTML('beforeend', sessionRowHtml(session));
     syncSessionRemoveButtons();
     const rows = $$('#sessionSettings .session-setting-row');
-    const input = rows[rows.length - 1].querySelector('[data-session-name]');
+    const lastRow = rows[rows.length - 1];
+    if (NS.ui && lastRow) NS.ui.refresh(lastRow);
+    const input = lastRow && lastRow.querySelector('[data-session-name]');
     if (input) input.focus();
     renderClockSettings();
   }
@@ -3454,6 +3495,12 @@
     $('#settingDailyLimit').value = settings.dailyLossLimit;
     $('#settingMaxTrades').value = settings.maxTradesPerDay;
     $('#settingTimezone').value = settings.timezone || U.systemTimeZone();
+    if (NS.ui) {
+      NS.ui.syncSelect(accountSelect);
+      NS.ui.syncSelect($('#settingCurrency'));
+      NS.ui.syncSelect($('#settingRiskBase'));
+      NS.ui.syncSelect($('#settingTimezone'));
+    }
     renderSessionSettings();
     renderClockSettings();
     renderChecklistSettings();
@@ -3732,6 +3779,7 @@
       }
       select.innerHTML = options.join('');
       select.value = cfg.accountId || (upscaleUi.accounts[0] && upscaleUi.accounts[0].accountId) || '';
+      if (NS.ui) NS.ui.syncSelect(select);
     }
     if ($('#upscaleAutoSyncToggle')) {
       $('#upscaleAutoSyncToggle').checked = cfg.autoSync;
@@ -3739,6 +3787,7 @@
     }
     if ($('#upscaleIntervalSelect')) {
       $('#upscaleIntervalSelect').value = String(cfg.intervalSec);
+      if (NS.ui) NS.ui.syncSelect($('#upscaleIntervalSelect'));
     }
     if ($('#upscaleDisconnectBtn')) {
       $('#upscaleDisconnectBtn').disabled = !upscaleUi.connected;
@@ -6205,7 +6254,11 @@
     setSide(fields.side);
     setDiscipline(Number(fields.discipline) || 0);
     renderFeePresets();
-    if (NS.ui) NS.ui.syncDate($('#tradeDate'));
+    if (NS.ui) {
+      NS.ui.syncDate($('#tradeDate'));
+      NS.ui.syncTime($('#tradeTime'));
+      NS.ui.syncSelect($('#tradeEmotion'));
+    }
   }
 
   function addExitRow(qty, price) {
@@ -6593,6 +6646,7 @@
         loading.textContent = T('Не удалось загрузить скриншот');
       });
     });
+    if (NS.ui) NS.ui.refresh(box);
   }
 
   function renderLightboxCurrent() {

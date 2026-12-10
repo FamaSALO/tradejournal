@@ -2123,20 +2123,56 @@ test('IDEA-08: encrypted JSON and ZIP exports decrypt and trigger import confirm
   TJ.app.resolveConfirm(false);
 });
 
-test('TJ.symbols provides Binance pairs and deduplicates user history', function () {
+test('TJ.symbols provides deduplicated crypto, forex, indices, commodities, and stocks without exchange names', function () {
   const { TJ } = loadApp();
-  assert.ok(TJ.symbols.BINANCE_PAIRS.length >= 100);
-  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('BTCUSDT'));
-  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('SOLUSDT'));
-  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('PEPEUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.length >= 180);
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('BTCUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('SOLUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('PEPEUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('HYPEUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('SUIUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('IPUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('BERAUSDT'));
+  assert.ok(TJ.symbols.CRYPTO_PAIRS.includes('TAOUSDT'));
+
+  assert.ok(TJ.symbols.FOREX_PAIRS.includes('EURUSD'));
+  assert.ok(TJ.symbols.FOREX_PAIRS.includes('GBPJPY'));
+  assert.ok(TJ.symbols.INDEX_PAIRS.includes('SPX500'));
+  assert.ok(TJ.symbols.INDEX_PAIRS.includes('NAS100'));
+  assert.ok(TJ.symbols.INDEX_PAIRS.includes('GER40'));
+  assert.ok(TJ.symbols.INDEX_PAIRS.includes('JP225'));
+  assert.ok(TJ.symbols.COMMODITY_PAIRS.includes('XAUUSD'));
+  assert.ok(TJ.symbols.COMMODITY_PAIRS.includes('SILVER'));
+  assert.ok(TJ.symbols.COMMODITY_PAIRS.includes('USOIL'));
+  assert.ok(TJ.symbols.STOCK_PAIRS.includes('AAPL'));
+  assert.ok(TJ.symbols.STOCK_PAIRS.includes('NVDA'));
+  assert.ok(TJ.symbols.STOCK_PAIRS.includes('TSLA'));
+
+  const baseCatalog = TJ.symbols.getCatalog([]);
+  const seen = new Set();
+  baseCatalog.forEach(function (item) {
+    assert.equal(seen.has(item.symbol), false, 'duplicate symbol in catalog: ' + item.symbol);
+    seen.add(item.symbol);
+    assert.ok(['crypto', 'forex', 'indices', 'commodities', 'stocks'].includes(item.group), 'unexpected group: ' + item.group);
+    assert.doesNotMatch(item.group, /binance|bybit|okx/i);
+  });
+  assert.equal(seen.has('BTCUSD'), false);
+  assert.equal(seen.has('ETHUSD'), false);
 
   const catalog = TJ.symbols.getCatalog(['mycoinusdt', 'BTCUSDT']);
   assert.equal(catalog[0].symbol, 'MYCOINUSDT');
-  assert.equal(catalog[0].group, 'history');
+  assert.equal(catalog[0].group, '');
   assert.equal(catalog[1].symbol, 'BTCUSDT');
-  assert.equal(catalog[1].group, 'history');
+  assert.equal(catalog[1].group, 'crypto');
   const btcEntries = catalog.filter(function (item) { return item.symbol === 'BTCUSDT'; });
   assert.equal(btcEntries.length, 1);
+  assert.equal(catalog.some(function (item) { return item.group === 'history'; }), false);
+
+  const uiLoaded = loadTradeJournal(['js/ui-widgets.js']);
+  assert.ok(uiLoaded.TJ.ui);
+  const uiSrc = readFileSync('js/ui-widgets.js', 'utf8');
+  assert.doesNotMatch(uiSrc, /Binance|Bybit|OKX/i);
+  assert.doesNotMatch(uiSrc, /history\s*:/i);
 });
 
 test('custom period comparison compares two arbitrary date ranges', function () {

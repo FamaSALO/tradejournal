@@ -11,9 +11,23 @@
     return NS.i18n && typeof NS.i18n.lang === 'function' && NS.i18n.lang() === 'en';
   }
 
+  function hasClosest(el, selector) {
+    return Boolean(el && typeof el.closest === 'function' && el.closest(selector));
+  }
+
   const CALENDAR_SVG =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>' +
+    '</svg>';
+
+  const CLOCK_SVG =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>' +
+    '</svg>';
+
+  const SEARCH_SVG =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">' +
+    '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/>' +
     '</svg>';
 
   const CHEVRON_SVG =
@@ -86,7 +100,7 @@
     const gap = 5;
 
     if (options.matchWidth) {
-      const minW = Math.max(rect.width, options.minWidth || 0);
+      const minW = Math.min(Math.max(rect.width, options.minWidth || 0), vw - margin * 2);
       panel.style.minWidth = Math.round(minW) + 'px';
       if (options.maxWidth) {
         panel.style.maxWidth = Math.round(Math.min(options.maxWidth, vw - margin * 2)) + 'px';
@@ -136,6 +150,18 @@
     api.btn.setAttribute('aria-label', selectEl.getAttribute('aria-label') || api.labelEl.textContent || '');
   }
 
+  function applySelectClasses(selectEl, btn) {
+    if (selectEl.id === 'periodSelect') btn.classList.add('tj-select-period');
+    if (hasClosest(selectEl, '.account-switch')) btn.classList.add('tj-select-sidebar');
+    if (hasClosest(selectEl, '.field')) btn.classList.add('tj-select-field');
+    if (hasClosest(selectEl, '.trades-toolbar') || hasClosest(selectEl, '.journal-toolbar') || hasClosest(selectEl, '.select-wrap')) {
+      btn.classList.add('tj-select-toolbar');
+    }
+    if (selectEl.classList && selectEl.classList.contains('shot-label-select')) {
+      btn.classList.add('tj-select-xs');
+    }
+  }
+
   function enhanceSelect(selectEl) {
     if (!selectEl || typeof document === 'undefined' || !document.body) return null;
     if (selectEl._tjSelect) {
@@ -151,7 +177,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'tj-select-btn';
-    if (selectEl.id === 'periodSelect') btn.classList.add('tj-select-period');
+    applySelectClasses(selectEl, btn);
     btn.setAttribute('aria-haspopup', 'listbox');
     btn.setAttribute('aria-expanded', 'false');
 
@@ -173,23 +199,51 @@
       }
       closeAll();
 
+      const allOptions = Array.from(selectEl.options || []);
+      const searchable = allOptions.length > 12;
+
       const menu = document.createElement('div');
       menu.className = 'tj-select-menu';
+      if (searchable) menu.classList.add('has-search');
       menu.setAttribute('role', 'listbox');
-      let focusedIdx = Math.max(0, selectEl.selectedIndex);
 
-      const options = Array.from(selectEl.options || []);
-      const optionButtons = [];
-      options.forEach(function (opt) {
+      let searchInput = null;
+      if (searchable) {
+        const searchWrap = document.createElement('div');
+        searchWrap.className = 'tj-select-search-wrap';
+        const ico = document.createElement('span');
+        ico.className = 'tj-select-search-icon';
+        ico.innerHTML = SEARCH_SVG;
+        searchInput = document.createElement('input');
+        searchInput.type = 'search';
+        searchInput.className = 'tj-select-search';
+        searchInput.placeholder = tr('Поиск…');
+        searchInput.setAttribute('aria-label', tr('Поиск…'));
+        searchInput.autocomplete = 'off';
+        searchWrap.appendChild(ico);
+        searchWrap.appendChild(searchInput);
+        menu.appendChild(searchWrap);
+      }
+
+      const listEl = document.createElement('div');
+      listEl.className = 'tj-select-list';
+      menu.appendChild(listEl);
+
+      const optionEntries = [];
+      const groupEntries = [];
+
+      function buildOptionButton(opt) {
         const item = document.createElement('button');
         item.type = 'button';
         item.className = 'tj-select-option';
+        const isSelected = opt.value === selectEl.value && opt.selected !== false;
         if (opt.value === selectEl.value) item.classList.add('is-selected');
         if (opt.disabled) item.disabled = true;
         item.setAttribute('role', 'option');
-        item.setAttribute('aria-selected', opt.value === selectEl.value ? 'true' : 'false');
+        item.setAttribute('aria-selected', isSelected ? 'true' : 'false');
 
         const textSpan = document.createElement('span');
+        textSpan.className = 'tj-select-option-text';
         textSpan.textContent = opt.textContent;
         const checkSpan = document.createElement('span');
         checkSpan.className = 'tj-select-check';
@@ -206,28 +260,106 @@
           btn.focus();
           if (changed) dispatchValueChange(selectEl);
         });
-        menu.appendChild(item);
-        optionButtons.push(item);
+        listEl.appendChild(item);
+        const entry = {
+          btn: item,
+          text: String(opt.textContent || '').toLowerCase(),
+          value: String(opt.value || '').toLowerCase(),
+          opt: opt
+        };
+        optionEntries.push(entry);
+        return entry;
+      }
+
+      const children = selectEl.children && selectEl.children.length
+        ? Array.from(selectEl.children)
+        : allOptions;
+
+      children.forEach(function (node) {
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'OPTGROUP') {
+          const groupLabel = document.createElement('div');
+          groupLabel.className = 'tj-select-group-label';
+          groupLabel.textContent = node.label || '';
+          listEl.appendChild(groupLabel);
+          const childrenOpts = Array.from(node.children || []).filter(function (ch) {
+            return String(ch.tagName || '').toUpperCase() === 'OPTION';
+          });
+          const entries = childrenOpts.map(buildOptionButton);
+          groupEntries.push({ el: groupLabel, entries: entries });
+        } else if (tag === 'OPTION' || !tag) {
+          buildOptionButton(node);
+        }
       });
 
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'tj-select-empty';
+      emptyEl.textContent = tr('Ничего не найдено');
+      emptyEl.hidden = true;
+      listEl.appendChild(emptyEl);
+
+      function visibleButtons() {
+        return optionEntries.filter(function (e) { return !e.btn.hidden; }).map(function (e) { return e.btn; });
+      }
+
+      function applyFilter() {
+        if (!searchInput) return;
+        const q = String(searchInput.value || '').trim().toLowerCase();
+        let visibleCount = 0;
+        optionEntries.forEach(function (entry) {
+          const match = !q || entry.text.indexOf(q) !== -1 || entry.value.indexOf(q) !== -1;
+          entry.btn.hidden = !match;
+          if (match) visibleCount += 1;
+        });
+        groupEntries.forEach(function (grp) {
+          const anyVisible = grp.entries.some(function (e) { return !e.btn.hidden; });
+          grp.el.hidden = !anyVisible;
+        });
+        emptyEl.hidden = visibleCount > 0;
+      }
+
+      if (searchInput) {
+        searchInput.addEventListener('input', applyFilter);
+        searchInput.addEventListener('keydown', function (event) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            const vis = visibleButtons();
+            if (vis.length) vis[0].focus();
+          } else if (event.key === 'Enter') {
+            const vis = visibleButtons();
+            if (vis.length) {
+              event.preventDefault();
+              vis[0].click();
+            }
+          }
+        });
+      }
+
+      let focusedIdx = Math.max(0, selectEl.selectedIndex);
+
       menu.addEventListener('keydown', function (event) {
-        if (!optionButtons.length) return;
+        if (searchInput && event.target === searchInput) return;
+        const vis = visibleButtons();
+        if (!vis.length) return;
+        const curIdx = vis.indexOf(document.activeElement);
         if (event.key === 'ArrowDown') {
           event.preventDefault();
-          focusedIdx = (focusedIdx + 1) % optionButtons.length;
-          optionButtons[focusedIdx].focus();
+          focusedIdx = curIdx >= 0 ? (curIdx + 1) % vis.length : 0;
+          vis[focusedIdx].focus();
         } else if (event.key === 'ArrowUp') {
           event.preventDefault();
-          focusedIdx = (focusedIdx - 1 + optionButtons.length) % optionButtons.length;
-          optionButtons[focusedIdx].focus();
+          if (curIdx === 0 && searchInput) {
+            searchInput.focus();
+            return;
+          }
+          focusedIdx = curIdx >= 0 ? (curIdx - 1 + vis.length) % vis.length : vis.length - 1;
+          vis[focusedIdx].focus();
         } else if (event.key === 'Home') {
           event.preventDefault();
-          focusedIdx = 0;
-          optionButtons[focusedIdx].focus();
+          vis[0].focus();
         } else if (event.key === 'End') {
           event.preventDefault();
-          focusedIdx = optionButtons.length - 1;
-          optionButtons[focusedIdx].focus();
+          vis[vis.length - 1].focus();
         }
       });
 
@@ -235,8 +367,10 @@
       btn.setAttribute('aria-expanded', 'true');
       btn.classList.add('is-open');
 
+      const minW = selectEl.classList && selectEl.classList.contains('shot-label-select') ? 136 : 168;
+      const maxW = selectEl.id === 'settingTimezone' ? 420 : 340;
       const reposition = function () {
-        positionFloating(menu, btn, { matchWidth: true, minWidth: 168 });
+        positionFloating(menu, btn, { matchWidth: true, minWidth: minW, maxWidth: maxW });
       };
       reposition();
 
@@ -252,8 +386,16 @@
         }
       };
 
-      if (optionButtons[focusedIdx]) {
-        optionButtons[focusedIdx].focus();
+      const selectedBtn = menu.querySelector('.tj-select-option.is-selected');
+      if (selectedBtn && typeof selectedBtn.scrollIntoView === 'function') {
+        selectedBtn.scrollIntoView({ block: 'nearest' });
+      }
+      if (searchInput) {
+        searchInput.focus();
+      } else if (selectedBtn) {
+        selectedBtn.focus();
+      } else if (optionEntries[0]) {
+        optionEntries[0].btn.focus();
       }
     }
 
@@ -267,6 +409,19 @@
     selectEl.addEventListener('change', function () {
       syncSelect(selectEl);
     });
+
+    if (typeof MutationObserver === 'function' && !selectEl._tjObserver) {
+      const observer = new MutationObserver(function () {
+        syncSelect(selectEl);
+      });
+      observer.observe(selectEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['disabled']
+      });
+      selectEl._tjObserver = observer;
+    }
 
     selectEl._tjSelect = { btn: btn, labelEl: labelEl };
     syncSelect(selectEl);
@@ -342,10 +497,10 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'tj-date-btn';
-    if (inputEl.closest('.period-custom') || inputEl.closest('.compare-custom-ranges') || inputEl.closest('.report-custom-range')) {
+    if (hasClosest(inputEl, '.period-custom') || hasClosest(inputEl, '.compare-custom-ranges') || hasClosest(inputEl, '.report-custom-range')) {
       btn.classList.add('tj-date-compact');
     }
-    if (inputEl.closest('.exit-row')) {
+    if (hasClosest(inputEl, '.exit-row')) {
       btn.classList.add('tj-date-leg');
     }
     btn.setAttribute('aria-haspopup', 'dialog');
@@ -582,34 +737,402 @@
   }
 
   /* ============================================================
-     Custom Symbol Combobox
+     Custom Time Picker
+     ============================================================ */
+
+  function parseTimeStr(raw) {
+    const clean = String(raw || '').trim();
+    const colon = /^(\d{1,2}):(\d{2})$/.exec(clean);
+    if (colon) {
+      const h = Number(colon[1]);
+      const m = Number(colon[2]);
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        return {
+          hh: String(h).padStart(2, '0'),
+          mm: String(m).padStart(2, '0'),
+          value: String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0')
+        };
+      }
+      return null;
+    }
+    const compact = /^(\d{2})(\d{2})$/.exec(clean);
+    if (compact) {
+      const h = Number(compact[1]);
+      const m = Number(compact[2]);
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        return {
+          hh: compact[1],
+          mm: compact[2],
+          value: compact[1] + ':' + compact[2]
+        };
+      }
+    }
+    return null;
+  }
+
+  function nowTimeLocal() {
+    const now = new Date();
+    return String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  }
+
+  function syncTime(inputEl) {
+    if (!inputEl || !inputEl._tjTime) return;
+    const api = inputEl._tjTime;
+    const parsed = parseTimeStr(inputEl.value);
+    const display = parsed ? parsed.value : '';
+    api.textEl.textContent = display || tr('чч:мм');
+    api.btn.classList.toggle('is-empty', !display);
+    api.btn.disabled = Boolean(inputEl.disabled);
+    const ariaLabel = inputEl.getAttribute('aria-label') || tr('Выбрать время');
+    api.btn.setAttribute('aria-label', ariaLabel + (display ? ': ' + display : ''));
+  }
+
+  function enhanceTimeInput(inputEl) {
+    if (!inputEl || typeof document === 'undefined' || !document.body) return null;
+    if (inputEl._tjTime) {
+      syncTime(inputEl);
+      return inputEl._tjTime;
+    }
+
+    bindGlobalListeners();
+    inputEl.classList.add('tj-native-hidden');
+    inputEl.tabIndex = -1;
+    inputEl.setAttribute('aria-hidden', 'true');
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tj-time-btn';
+    if (hasClosest(inputEl, '.session-setting-row')) {
+      btn.classList.add('tj-time-compact');
+    }
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.setAttribute('aria-expanded', 'false');
+
+    const textEl = document.createElement('span');
+    textEl.className = 'tj-time-text';
+    const iconEl = document.createElement('span');
+    iconEl.className = 'tj-time-icon';
+    iconEl.innerHTML = CLOCK_SVG;
+    btn.appendChild(textEl);
+    btn.appendChild(iconEl);
+
+    inputEl.parentNode.insertBefore(btn, inputEl.nextSibling);
+
+    function openPopover() {
+      if (inputEl.disabled) return;
+      if (activeMenu && activeMenu.owner === inputEl) {
+        closeAll();
+        return;
+      }
+      closeAll();
+
+      const pop = document.createElement('div');
+      pop.className = 'tj-time-popover';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', inputEl.getAttribute('aria-label') || tr('Выбор времени'));
+
+      const parsedInit = parseTimeStr(inputEl.value);
+      let selHour = parsedInit ? parsedInit.hh : '09';
+      let selMin = parsedInit ? parsedInit.mm : '00';
+
+      const inputRow = document.createElement('div');
+      inputRow.className = 'tj-time-input-row';
+      const directInput = document.createElement('input');
+      directInput.type = 'text';
+      directInput.className = 'tj-time-direct';
+      directInput.placeholder = tr('чч:мм');
+      directInput.maxLength = 5;
+      directInput.inputMode = 'numeric';
+      directInput.value = parsedInit ? parsedInit.value : '';
+      directInput.setAttribute('aria-label', tr('Выбор времени'));
+      const applyBtn = document.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.className = 'tj-time-apply';
+      applyBtn.innerHTML = CHECK_SVG;
+      applyBtn.setAttribute('aria-label', tr('Применить'));
+      inputRow.appendChild(directInput);
+      inputRow.appendChild(applyBtn);
+      pop.appendChild(inputRow);
+
+      const cols = document.createElement('div');
+      cols.className = 'tj-time-cols';
+
+      const hourColWrap = document.createElement('div');
+      hourColWrap.className = 'tj-time-col-wrap';
+      const hourLabel = document.createElement('div');
+      hourLabel.className = 'tj-time-col-label';
+      hourLabel.textContent = tr('Часы');
+      const hourCol = document.createElement('div');
+      hourCol.className = 'tj-time-col';
+      hourColWrap.appendChild(hourLabel);
+      hourColWrap.appendChild(hourCol);
+
+      const minColWrap = document.createElement('div');
+      minColWrap.className = 'tj-time-col-wrap';
+      const minLabel = document.createElement('div');
+      minLabel.className = 'tj-time-col-label';
+      minLabel.textContent = tr('Минуты');
+      const minCol = document.createElement('div');
+      minCol.className = 'tj-time-col';
+      minColWrap.appendChild(minLabel);
+      minColWrap.appendChild(minCol);
+
+      cols.appendChild(hourColWrap);
+      cols.appendChild(minColWrap);
+      pop.appendChild(cols);
+
+      const hourBtns = [];
+      const minBtns = [];
+
+      function commitValue(val, closeAfter) {
+        const changed = inputEl.value !== val;
+        inputEl.value = val;
+        syncTime(inputEl);
+        if (changed) dispatchValueChange(inputEl);
+        if (closeAfter) {
+          closeAll();
+          btn.focus();
+        }
+      }
+
+      function refreshColStates() {
+        const current = parseTimeStr(inputEl.value);
+        const hActive = current ? current.hh : selHour;
+        const mActive = current ? current.mm : selMin;
+        hourBtns.forEach(function (b) {
+          b.classList.toggle('is-selected', b.dataset.val === hActive);
+        });
+        minBtns.forEach(function (b) {
+          b.classList.toggle('is-selected', b.dataset.val === mActive);
+        });
+        if (current) directInput.value = current.value;
+      }
+
+      for (let h = 0; h < 24; h++) {
+        const hh = String(h).padStart(2, '0');
+        const hBtn = document.createElement('button');
+        hBtn.type = 'button';
+        hBtn.className = 'tj-time-opt';
+        hBtn.dataset.val = hh;
+        hBtn.textContent = hh;
+        hBtn.addEventListener('click', function () {
+          selHour = hh;
+          const cur = parseTimeStr(inputEl.value);
+          selMin = cur ? cur.mm : selMin;
+          commitValue(selHour + ':' + selMin, false);
+          refreshColStates();
+        });
+        hourCol.appendChild(hBtn);
+        hourBtns.push(hBtn);
+      }
+
+      for (let m = 0; m < 60; m += 5) {
+        const mm = String(m).padStart(2, '0');
+        const mBtn = document.createElement('button');
+        mBtn.type = 'button';
+        mBtn.className = 'tj-time-opt';
+        mBtn.dataset.val = mm;
+        mBtn.textContent = mm;
+        mBtn.addEventListener('click', function () {
+          selMin = mm;
+          const cur = parseTimeStr(inputEl.value);
+          selHour = cur ? cur.hh : selHour;
+          commitValue(selHour + ':' + selMin, false);
+          refreshColStates();
+        });
+        minCol.appendChild(mBtn);
+        minBtns.push(mBtn);
+      }
+
+      function applyDirect(closeAfter) {
+        const raw = String(directInput.value || '').trim();
+        if (!raw && !inputEl.required) {
+          commitValue('', closeAfter);
+          return true;
+        }
+        const parsed = parseTimeStr(raw);
+        if (!parsed) return false;
+        selHour = parsed.hh;
+        selMin = parsed.mm;
+        commitValue(parsed.value, closeAfter);
+        refreshColStates();
+        return true;
+      }
+
+      directInput.addEventListener('input', function () {
+        const parsed = parseTimeStr(directInput.value);
+        if (parsed) {
+          selHour = parsed.hh;
+          selMin = parsed.mm;
+          const changed = inputEl.value !== parsed.value;
+          inputEl.value = parsed.value;
+          syncTime(inputEl);
+          if (changed) dispatchValueChange(inputEl);
+          hourBtns.forEach(function (b) { b.classList.toggle('is-selected', b.dataset.val === selHour); });
+          minBtns.forEach(function (b) { b.classList.toggle('is-selected', b.dataset.val === selMin); });
+        }
+      });
+      directInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          applyDirect(true);
+        }
+      });
+      applyBtn.addEventListener('click', function () {
+        if (!applyDirect(true)) {
+          closeAll();
+          btn.focus();
+        }
+      });
+
+      const foot = document.createElement('div');
+      foot.className = 'tj-cal-foot';
+
+      const nowBtn = document.createElement('button');
+      nowBtn.type = 'button';
+      nowBtn.className = 'tj-cal-foot-btn';
+      nowBtn.textContent = tr('Сейчас');
+      nowBtn.addEventListener('click', function () {
+        commitValue(nowTimeLocal(), true);
+      });
+      foot.appendChild(nowBtn);
+
+      if (!inputEl.required) {
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'tj-cal-foot-btn is-muted';
+        clearBtn.textContent = tr('Очистить');
+        clearBtn.addEventListener('click', function () {
+          commitValue('', true);
+        });
+        foot.appendChild(clearBtn);
+      }
+
+      pop.appendChild(foot);
+      document.body.appendChild(pop);
+      refreshColStates();
+
+      btn.setAttribute('aria-expanded', 'true');
+      btn.classList.add('is-open');
+
+      const reposition = function () {
+        positionFloating(pop, btn, { align: 'left', minWidth: 214 });
+      };
+      reposition();
+
+      activeMenu = {
+        owner: inputEl,
+        el: pop,
+        anchor: btn,
+        focusOnEscape: btn,
+        reposition: reposition,
+        onClose: function () {
+          btn.setAttribute('aria-expanded', 'false');
+          btn.classList.remove('is-open');
+        }
+      };
+
+      const activeH = hourCol.querySelector('.tj-time-opt.is-selected');
+      const activeM = minCol.querySelector('.tj-time-opt.is-selected');
+      if (activeH && typeof activeH.scrollIntoView === 'function') activeH.scrollIntoView({ block: 'center' });
+      if (activeM && typeof activeM.scrollIntoView === 'function') activeM.scrollIntoView({ block: 'center' });
+      directInput.focus();
+      directInput.select();
+    }
+
+    btn.addEventListener('click', openPopover);
+    btn.addEventListener('keydown', function (event) {
+      if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        openPopover();
+      }
+    });
+    inputEl.addEventListener('change', function () {
+      syncTime(inputEl);
+    });
+
+    inputEl._tjTime = { btn: btn, textEl: textEl };
+    syncTime(inputEl);
+    return inputEl._tjTime;
+  }
+
+  /* ============================================================
+     Custom Symbol & Setup Combobox
      ============================================================ */
 
   const GROUP_LABELS = {
-    history: 'История',
-    binance: 'Binance',
-    classic: 'Рынки'
+    crypto: 'Крипто',
+    forex: 'Форекс',
+    indices: 'Индексы',
+    commodities: 'Сырьё',
+    stocks: 'Акции'
   };
 
-  function filterCatalog(items, query) {
-    const q = String(query || '').trim().toUpperCase();
-    const list = Array.isArray(items) ? items : [];
-    if (!q) return list.slice(0, 80);
-    const prefix = [];
-    const contains = [];
-    list.forEach(function (item) {
-      const sym = String(item && item.symbol ? item.symbol : '').toUpperCase();
-      if (!sym) return;
-      if (sym.startsWith(q)) prefix.push(item);
-      else if (sym.includes(q)) contains.push(item);
-    });
-    return prefix.concat(contains).slice(0, 80);
+  const COMBO_TABS = [
+    { id: 'all', label: 'Все' },
+    { id: 'crypto', label: 'Крипто' },
+    { id: 'forex', label: 'Форекс' },
+    { id: 'indices', label: 'Индексы' },
+    { id: 'commodities', label: 'Сырьё' },
+    { id: 'stocks', label: 'Акции' }
+  ];
+
+  function normalizeComboItem(raw) {
+    if (typeof raw === 'string') {
+      const s = raw.trim();
+      return s ? { symbol: s, group: '' } : null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    const sym = String(raw.symbol || raw.value || raw.label || '').trim();
+    if (!sym) return null;
+    return {
+      symbol: sym,
+      group: raw.group ? String(raw.group) : ''
+    };
   }
 
-  function enhanceSymbolInput(inputEl, getItemsFn) {
+  function filterCatalog(items, query, limit, groupFilter) {
+    const q = String(query || '').trim().toUpperCase();
+    const maxItems = limit > 0 ? limit : 0;
+    const normalized = (Array.isArray(items) ? items : []).map(normalizeComboItem).filter(Boolean);
+    const tab = groupFilter && groupFilter !== 'all' ? groupFilter : '';
+
+    function runFilter(pool) {
+      if (!q) return maxItems ? pool.slice(0, maxItems) : pool;
+      const prefix = [];
+      const contains = [];
+      const groupMatch = [];
+      pool.forEach(function (item) {
+        const sym = item.symbol.toUpperCase();
+        if (sym.startsWith(q)) {
+          prefix.push(item);
+        } else if (sym.includes(q)) {
+          contains.push(item);
+        } else if (item.group && GROUP_LABELS[item.group]) {
+          const gLabel = tr(GROUP_LABELS[item.group]).toUpperCase();
+          if (gLabel && gLabel.includes(q)) groupMatch.push(item);
+        }
+      });
+      const combined = prefix.concat(contains, groupMatch);
+      return maxItems ? combined.slice(0, maxItems) : combined;
+    }
+
+    if (tab) {
+      const scoped = normalized.filter(function (item) { return item.group === tab; });
+      const scopedMatches = runFilter(scoped);
+      if (scopedMatches.length || !q) return scopedMatches;
+    }
+
+    return runFilter(normalized);
+  }
+
+  function enhanceComboInput(inputEl, getItemsFn, options) {
     if (!inputEl || typeof document === 'undefined' || !document.body) return null;
     if (inputEl._tjCombo) return inputEl._tjCombo;
 
+    options = options || {};
+    const useTabs = Boolean(options.showTabs);
+    const limit = options.limit === 0 ? 0 : (options.limit || 100);
     bindGlobalListeners();
     inputEl.removeAttribute('list');
 
@@ -622,60 +1145,75 @@
     toggleBtn.type = 'button';
     toggleBtn.className = 'tj-combo-toggle';
     toggleBtn.tabIndex = -1;
-    toggleBtn.setAttribute('aria-label', tr('Список инструментов'));
+    toggleBtn.setAttribute('aria-label', options.ariaLabel || tr('Список инструментов'));
     toggleBtn.innerHTML = CHEVRON_SVG;
     wrap.appendChild(toggleBtn);
 
     let highlightIdx = -1;
     let currentMatches = [];
     let menuEl = null;
+    let listEl = null;
+    let activeTab = 'all';
+    let ignoreInputMode = false;
+    let tabButtons = [];
 
-    function renderMatches() {
-      if (!menuEl) return;
+    function syncTabButtons() {
+      tabButtons.forEach(function (tb) {
+        tb.classList.toggle('is-active', tb.dataset.comboTab === activeTab);
+        tb.setAttribute('aria-selected', tb.dataset.comboTab === activeTab ? 'true' : 'false');
+      });
+    }
+
+    function renderMatches(ignoreInputValue) {
+      if (!menuEl || !listEl) return;
+      if (typeof ignoreInputValue === 'boolean') ignoreInputMode = ignoreInputValue;
       const items = typeof getItemsFn === 'function' ? getItemsFn() : [];
-      currentMatches = filterCatalog(items, inputEl.value);
-      menuEl.innerHTML = '';
+      currentMatches = filterCatalog(items, ignoreInputMode ? '' : inputEl.value, limit, useTabs ? activeTab : 'all');
+      listEl.innerHTML = '';
 
       if (!currentMatches.length) {
         const empty = document.createElement('div');
         empty.className = 'tj-combo-empty';
-        empty.textContent = tr('Нажмите Enter, чтобы использовать введённый тикер');
-        menuEl.appendChild(empty);
+        empty.textContent = options.emptyText || tr('Нажмите Enter, чтобы использовать введённое значение');
+        listEl.appendChild(empty);
         highlightIdx = -1;
         return;
       }
 
       if (highlightIdx >= currentMatches.length) highlightIdx = 0;
 
+      const currentNorm = String(inputEl.value || '').trim().toUpperCase();
       currentMatches.forEach(function (item, idx) {
         const opt = document.createElement('button');
         opt.type = 'button';
         opt.className = 'tj-combo-option';
         if (idx === highlightIdx) opt.classList.add('is-active');
-        if (item.symbol === String(inputEl.value || '').trim().toUpperCase()) opt.classList.add('is-selected');
+        if (item.symbol.toUpperCase() === currentNorm) opt.classList.add('is-selected');
 
         const symSpan = document.createElement('span');
         symSpan.className = 'tj-combo-symbol';
         symSpan.textContent = item.symbol;
-
-        const tagSpan = document.createElement('span');
-        tagSpan.className = 'tj-combo-group is-' + (item.group || 'classic');
-        tagSpan.textContent = tr(GROUP_LABELS[item.group] || 'Рынки');
-
         opt.appendChild(symSpan);
-        opt.appendChild(tagSpan);
+
+        if (item.group && GROUP_LABELS[item.group]) {
+          const tagSpan = document.createElement('span');
+          tagSpan.className = 'tj-combo-group is-' + item.group;
+          tagSpan.textContent = tr(GROUP_LABELS[item.group]);
+          opt.appendChild(tagSpan);
+        }
+
         opt.addEventListener('mousedown', function (event) {
           event.preventDefault();
         });
         opt.addEventListener('click', function () {
-          chooseSymbol(item.symbol);
+          chooseValue(item.symbol);
         });
-        menuEl.appendChild(opt);
+        listEl.appendChild(opt);
       });
     }
 
-    function chooseSymbol(symbol) {
-      inputEl.value = symbol;
+    function chooseValue(value) {
+      inputEl.value = value;
       closeAll();
       dispatchValueChange(inputEl);
       inputEl.focus();
@@ -684,7 +1222,7 @@
     function openMenu(showAll) {
       if (inputEl.disabled) return;
       if (activeMenu && activeMenu.owner === inputEl) {
-        renderMatches();
+        renderMatches(Boolean(showAll));
         if (typeof activeMenu.reposition === 'function') activeMenu.reposition();
         return;
       }
@@ -692,27 +1230,55 @@
 
       menuEl = document.createElement('div');
       menuEl.className = 'tj-combo-menu';
+      if (useTabs) menuEl.classList.add('has-tabs');
       menuEl.setAttribute('role', 'listbox');
       highlightIdx = -1;
+      activeTab = 'all';
+      tabButtons = [];
 
-      if (showAll) {
-        const items = typeof getItemsFn === 'function' ? getItemsFn() : [];
-        currentMatches = items.slice(0, 80);
+      if (useTabs) {
+        const tabsBar = document.createElement('div');
+        tabsBar.className = 'tj-combo-tabs';
+        tabsBar.setAttribute('role', 'tablist');
+        COMBO_TABS.forEach(function (tab) {
+          const tBtn = document.createElement('button');
+          tBtn.type = 'button';
+          tBtn.className = 'tj-combo-tab';
+          tBtn.dataset.comboTab = tab.id;
+          tBtn.setAttribute('role', 'tab');
+          tBtn.textContent = tr(tab.label);
+          tBtn.addEventListener('mousedown', function (event) {
+            event.preventDefault();
+          });
+          tBtn.addEventListener('click', function () {
+            activeTab = tab.id;
+            highlightIdx = -1;
+            syncTabButtons();
+            renderMatches(ignoreInputMode);
+            if (listEl) listEl.scrollTop = 0;
+            if (typeof activeMenu.reposition === 'function') activeMenu.reposition();
+          });
+          tabsBar.appendChild(tBtn);
+          tabButtons.push(tBtn);
+        });
+        menuEl.appendChild(tabsBar);
+        syncTabButtons();
       }
+
+      listEl = document.createElement('div');
+      listEl.className = 'tj-combo-list';
+      menuEl.appendChild(listEl);
 
       document.body.appendChild(menuEl);
-      if (showAll) {
-        const prevVal = inputEl.value;
-        inputEl.value = '';
-        renderMatches();
-        inputEl.value = prevVal;
-      } else {
-        renderMatches();
-      }
+      renderMatches(Boolean(showAll));
 
       wrap.classList.add('is-open');
       const reposition = function () {
-        positionFloating(menuEl, wrap, { matchWidth: true, minWidth: 220 });
+        positionFloating(menuEl, wrap, {
+          matchWidth: true,
+          minWidth: options.minWidth || (useTabs ? 300 : 220),
+          maxWidth: useTabs ? 420 : 340
+        });
       };
       reposition();
 
@@ -724,6 +1290,8 @@
         reposition: reposition,
         onClose: function () {
           menuEl = null;
+          listEl = null;
+          tabButtons = [];
           wrap.classList.remove('is-open');
         }
       };
@@ -733,11 +1301,12 @@
       openMenu(false);
     });
     inputEl.addEventListener('input', function () {
+      ignoreInputMode = false;
       if (!activeMenu || activeMenu.owner !== inputEl) {
         openMenu(false);
       } else {
         highlightIdx = 0;
-        renderMatches();
+        renderMatches(false);
         if (typeof activeMenu.reposition === 'function') activeMenu.reposition();
       }
     });
@@ -747,11 +1316,11 @@
         if (!activeMenu || activeMenu.owner !== inputEl) {
           openMenu(false);
           highlightIdx = 0;
-          renderMatches();
+          renderMatches(false);
         } else if (currentMatches.length) {
           highlightIdx = (highlightIdx + 1) % currentMatches.length;
           renderMatches();
-          const activeEl = menuEl && menuEl.querySelector('.tj-combo-option.is-active');
+          const activeEl = listEl && listEl.querySelector('.tj-combo-option.is-active');
           if (activeEl && typeof activeEl.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
         }
       } else if (event.key === 'ArrowUp') {
@@ -759,13 +1328,13 @@
           event.preventDefault();
           highlightIdx = highlightIdx <= 0 ? currentMatches.length - 1 : highlightIdx - 1;
           renderMatches();
-          const activeEl = menuEl && menuEl.querySelector('.tj-combo-option.is-active');
+          const activeEl = listEl && listEl.querySelector('.tj-combo-option.is-active');
           if (activeEl && typeof activeEl.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
         }
       } else if (event.key === 'Enter') {
         if (activeMenu && activeMenu.owner === inputEl && highlightIdx >= 0 && currentMatches[highlightIdx]) {
           event.preventDefault();
-          chooseSymbol(currentMatches[highlightIdx].symbol);
+          chooseValue(currentMatches[highlightIdx].symbol);
         }
       } else if (event.key === 'Tab') {
         if (activeMenu && activeMenu.owner === inputEl) closeAll();
@@ -788,16 +1357,45 @@
     return inputEl._tjCombo;
   }
 
+  function enhanceSymbolInput(inputEl, getItemsFn) {
+    return enhanceComboInput(inputEl, getItemsFn, {
+      ariaLabel: tr('Список инструментов'),
+      emptyText: tr('Нажмите Enter, чтобы использовать введённый тикер'),
+      minWidth: 300,
+      limit: 0,
+      showTabs: true
+    });
+  }
+
   function refresh(root) {
     if (typeof document === 'undefined' || !document.body) return;
     const scope = root || document;
     if (typeof scope.querySelectorAll !== 'function') return;
 
-    Array.prototype.slice.call(scope.querySelectorAll('select[data-custom-select], .period-wrap select, .report-period-wrap select')).forEach(function (sel) {
+    Array.prototype.slice.call(scope.querySelectorAll('select:not([data-native-select])')).forEach(function (sel) {
       enhanceSelect(sel);
     });
     Array.prototype.slice.call(scope.querySelectorAll('input[type="date"]')).forEach(function (input) {
       enhanceDateInput(input);
+    });
+    Array.prototype.slice.call(scope.querySelectorAll('input[type="time"]')).forEach(function (input) {
+      enhanceTimeInput(input);
+    });
+  }
+
+  function syncAll(root) {
+    if (typeof document === 'undefined' || !document.body) return;
+    const scope = root || document;
+    if (typeof scope.querySelectorAll !== 'function') return;
+
+    Array.prototype.slice.call(scope.querySelectorAll('select')).forEach(function (sel) {
+      syncSelect(sel);
+    });
+    Array.prototype.slice.call(scope.querySelectorAll('input[type="date"]')).forEach(function (input) {
+      syncDate(input);
+    });
+    Array.prototype.slice.call(scope.querySelectorAll('input[type="time"]')).forEach(function (input) {
+      syncTime(input);
     });
   }
 
@@ -806,8 +1404,12 @@
     syncSelect: syncSelect,
     enhanceDateInput: enhanceDateInput,
     syncDate: syncDate,
+    enhanceTimeInput: enhanceTimeInput,
+    syncTime: syncTime,
+    enhanceComboInput: enhanceComboInput,
     enhanceSymbolInput: enhanceSymbolInput,
     refresh: refresh,
+    syncAll: syncAll,
     closeAll: closeAll,
     hasOpen: function () { return Boolean(activeMenu); }
   };

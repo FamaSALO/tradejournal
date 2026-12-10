@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'tradejournal-v2.6.6';
+const CACHE_NAME = 'tradejournal-v2.6.7';
 const APP_SHELL = [
   './',
   './index.html',

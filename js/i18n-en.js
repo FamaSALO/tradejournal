@@ -1448,5 +1448,20 @@ window.TJ_I18N_EN = {
   "Сравнение периодов": "Period comparison",
   "Генератор PDF недоступен.": "PDF generator is unavailable.",
   "PDF-отчёт скачан": "PDF report downloaded",
-  "Не удалось создать PDF-отчёт: {error}": "Failed to generate PDF report: {error}"
+  "Не удалось создать PDF-отчёт: {error}": "Failed to generate PDF report: {error}",
+  "Крипто": "Crypto",
+  "Форекс": "Forex",
+  "Индексы": "Indices",
+  "Сырьё": "Commodities",
+  "Акции": "Stocks",
+  "Поиск…": "Search…",
+  "Выбрать время": "Select time",
+  "Выбор времени": "Time picker",
+  "Применить": "Apply",
+  "Список сетапов": "Setups list",
+  "Нажмите Enter, чтобы использовать введённое значение": "Press Enter to use the typed value",
+  "чч:мм": "hh:mm",
+  "Часы": "Hours",
+  "Минуты": "Minutes",
+  "Все": "All"
 };
