@@ -3678,20 +3678,18 @@
           .replace('{notes}', noteCount)
           .replace('{shots}', shotCount),
         '',
-        T('Файл journal.json содержит все счета, сделки, записи и скриншоты.'),
-        T('Скриншоты встроены в JSON, поэтому архив можно перенести на другое устройство.'),
+        T('Файл journal.json содержит все счета, сделки и записи, а скриншоты сохранены в папке screenshots/.'),
+        T('Импортируйте этот ZIP-архив целиком, чтобы перенести журнал и скриншоты на другое устройство.'),
         '',
         T('Как восстановить:'),
         T('1. Откройте TradeJournal.'),
         T('2. Настройки → «Импорт JSON / ZIP».'),
-        T('3. Выберите journal.json из этого архива.'),
+        T('3. Выберите этот ZIP-архив.'),
         '',
         T('Импорт заменяет текущие данные журнала. Перед восстановлением сделайте резервную копию текущего состояния.'),
         ''
       ].join('\r\n');
-      const zipCreate = NS.zip.createAsync || NS.zip.create;
-      const archive = await zipCreate([
-        { name: 'journal.json', data: JSON.stringify(payload), date: new Date() },
+      const archive = await NS.zip.packJournal(payload, [
         { name: 'README.txt', data: readme, date: new Date() }
       ]);
       const result = await U.downloadBytes('tradejournal-backup-' + U.todayISO() + '.zip', archive, 'application/zip');

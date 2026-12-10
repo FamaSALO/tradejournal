@@ -62,15 +62,19 @@
 
   function prepareEntry(entry) {
     const name = String(entry && entry.name || '').replace(/\\/g, '/');
-    if (!name || name.charAt(0) === '/') throw new Error(tr('Некорректное имя файла в архиве.'));
+    if (!isValidName(name)) throw invalidEntryName(name);
     const data = asBytes(entry && entry.data);
+    const nameBytes = utf8(name);
+    if (nameBytes.length > 0xFFFF) throw invalidEntryName(name);
+    if (data.length > 0xFFFFFFFF) throw zipLimitError(tr('Файл {name} слишком большой для импорта.').replace('{name}', JSON.stringify(name)));
     const stamp = dosDateTime(entry && entry.date);
     return {
       name: name,
-      nameBytes: utf8(name),
+      nameBytes: nameBytes,
       data: data,
       packed: data,
       method: 0,
+      compress: !(entry && entry.compress === false),
       crc: crc32(data),
       time: stamp.time,
       date: stamp.date
@@ -78,12 +82,16 @@
   }
 
   function assembleZip(files) {
+    if (files.length > 0xFFFF) throw zip64Warning();
     let localSize = 0;
     let centralSize = 0;
     files.forEach(function (file) {
       localSize += 30 + file.nameBytes.length + file.packed.length;
       centralSize += 46 + file.nameBytes.length;
     });
+    if (localSize > 0xFFFFFFFF || centralSize > 0xFFFFFFFF || localSize + centralSize + 22 > 0xFFFFFFFF) {
+      throw zip64Warning();
+    }
 
     const output = new Uint8Array(localSize + centralSize + 22);
     const view = new DataView(output.buffer);
@@ -159,7 +167,7 @@
     if (compress) {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (file.data.length <= 64) continue;
+        if (!file.compress || file.data.length <= 64) continue;
         try {
           const packed = await deflateRaw(file.data);
           if (packed && packed.length > 0 && packed.length < file.data.length) {
@@ -239,6 +247,32 @@
     return true;
   }
 
+  function isTextEntryName(name) {
+    return /\.(?:json|txt|csv|md)$/i.test(name);
+  }
+
+  function checkCompressionRatio(name, method, compressedSize, uncompressedSize) {
+    if (method !== 8) return;
+    if (uncompressedSize > 0 && compressedSize === 0) {
+      throw zipLimitError(tr('Подозрительно высокая степень сжатия в файле {name} (возможна ZIP-бомба).').replace('{name}', JSON.stringify(name)));
+    }
+    if (compressedSize <= 0) return;
+    var ratio = uncompressedSize / compressedSize;
+    var isText = isTextEntryName(name);
+    if ((!isText && uncompressedSize > 65536 && ratio > 50) ||
+        (isText && uncompressedSize > 1024 * 1024 && ratio > 200)) {
+      throw zipLimitError(tr('Подозрительно высокая степень сжатия в файле {name} (возможна ZIP-бомба).').replace('{name}', JSON.stringify(name)));
+    }
+  }
+
+  function bytesEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
   async function inflateRaw(data, name, uncompressedSize, totalBefore) {
     if (typeof DecompressionStream !== 'function') {
       var unsupported = new Error(tr('Браузер не поддерживает распаковку Deflate.'));
@@ -247,7 +281,7 @@
     }
     var stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
     var reader = stream.getReader();
-    var chunks = [];
+    var output = new Uint8Array(uncompressedSize);
     var received = 0;
     var totalLimit = MAX_TOTAL_SIZE - totalBefore;
     try {
@@ -259,23 +293,23 @@
           throw new Error(tr('Не удалось распаковать файл {name}: данные повреждены.').replace('{name}', JSON.stringify(name)));
         }
         var chunk = typeof value.length === 'number' ? value : new Uint8Array(value);
-        received += chunk.length;
-        if (received > uncompressedSize) {
+        if (received + chunk.length > uncompressedSize) {
           await cancelReader(reader, 'declared size exceeded');
           throw zipLimitError(tr('Размер распакованного файла {name} не совпадает с заявленным.').replace('{name}', JSON.stringify(name)));
         }
-        if (received > MAX_ENTRY_SIZE) {
+        if (received + chunk.length > MAX_ENTRY_SIZE) {
           await cancelReader(reader, 'entry size limit exceeded');
           throw zipLimitError(tr('Файл {name} слишком большой для импорта.').replace('{name}', JSON.stringify(name)));
         }
-        if (received > totalLimit) {
+        if (received + chunk.length > totalLimit) {
           await cancelReader(reader, 'total size limit exceeded');
           throw zipLimitError(
             tr('Общий распакованный размер превышает лимит {limit} МБ.')
               .replace('{limit}', MAX_TOTAL_SIZE / 1024 / 1024)
           );
         }
-        chunks.push(chunk);
+        output.set(chunk, received);
+        received += chunk.length;
       }
     } finally {
       try {
@@ -284,17 +318,10 @@
         // The reader is already released when the stream was cancelled.
       }
     }
-
-    var output = new Uint8Array(received);
-    var offset = 0;
-    for (var i = 0; i < chunks.length; i++) {
-      output.set(chunks[i], offset);
-      offset += chunks[i].length;
-    }
-    return output;
+    return received === uncompressedSize ? output : output.subarray(0, received);
   }
 
-  async function read(arrayBuffer) {
+  function parseDirectory(arrayBuffer) {
     if (!arrayBuffer || typeof arrayBuffer.byteLength !== 'number') {
       throw new Error(tr('zip.read ожидает ArrayBuffer.'));
     }
@@ -333,18 +360,18 @@
           .replace('{max}', MAX_ENTRIES)
       );
     }
-    if (cdOffset < 0 || cdOffset + cdSize > bytes.length) {
+    if (cdOffset < 0 || cdOffset + cdSize > eocd || (totalRecords > 0 && cdSize === 0)) {
       throw new Error(tr('Центральный каталог ZIP выходит за пределы файла.'));
     }
-    if (totalRecords === 0) return [];
+    if (totalRecords === 0) return { bytes: bytes, records: [] };
 
-    var entries = [];
+    var cdEnd = cdOffset + cdSize;
     var offset = cdOffset;
-    var totalUncompressed = 0;
-    var totalBefore;
+    var records = [];
+    var seenNames = new Set();
 
     for (var index = 0; index < totalRecords; index++) {
-      if (offset + 46 > bytes.length || view.getUint32(offset, true) !== 0x02014b50) {
+      if (offset + 46 > cdEnd || view.getUint32(offset, true) !== 0x02014b50) {
         throw new Error(tr('Повреждён центральный каталог ZIP.'));
       }
       var flags = view.getUint16(offset + 8, true);
@@ -361,14 +388,21 @@
           localOffset === 0xFFFFFFFF) {
         throw zip64Warning();
       }
-      if (offset + 46 + nameLength + extraLength + commentLength > bytes.length) {
+      if (offset + 46 + nameLength + extraLength + commentLength > cdEnd) {
         throw new Error(tr('Повреждён центральный каталог ZIP.'));
       }
 
-      var name = decodeName(bytes.subarray(offset + 46, offset + 46 + nameLength));
+      var cdNameBytes = bytes.subarray(offset + 46, offset + 46 + nameLength);
+      var name = decodeName(cdNameBytes);
       if (!isValidName(name)) {
         throw invalidEntryName(name);
       }
+      var lowerName = name.toLowerCase();
+      if (seenNames.has(lowerName)) {
+        throw new Error(tr('Дублирующееся имя файла в архиве: {name}.').replace('{name}', JSON.stringify(name)));
+      }
+      seenNames.add(lowerName);
+
       if (flags & 0x0001) {
         throw new Error(tr('Зашифрованные файлы в архиве не поддерживаются: {name}.').replace('{name}', JSON.stringify(name)));
       }
@@ -378,87 +412,293 @@
       if (compressedSize > MAX_ENTRY_SIZE || uncompressedSize > MAX_ENTRY_SIZE) {
         throw new Error(tr('Файл {name} слишком большой для импорта.').replace('{name}', JSON.stringify(name)));
       }
-      totalBefore = totalUncompressed;
-      totalUncompressed += uncompressedSize;
+      checkCompressionRatio(name, method, compressedSize, uncompressedSize);
+
+      if (localOffset + 30 > cdOffset || view.getUint32(localOffset, true) !== 0x04034b50) {
+        throw new Error(tr('Повреждён локальный заголовок файла {name}.').replace('{name}', JSON.stringify(name)));
+      }
+      var localMethod = view.getUint16(localOffset + 8, true);
+      var localCrc = view.getUint32(localOffset + 14, true);
+      var localCompSize = view.getUint32(localOffset + 18, true);
+      var localUncompSize = view.getUint32(localOffset + 22, true);
+      var localNameLength = view.getUint16(localOffset + 26, true);
+      var localExtraLength = view.getUint16(localOffset + 28, true);
+      var dataStart = localOffset + 30 + localNameLength + localExtraLength;
+      var dataEnd = dataStart + compressedSize;
+      if (dataEnd > cdOffset) {
+        throw new Error(tr('Файл {name} выходит за пределы архива.').replace('{name}', JSON.stringify(name)));
+      }
+      var localNameBytes = bytes.subarray(localOffset + 30, localOffset + 30 + localNameLength);
+      if (localMethod !== method || localNameLength !== nameLength || !bytesEqual(localNameBytes, cdNameBytes)) {
+        throw new Error(tr('Повреждён локальный заголовок файла {name}.').replace('{name}', JSON.stringify(name)));
+      }
+      if ((flags & 0x0008) === 0 && (localCrc !== crc || localCompSize !== compressedSize || localUncompSize !== uncompressedSize)) {
+        throw new Error(tr('Повреждён локальный заголовок файла {name}.').replace('{name}', JSON.stringify(name)));
+      }
+
+      records.push({
+        name: name,
+        lowerName: lowerName,
+        method: method,
+        crc: crc,
+        compressedSize: compressedSize,
+        uncompressedSize: uncompressedSize,
+        localOffset: localOffset,
+        dataStart: dataStart,
+        dataEnd: dataEnd
+      });
+      offset += 46 + nameLength + extraLength + commentLength;
+    }
+
+    if (offset !== cdEnd) {
+      throw new Error(tr('Повреждён центральный каталог ZIP.'));
+    }
+
+    var spans = records.slice().sort(function (a, b) {
+      return a.localOffset - b.localOffset || a.dataEnd - b.dataEnd;
+    });
+    for (var s = 1; s < spans.length; s++) {
+      if (spans[s].localOffset < spans[s - 1].dataEnd) {
+        throw new Error(tr('Обнаружены перекрывающиеся файлы в ZIP-архиве.'));
+      }
+    }
+
+    return { bytes: bytes, records: records };
+  }
+
+  async function extractRecord(bytes, rec, totalBefore) {
+    var raw = bytes.subarray(rec.dataStart, rec.dataEnd);
+    var data;
+    if (rec.method === 0) {
+      if (rec.compressedSize !== rec.uncompressedSize) {
+        throw new Error(tr('Размер файла {name} не совпадает с заявленным.').replace('{name}', JSON.stringify(rec.name)));
+      }
+      data = raw;
+    } else {
+      try {
+        data = await inflateRaw(raw, rec.name, rec.uncompressedSize, totalBefore);
+      } catch (err) {
+        if (err && (err.zipLimit || err.zipUnsupported)) throw err;
+        throw new Error(
+          tr('Не удалось распаковать файл {name}: данные повреждены.').replace('{name}', JSON.stringify(rec.name)),
+          { cause: err }
+        );
+      }
+      if (data.length !== rec.uncompressedSize) {
+        throw new Error(tr('Размер распакованного файла {name} не совпадает с заявленным.').replace('{name}', JSON.stringify(rec.name)));
+      }
+    }
+    if (crc32(data) !== rec.crc) {
+      throw new Error(tr('CRC-32 не совпадает для файла {name}.').replace('{name}', JSON.stringify(rec.name)));
+    }
+    return data;
+  }
+
+  async function read(arrayBuffer) {
+    var parsed = parseDirectory(arrayBuffer);
+    var entries = [];
+    var totalUncompressed = 0;
+    for (var i = 0; i < parsed.records.length; i++) {
+      var rec = parsed.records[i];
+      var totalBefore = totalUncompressed;
+      totalUncompressed += rec.uncompressedSize;
       if (totalUncompressed > MAX_TOTAL_SIZE) {
         throw new Error(
           tr('Общий распакованный размер превышает лимит {limit} МБ.')
             .replace('{limit}', MAX_TOTAL_SIZE / 1024 / 1024)
         );
       }
-
-      if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
-        throw new Error(tr('Повреждён локальный заголовок файла {name}.').replace('{name}', JSON.stringify(name)));
-      }
-      var localNameLength = view.getUint16(localOffset + 26, true);
-      var localExtraLength = view.getUint16(localOffset + 28, true);
-      var dataStart = localOffset + 30 + localNameLength + localExtraLength;
-      if (dataStart + compressedSize > bytes.length) {
-        throw new Error(tr('Файл {name} выходит за пределы архива.').replace('{name}', JSON.stringify(name)));
-      }
-      var raw = bytes.subarray(dataStart, dataStart + compressedSize);
-
-      var data;
-      if (method === 0) {
-        if (compressedSize !== uncompressedSize) {
-          throw new Error(tr('Размер файла {name} не совпадает с заявленным.').replace('{name}', JSON.stringify(name)));
-        }
-        data = raw;
-      } else {
-        try {
-          data = await inflateRaw(raw, name, uncompressedSize, totalBefore);
-        } catch (err) {
-          if (err && (err.zipLimit || err.zipUnsupported)) throw err;
-          throw new Error(
-            tr('Не удалось распаковать файл {name}: данные повреждены.').replace('{name}', JSON.stringify(name)),
-            { cause: err }
-          );
-        }
-        if (data.length !== uncompressedSize) {
-          throw new Error(tr('Размер распакованного файла {name} не совпадает с заявленным.').replace('{name}', JSON.stringify(name)));
-        }
-      }
-      if (crc32(data) !== crc) {
-        throw new Error(tr('CRC-32 не совпадает для файла {name}.').replace('{name}', JSON.stringify(name)));
-      }
-      entries.push({ name: name, data: data });
-      offset += 46 + nameLength + extraLength + commentLength;
+      var data = await extractRecord(parsed.bytes, rec, totalBefore);
+      entries.push({ name: rec.name, data: data });
     }
-
     return entries;
   }
 
+  var DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp);base64,([a-z0-9+/=]+)$/i;
+  var ZIP_SHOT_REF_RE = /^zip:(screenshots\/[a-z0-9_-]{1,80}\.(?:png|jpe?g|webp))$/i;
+  var MAX_ZIP_SHOT_BYTES = 8 * 1024 * 1024;
+
+  function base64ToBytes(b64) {
+    var binary = atob(b64);
+    var len = binary.length;
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToBase64(bytes) {
+    if (NS.utils && typeof NS.utils.bytesToBase64 === 'function') {
+      return NS.utils.bytesToBase64(bytes);
+    }
+    var step = 0x8000;
+    var binary = '';
+    for (var i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + step)));
+    }
+    return btoa(binary);
+  }
+
+  function extToMime(ext) {
+    var lower = String(ext || '').toLowerCase();
+    if (lower === 'png') return 'image/png';
+    if (lower === 'jpg' || lower === 'jpeg') return 'image/jpeg';
+    if (lower === 'webp') return 'image/webp';
+    return '';
+  }
+
+  async function packJournal(payload, extraEntries, opts) {
+    var cloned = JSON.parse(JSON.stringify(payload));
+    var now = new Date();
+    var shotEntries = [];
+    var counter = 0;
+
+    function externalizeDataUrl(src) {
+      if (typeof src !== 'string') return src;
+      var match = DATA_IMAGE_RE.exec(src);
+      if (!match) return src;
+      var ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+      var bytes;
+      try {
+        bytes = base64ToBytes(match[2]);
+      } catch (err) {
+        return src;
+      }
+      counter++;
+      var pad = String(counter).padStart(4, '0');
+      var entryName = 'screenshots/shot-' + pad + '.' + ext;
+      shotEntries.push({ name: entryName, data: bytes, compress: false, date: now });
+      return 'zip:' + entryName;
+    }
+
+    var accounts = Array.isArray(cloned.accounts) ? cloned.accounts : [];
+    for (var a = 0; a < accounts.length; a++) {
+      var trades = Array.isArray(accounts[a].trades) ? accounts[a].trades : [];
+      for (var t = 0; t < trades.length; t++) {
+        var trade = trades[t];
+        if (!trade || typeof trade !== 'object') continue;
+        if (Array.isArray(trade.screenshots) && trade.screenshots.length) {
+          for (var s = 0; s < trade.screenshots.length; s++) {
+            var item = trade.screenshots[s];
+            if (item && typeof item === 'object' && typeof item.src === 'string') {
+              item.src = externalizeDataUrl(item.src);
+            }
+          }
+          if (trade.screenshots[0] && typeof trade.screenshots[0].src === 'string') {
+            trade.screenshot = trade.screenshots[0].src;
+          }
+        } else if (typeof trade.screenshot === 'string' && trade.screenshot) {
+          trade.screenshot = externalizeDataUrl(trade.screenshot);
+        }
+      }
+    }
+
+    var entries = [{ name: 'journal.json', data: JSON.stringify(cloned), date: now }]
+      .concat(shotEntries)
+      .concat(Array.isArray(extraEntries) ? extraEntries : []);
+    return createAsync(entries, opts);
+  }
+
   async function readJournal(arrayBuffer) {
-    var entries = await read(arrayBuffer);
-    var journal = null;
-    for (var i = 0; i < entries.length; i++) {
-      if (entries[i].name.toLowerCase() === 'journal.json') {
-        journal = entries[i];
+    var parsed = parseDirectory(arrayBuffer);
+    var journalRec = null;
+    var prefix = '';
+    for (var i = 0; i < parsed.records.length; i++) {
+      if (parsed.records[i].lowerName === 'journal.json') {
+        journalRec = parsed.records[i];
         break;
       }
     }
-    if (!journal) {
-      for (var j = 0; j < entries.length; j++) {
-        if (/^[^/]+\/journal\.json$/i.test(entries[j].name)) {
-          journal = entries[j];
+    if (!journalRec) {
+      for (var j = 0; j < parsed.records.length; j++) {
+        if (/^[^/]+\/journal\.json$/i.test(parsed.records[j].name)) {
+          journalRec = parsed.records[j];
+          prefix = journalRec.name.slice(0, journalRec.name.lastIndexOf('/') + 1).toLowerCase();
           break;
         }
       }
     }
-    if (!journal) {
+    if (!journalRec) {
       throw new Error(tr('В архиве не найден journal.json.'));
     }
+
+    var totalExtracted = journalRec.uncompressedSize;
+    if (totalExtracted > MAX_TOTAL_SIZE) {
+      throw new Error(
+        tr('Общий распакованный размер превышает лимит {limit} МБ.')
+          .replace('{limit}', MAX_TOTAL_SIZE / 1024 / 1024)
+      );
+    }
+    var journalData = await extractRecord(parsed.bytes, journalRec, 0);
     var text;
     try {
-      text = new TextDecoder('utf-8').decode(journal.data).replace(/^\uFEFF/, '');
+      text = new TextDecoder('utf-8').decode(journalData).replace(/^\uFEFF/, '');
     } catch (err) {
       throw new Error(tr('Не удалось прочитать journal.json из архива.'), { cause: err });
     }
+    var data;
     try {
-      return JSON.parse(text);
+      data = JSON.parse(text);
     } catch (err) {
       throw new Error(tr('journal.json в архиве не является корректным JSON.'), { cause: err });
     }
+
+    // Re-inline any externalized screenshots (zip:screenshots/...) from the archive.
+    var byLower = new Map();
+    for (var r = 0; r < parsed.records.length; r++) {
+      byLower.set(parsed.records[r].lowerName, parsed.records[r]);
+    }
+    var resolvedShots = new Map();
+
+    async function resolveZipShot(ref) {
+      if (typeof ref !== 'string') return ref;
+      var match = ZIP_SHOT_REF_RE.exec(ref);
+      if (!match) return ref;
+      var relPath = match[1].toLowerCase();
+      if (resolvedShots.has(relPath)) return resolvedShots.get(relPath);
+      var rec = byLower.get(prefix + relPath) || byLower.get(relPath);
+      if (!rec || rec.uncompressedSize > MAX_ZIP_SHOT_BYTES) {
+        resolvedShots.set(relPath, '');
+        return '';
+      }
+      var totalBefore = totalExtracted;
+      totalExtracted += rec.uncompressedSize;
+      if (totalExtracted > MAX_TOTAL_SIZE) {
+        throw new Error(
+          tr('Общий распакованный размер превышает лимит {limit} МБ.')
+            .replace('{limit}', MAX_TOTAL_SIZE / 1024 / 1024)
+        );
+      }
+      var imgBytes = await extractRecord(parsed.bytes, rec, totalBefore);
+      var ext = relPath.slice(relPath.lastIndexOf('.') + 1);
+      var mime = extToMime(ext);
+      var dataUrl = mime ? ('data:' + mime + ';base64,' + bytesToBase64(imgBytes)) : '';
+      resolvedShots.set(relPath, dataUrl);
+      return dataUrl;
+    }
+
+    var accounts = data && Array.isArray(data.accounts) ? data.accounts : [];
+    for (var a = 0; a < accounts.length; a++) {
+      var trades = accounts[a] && Array.isArray(accounts[a].trades) ? accounts[a].trades : [];
+      for (var t = 0; t < trades.length; t++) {
+        var trade = trades[t];
+        if (!trade || typeof trade !== 'object') continue;
+        if (Array.isArray(trade.screenshots) && trade.screenshots.length) {
+          for (var s = 0; s < trade.screenshots.length; s++) {
+            var item = trade.screenshots[s];
+            if (item && typeof item === 'object' && typeof item.src === 'string' && ZIP_SHOT_REF_RE.test(item.src)) {
+              item.src = await resolveZipShot(item.src);
+            }
+          }
+          if (typeof trade.screenshot === 'string' && ZIP_SHOT_REF_RE.test(trade.screenshot)) {
+            trade.screenshot = await resolveZipShot(trade.screenshot);
+          }
+        } else if (typeof trade.screenshot === 'string' && ZIP_SHOT_REF_RE.test(trade.screenshot)) {
+          trade.screenshot = await resolveZipShot(trade.screenshot);
+        }
+      }
+    }
+
+    return data;
   }
 
   NS.zip = {
@@ -466,6 +706,7 @@
     utf8: utf8,
     create: create,
     createAsync: createAsync,
+    packJournal: packJournal,
     read: read,
     readJournal: readJournal,
     MAX_ENTRIES: MAX_ENTRIES,

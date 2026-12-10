@@ -322,3 +322,105 @@ test('createAsync compresses compressible payloads with Deflate (method 8) and r
   const fallbackZip = await noStream.TJ.zip.createAsync([{ name: 'journal.json', data: repeated }]);
   assert.equal(new DataView(fallbackZip.buffer, fallbackZip.byteOffset, fallbackZip.byteLength).getUint16(8, true), 0);
 });
+
+test('zip.create rejects path traversal and unsafe entry names (FIX-07)', function () {
+  assert.throws(function () { zip.create([{ name: '../evil.txt', data: 'x' }]); }, /Некорректное имя/);
+  assert.throws(function () { zip.create([{ name: 'a/../b.txt', data: 'x' }]); }, /Некорректное имя/);
+  assert.throws(function () { zip.create([{ name: 'C:/evil.txt', data: 'x' }]); }, /Некорректное имя/);
+  assert.throws(function () { zip.create([{ name: 'bad\x00name.txt', data: 'x' }]); }, /Некорректное имя/);
+});
+
+test('zip.read rejects overlapping local entry ranges, duplicate names, and tampered cdSize (FIX-07)', async function () {
+  // (a) Overlapping localOffset ranges (4 entries pointing to the same local header)
+  const payload = new Uint8Array(64 * 1024);
+  payload.fill(0x42);
+  const single = buildZip([{ name: 'a.bin', data: payload, method: 8 }]);
+  const singleView = new DataView(single.buffer);
+  const eocdPos = single.length - 22;
+  const cdOffset = singleView.getUint32(eocdPos + 16, true);
+  const cdEntry = single.slice(cdOffset, eocdPos);
+  const encoder = new TextEncoder();
+  const names = ['a.bin', 'b.bin', 'c.bin', 'd.bin'];
+  const dupCentrals = names.map(function (n) {
+    const copy = new Uint8Array(cdEntry);
+    copy.set(encoder.encode(n), 46);
+    return copy;
+  });
+  const totalCd = dupCentrals.reduce(function (s, c) { return s + c.length; }, 0);
+  const overlapZip = new Uint8Array(cdOffset + totalCd + 22);
+  overlapZip.set(single.subarray(0, cdOffset), 0);
+  let cursor = cdOffset;
+  dupCentrals.forEach(function (c) {
+    overlapZip.set(c, cursor);
+    cursor += c.length;
+  });
+  const ovView = new DataView(overlapZip.buffer);
+  ovView.setUint32(cursor, 0x06054b50, true);
+  ovView.setUint16(cursor + 8, names.length, true);
+  ovView.setUint16(cursor + 10, names.length, true);
+  ovView.setUint32(cursor + 12, totalCd, true);
+  ovView.setUint32(cursor + 16, cdOffset, true);
+  await assert.rejects(function () { return zip.read(archiveBuffer(overlapZip)); }, /перекрывающиеся|локальный заголовок/i);
+
+  // (b) Duplicate journal.json names in central directory
+  const dupArchive = buildZip([
+    { name: 'journal.json', data: '{"version":4,"accounts":[]}' },
+    { name: 'JOURNAL.JSON', data: '{"version":4,"accounts":[]}' }
+  ]);
+  await assert.rejects(function () { return zip.read(archiveBuffer(dupArchive)); }, /Дублирующееся/);
+
+  // (c) Tampered cdSize = 0 or cdOffset + cdSize > eocd
+  const valid = buildZip([{ name: 'journal.json', data: '{"version":4,"accounts":[]}' }]);
+  const zeroCdSize = new Uint8Array(valid);
+  new DataView(zeroCdSize.buffer).setUint32(zeroCdSize.length - 22 + 12, 0, true);
+  await assert.rejects(function () { return zip.read(archiveBuffer(zeroCdSize)); }, /каталог ZIP/);
+
+  const hugeCdSize = new Uint8Array(valid);
+  const vHuge = new DataView(hugeCdSize.buffer);
+  const origCdSize = vHuge.getUint32(hugeCdSize.length - 22 + 12, true);
+  vHuge.setUint32(hugeCdSize.length - 22 + 12, origCdSize + 10, true);
+  await assert.rejects(function () { return zip.read(archiveBuffer(hugeCdSize)); }, /каталог ZIP/);
+});
+
+test('zip.read rejects deflate bomb with anomalous compression ratio (FIX-07)', async function () {
+  const zeros = new Uint8Array(2 * 1024 * 1024);
+  const bomb = buildZip([{ name: 'screenshots/bomb.png', data: zeros, method: 8 }]);
+  await assert.rejects(function () { return zip.read(archiveBuffer(bomb)); }, /степень сжатия|ZIP-бомб/i);
+});
+
+test('zip.packJournal externalizes screenshots so >50 MB backups round-trip cleanly (FIX-07)', async function () {
+  // Build 11 PNG screenshots (~4.8 MB raw binary each -> >52 MB total, >70 MB as base64)
+  const rawLen = 4_800_000;
+  const rawBytes = new Uint8Array(rawLen);
+  rawBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  for (let i = 8; i < rawLen; i += 4096) rawBytes[i] = (i * 31) & 0xff;
+  const bigPng = 'data:image/png;base64,' + Buffer.from(rawBytes).toString('base64');
+
+  const trades = [];
+  for (let i = 0; i < 11; i++) {
+    trades.push({
+      id: 't-' + i,
+      date: '2026-04-01',
+      symbol: 'BTCUSD',
+      side: 'long',
+      entry: 100,
+      qty: 1,
+      screenshot: bigPng,
+      screenshots: [{ src: bigPng, label: 'Shot ' + i }]
+    });
+  }
+  const payload = {
+    version: 4,
+    activeAccountId: 'acc-1',
+    accounts: [{ id: 'acc-1', name: 'Main', settings: {}, trades: trades, notes: [] }]
+  };
+
+  assert.equal(typeof zip.packJournal, 'function');
+  const archive = await zip.packJournal(payload, [{ name: 'README.txt', data: 'backup' }]);
+  assert.ok(archive.length > 50 * 1024 * 1024);
+
+  const restored = await zip.readJournal(archiveBuffer(archive));
+  assert.equal(restored.accounts[0].trades.length, 11);
+  assert.equal(restored.accounts[0].trades[0].screenshot, bigPng);
+  assert.equal(restored.accounts[0].trades[10].screenshots[0].src, bigPng);
+});
