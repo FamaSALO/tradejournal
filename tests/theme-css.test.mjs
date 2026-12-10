@@ -63,3 +63,8 @@ test('FIX-18: mobile 390px layout preserves circular avatar, non-overlapping too
   assert.match(mobileSelect, /min-width:\s*140px/);
   assert.match(mobileSelect, /text-overflow:\s*ellipsis/);
 });
+
+test('IDEA-02: stylesheet defines @media print rules for period report', function () {
+  assert.match(css, /@media\s+print\s*\{/);
+  assert.match(css, /\.print-report/);
+});

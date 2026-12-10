@@ -350,6 +350,13 @@
 
       <!-- ================= ANALYTICS ================= -->
       <section class="view" data-panel="analytics">
+        <div class="analytics-toolbar" id="analyticsToolbar">
+          <div class="analytics-toolbar-spacer"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="periodReportBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+            Отчёт за период
+          </button>
+        </div>
         <div class="insights" id="insights"></div>
         <div class="kpi-grid kpi-small" id="analyticsKpis"></div>
 
@@ -1227,6 +1234,30 @@
     </button>
   </figure>
 </div>
+
+<!-- ================= PERIOD REPORT MODAL ================= -->
+<div class="modal" id="reportModal" hidden>
+  <div class="modal-backdrop" data-close="reportModal"></div>
+  <div class="modal-panel modal-wide" role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
+    <header class="modal-head">
+      <div>
+        <h2 id="reportModalTitle">Разбор периода</h2>
+        <p>Локальный печатный отчёт — распечатайте или сохраните в PDF через диалог печати</p>
+      </div>
+      <button type="button" class="icon-btn" data-close="reportModal" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <div class="modal-body report-modal-body" id="reportPreviewBody"></div>
+    <footer class="modal-foot">
+      <div class="spacer"></div>
+      <button type="button" class="btn btn-ghost" data-close="reportModal">Закрыть</button>
+      <button type="button" class="btn btn-primary" id="printReportBtn">Печать / PDF</button>
+    </footer>
+  </div>
+</div>
+
+<section class="print-report" id="printReport" aria-hidden="true"></section>
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 

@@ -1916,6 +1916,147 @@
     renderTagTable(rows);
   }
 
+  function formatRangeLabel(range) {
+    if (!range || (!range.from && !range.to)) return T('Всё время');
+    if (range.from && range.to) return U.formatDate(range.from, 'med') + ' — ' + U.formatDate(range.to, 'med');
+    if (range.from) return T('с {date}').replace('{date}', U.formatDate(range.from, 'med'));
+    return T('по {date}').replace('{date}', U.formatDate(range.to, 'med'));
+  }
+
+  function buildEquitySvg(points) {
+    const valid = (points || []).filter(function (p) { return p && Number.isFinite(p.value); });
+    if (valid.length < 2) {
+      return '<p class="muted small">' + U.escapeHtml(T('Недостаточно закрытых сделок для кривой капитала.')) + '</p>';
+    }
+    const width = 680;
+    const height = 160;
+    const padX = 16;
+    const padY = 18;
+    let min = valid[0].value;
+    let max = valid[0].value;
+    for (let i = 1; i < valid.length; i++) {
+      if (valid[i].value < min) min = valid[i].value;
+      if (valid[i].value > max) max = valid[i].value;
+    }
+    const span = max - min;
+    const coords = valid.map(function (p, i) {
+      const x = padX + (i / (valid.length - 1)) * (width - padX * 2);
+      const y = span > 1e-9
+        ? height - padY - ((p.value - min) / span) * (height - padY * 2)
+        : height / 2;
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    });
+    const positive = valid[valid.length - 1].value >= valid[0].value;
+    const stroke = positive ? '#0f9d76' : '#e11d48';
+    return '<svg class="report-equity-svg" viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="' + U.escapeHtml(T('Кривая капитала')) + '">' +
+      '<line x1="' + padX + '" y1="' + (height - padY) + '" x2="' + (width - padX) + '" y2="' + (height - padY) + '" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>' +
+      '<polyline fill="none" stroke="' + stroke + '" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="' + coords.join(' ') + '"/>' +
+      '</svg>';
+  }
+
+  function buildPeriodReportHtml() {
+    const data = buildPeriodMetrics();
+    const m = data.m;
+    const account = store.activeAccount();
+    const accountName = account ? account.name : T('Основной счёт');
+    const modeLabel = state.dateMode === 'exit' ? T('По дате выхода') : T('По дате входа');
+    const rangeLabel = formatRangeLabel(data.range);
+    const roi = data.base > 0 ? (m.net / data.base) * 100 : 0;
+    const pf = m.profitFactor === Infinity ? '∞' : decimal(m.profitFactor, 2);
+    const eqPoints = buildEquityPoints(data.filtered, data.base);
+    const setups = store.groupRows(m.rows, function (t) { return t.setup || '__EMPTY__'; })
+      .sort(function (a, b) { return b.pnl - a.pnl; });
+    const emotions = store.groupRows(m.rows, function (t) { return t.emotion || '__EMPTY__'; })
+      .filter(function (g) { return g.key !== '__EMPTY__'; })
+      .sort(function (a, b) { return b.pnl - a.pnl; });
+    const periodNotes = (store.state.notes || [])
+      .filter(function (note) { return dateInRange(note.date, data.range); })
+      .slice()
+      .sort(function (a, b) { return String(b.date).localeCompare(String(a.date)); });
+
+    const kpisHtml = [
+      { label: T('Чистый P&L'), value: m.count ? U.money(m.net, { sign: true }) : '—', tone: toneClass(m.net), sub: m.count ? 'ROI ' + (roi > 0 ? '+' : '') + U.percent(roi, 1) : '' },
+      { label: T('Винрейт'), value: m.count ? U.percent(m.winRate, 0) : '—', tone: '', sub: m.count ? m.wins + 'W · ' + m.losses + 'L · ' + m.be + 'BE' : '' },
+      { label: T('Средний R'), value: m.rCount ? U.rfmt(m.avgR, { sign: true }) : '—', tone: m.rCount ? toneClass(m.avgR) : '', sub: m.rCount ? T('Итого {total}').replace('{total}', U.rfmt(m.totalR, { sign: true })) : '' },
+      { label: T('Профит-фактор'), value: m.count ? pf : '—', tone: m.count ? (m.profitFactor > 1 ? 'pos' : 'neg') : '', sub: T('Сделок: {count}').replace('{count}', m.count) },
+      { label: T('Макс. просадка, $'), value: m.count ? U.money(m.maxDD) : '—', tone: m.maxDD > 0.004 ? 'neg' : '', sub: m.count ? U.percent(m.maxDDPct, 1) : '' },
+      { label: T('Мат. ожидание'), value: m.count ? U.money(m.expectancy, { sign: true }) : '—', tone: toneClass(m.expectancy), sub: T('На сделку') },
+      { label: T('Средняя дисциплина'), value: m.avgDiscipline > 0 ? decimal(m.avgDiscipline, 1) + ' / 5' : '—', tone: '', sub: '' },
+      { label: T('Комиссии'), value: U.money(-m.fees), tone: m.fees > 0 ? 'neg' : '', sub: '' }
+    ].map(function (item) {
+      return '<div class="report-kpi"><span>' + U.escapeHtml(item.label) + '</span>' +
+        '<strong class="' + (item.tone || '') + '">' + U.escapeHtml(item.value) + '</strong>' +
+        (item.sub ? '<small>' + U.escapeHtml(item.sub) + '</small>' : '') + '</div>';
+    }).join('');
+
+    const setupRowsHtml = setups.length
+      ? setups.map(function (g) {
+        const label = g.key === '__EMPTY__' ? T('Без сетапа') : g.key;
+        const gPf = g.profitFactor === Infinity ? '∞' : decimal(g.profitFactor, 2);
+        return '<tr><td data-i18n-skip>' + U.escapeHtml(label) + '</td>' +
+          '<td class="num">' + g.count + '</td>' +
+          '<td class="num">' + U.escapeHtml(U.percent(g.winRate, 0)) + '</td>' +
+          '<td class="num">' + (g.rCount ? U.escapeHtml(U.rfmt(g.avgR, { sign: true })) : '—') + '</td>' +
+          '<td class="num ' + toneClass(g.pnl) + '">' + U.escapeHtml(U.money(g.pnl, { sign: true })) + '</td>' +
+          '<td class="num">' + U.escapeHtml(gPf) + '</td></tr>';
+      }).join('')
+      : '<tr><td colspan="6" class="muted">' + U.escapeHtml(T('Нет данных за период')) + '</td></tr>';
+
+    const emotionHtml = emotions.length
+      ? '<div class="report-section"><h4>' + U.escapeHtml(T('Эмоции и психология')) + '</h4>' +
+        '<table class="report-table"><thead><tr><th>' + U.escapeHtml(T('Эмоция')) + '</th><th class="num">' + U.escapeHtml(T('Сделок')) + '</th><th class="num">' + U.escapeHtml(T('Винрейт')) + '</th><th class="num">P&amp;L</th></tr></thead><tbody>' +
+        emotions.map(function (g) {
+          const meta = U.emotionMeta(g.key);
+          return '<tr><td>' + U.escapeHtml(meta.emoji + ' ' + meta.label) + '</td><td class="num">' + g.count + '</td><td class="num">' + U.escapeHtml(U.percent(g.winRate, 0)) + '</td><td class="num ' + toneClass(g.pnl) + '">' + U.escapeHtml(U.money(g.pnl, { sign: true })) + '</td></tr>';
+        }).join('') + '</tbody></table></div>'
+      : '';
+
+    const notesHtml = periodNotes.length
+      ? periodNotes.slice(0, 30).map(function (note) {
+        const mood = U.moodMeta(note.mood);
+        return '<div class="report-note"><div class="report-note-head"><strong>' + U.escapeHtml(U.formatDate(note.date, 'long')) + '</strong><span>' + U.escapeHtml(mood.emoji + ' ' + mood.label) + '</span></div>' +
+          (note.title ? '<div style="font-weight:600;margin-bottom:4px" data-i18n-skip>' + U.escapeHtml(note.title) + '</div>' : '') +
+          '<p data-i18n-skip>' + U.escapeHtml(note.text) + '</p></div>';
+      }).join('')
+      : '<p class="muted small">' + U.escapeHtml(T('Записей дневника за выбранный период нет.')) + '</p>';
+
+    return '<div class="report-sheet">' +
+      '<header class="report-head"><div>' +
+      '<h3>' + U.escapeHtml(T('Разбор периода')) + ' — <span data-i18n-skip>' + U.escapeHtml(accountName) + '</span></h3>' +
+      '<div class="report-meta">' + U.escapeHtml(rangeLabel + ' · ' + modeLabel) + '</div>' +
+      '</div><div class="report-meta">' + U.escapeHtml(U.formatDate(todayInAccount(), 'long')) + '</div></header>' +
+      '<div class="report-kpis">' + kpisHtml + '</div>' +
+      '<div class="report-section"><h4>' + U.escapeHtml(T('Кривая капитала')) + '</h4>' + buildEquitySvg(eqPoints) + '</div>' +
+      '<div class="report-section"><h4>' + U.escapeHtml(T('Эффективность сетапов')) + '</h4>' +
+      '<table class="report-table"><thead><tr><th>' + U.escapeHtml(T('Сетап')) + '</th><th class="num">' + U.escapeHtml(T('Сделок')) + '</th><th class="num">' + U.escapeHtml(T('Винрейт')) + '</th><th class="num">' + U.escapeHtml(T('Средний R')) + '</th><th class="num">P&amp;L</th><th class="num">' + U.escapeHtml(T('Профит-фактор')) + '</th></tr></thead>' +
+      '<tbody>' + setupRowsHtml + '</tbody></table></div>' +
+      emotionHtml +
+      '<div class="report-section"><h4>' + U.escapeHtml(T('Записи журнала')) + '</h4><div class="report-notes">' + notesHtml + '</div></div>' +
+      '</div>';
+  }
+
+  function openPeriodReport() {
+    const body = $('#reportPreviewBody');
+    const sheet = $('#printReport');
+    const html = buildPeriodReportHtml();
+    if (body) body.innerHTML = html;
+    if (sheet) sheet.innerHTML = html;
+    openModal('reportModal', '#printReportBtn');
+  }
+
+  function printPeriodReport() {
+    const sheet = $('#printReport');
+    if (sheet) sheet.innerHTML = buildPeriodReportHtml();
+    document.body.classList.add('printing-report');
+    const cleanup = function () {
+      document.body.classList.remove('printing-report');
+      window.removeEventListener('afterprint', cleanup);
+    };
+    window.addEventListener('afterprint', cleanup);
+    if (typeof window.print === 'function') window.print();
+    setTimeout(cleanup, 1500);
+  }
+
   function buildInsights(m) {
     if (!m.count) {
       return [{ tone: '', icon: '💡', text: T('Пока нет закрытых сделок за выбранный период. Добавьте сделки — и здесь появятся закономерности вашей торговли.') }];
@@ -6646,6 +6787,8 @@
     });
     $('#confirmCsvImport').addEventListener('click', confirmCsvImport);
 
+    if ($('#periodReportBtn')) $('#periodReportBtn').addEventListener('click', openPeriodReport);
+    if ($('#printReportBtn')) $('#printReportBtn').addEventListener('click', printPeriodReport);
     $('#calPrev').addEventListener('click', function () { changeMonth(-1); });
     $('#calNext').addEventListener('click', function () { changeMonth(1); });
     $('#calToday').addEventListener('click', function () {
@@ -7182,6 +7325,7 @@
     redrawDashboardCharts: redrawDashboardCharts,
     redrawAnalyticsCharts: redrawAnalyticsCharts,
     renderAnalytics: renderAnalytics,
+    buildPeriodReportHtml: buildPeriodReportHtml,
     fillTimezoneOptions: fillTimezoneOptions,
     buildPeriodMetrics: buildPeriodMetrics,
     buildEquityPoints: buildEquityPoints,

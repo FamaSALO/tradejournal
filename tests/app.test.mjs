@@ -1911,3 +1911,40 @@ test('FIX-18: saveAccount/saveProfile/saveSettings roll back state on persist fa
   const html = TJ.app.tradeRowHtml(partialTrade);
   assert.match(html, /<\/span> <small class="exit-remain">/);
 });
+
+test('IDEA-02: buildPeriodReportHtml builds printable HTML with KPIs, SVG equity curve, setups, notes, and XSS escaping', function () {
+  const els = {};
+  const { TJ } = loadApp(els);
+  const s = TJ.store;
+  s.renameAccount(s.state.activeAccountId, '<b>Main</b>');
+  s.state.trades = [
+    s.normalizeTrade({
+      id: 'rep-1', date: '2026-04-02', symbol: 'BTCUSD', side: 'long', entry: 100, stop: 95, qty: 10,
+      setup: 'Breakout <script>alert(1)</script>',
+      exits: [{ id: 'e1', qty: 10, price: 115, date: '2026-04-03' }]
+    }),
+    s.normalizeTrade({
+      id: 'rep-2', date: '2026-04-05', symbol: 'ETHUSD', side: 'short', entry: 200, stop: 210, qty: 5,
+      setup: 'Pullback',
+      exits: [{ id: 'e2', qty: 5, price: 210, date: '2026-04-06' }]
+    })
+  ];
+  s.state.notes = [
+    { id: 'n1', date: '2026-04-03', mood: 'good', title: 'Great session', text: 'Followed <img src=x onerror=1> plan', tags: ['discipline'], createdAt: '2026-04-03T18:00:00Z' },
+    { id: 'n2', date: '2026-02-01', mood: 'bad', title: 'Out of range', text: 'Old note', tags: [], createdAt: '2026-02-01T18:00:00Z' }
+  ];
+  TJ.app.state.period = 'custom';
+  TJ.app.state.periodFrom = '2026-04-01';
+  TJ.app.state.periodTo = '2026-04-30';
+  TJ.app.state.dateMode = 'exit';
+
+  const html = TJ.app.buildPeriodReportHtml();
+  assert.match(html, /&lt;b&gt;Main&lt;\/b&gt;/);
+  assert.match(html, /<svg\b[^>]*class="report-equity-svg"/);
+  assert.match(html, /<polyline\b/);
+  assert.match(html, /Breakout &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /Great session/);
+  assert.match(html, /&lt;img src=x onerror=1&gt;/);
+  assert.doesNotMatch(html, /Out of range/);
+});
