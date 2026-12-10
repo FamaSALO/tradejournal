@@ -105,6 +105,13 @@ The screenshots use generated demo data; no real journal is shown.
 | ![Settings](assets/screenshots/settings.png) | ![Trade editor](assets/screenshots/trade-editor.png) |
 | Accounts, risk management, data, and updates | Partial exits, R/RR, screenshots, and notes |
 
+## What's new in 2.6.6
+
+- **Custom period comparison dates** — in **Analytics → Compare with previous period**, switch between **Auto** and **Custom dates** to compare any two date ranges (`Period A` vs `Period B`) directly against each other.
+- **Upscale API balance sync** — connecting, checking, switching, or syncing an Upscale prop account automatically reconciles the TradeJournal account balance with the live API account balance (`accountBalance`).
+- **Period report PDF download & period selector** — **Period report** now lets you choose the report period (All time, 30 days, 90 days, This month, This year, or Custom range) right inside the modal and download a ready multi-page `.pdf` file directly alongside printing.
+- **Theme-styled selects, date pickers & Binance coin list** — replaced native browser popups for the **All time** period dropdown, all date fields across the app, and the trade **Symbol** selector with theme-aware popovers, and expanded the symbol catalog with 140+ popular Binance USDT pairs.
+
 ## What's new in 2.6.5
 
 - **Upscale prop-firm auto-sync (Desktop)** — connect a read-only Upscale API key in **Settings → Upscale integration** to automatically record open trades, partial/full exits, and fees with `externalId` deduplication and exact `i128` `fp9` math; the API key is stored exclusively in the OS credential store (Windows Credential Manager / macOS Keychain) and never enters the journal, backups, or exports.
@@ -158,9 +165,9 @@ The screenshots use generated demo data; no real journal is shown.
 
 The GitHub Release contains:
 
-- `TradeJournal_2.6.5_x64-setup.exe` — an NSIS installer for the current user, without administrator rights.
-- `TradeJournal_2.6.5_x64-setup.exe.sig` — the installer signature for auto-update.
-- `TradeJournal-portable-2.6.5-x64.zip` — a portable version that runs without installation.
+- `TradeJournal_2.6.6_x64-setup.exe` — an NSIS installer for the current user, without administrator rights.
+- `TradeJournal_2.6.6_x64-setup.exe.sig` — the installer signature for auto-update.
+- `TradeJournal-portable-2.6.6-x64.zip` — a portable version that runs without installation.
 - `latest.json` — the update manifest read by the Windows app.
 - `SHA256SUMS.txt` — file checksums.
 
@@ -253,7 +260,7 @@ The finished installer and executable appear here:
 
 ```text
 src-tauri\target\release\TradeJournal.exe
-src-tauri\target\release\bundle\nsis\TradeJournal_2.6.5_x64-setup.exe
+src-tauri\target\release\bundle\nsis\TradeJournal_2.6.6_x64-setup.exe
 ```
 
 The portable build is produced by packing `TradeJournal.exe` into a ZIP. This is what the CI build in `.github/workflows/tauri.yml` does.
@@ -279,25 +286,25 @@ If MSVC Build Tools are not installed locally, use the ready CI build: push chan
 A release is published automatically from a tag:
 
 ```powershell
-git tag v2.6.5
-git push origin v2.6.5
+git tag v2.6.6
+git push origin v2.6.6
 ```
 
-The tag must match the version in `package.json`: version `2.6.5` requires tag `v2.6.5`. If they differ, the workflow fails. A tag build runs the **Build Tauri app** workflow, builds the installer and all artifacts, and then creates a draft GitHub Release with the installer, `.sig` signature, portable ZIP, `latest.json`, and `SHA256SUMS.txt`. A regular push to `main` builds artifacts but does not create a draft. If a draft or published release already exists for the tag, the workflow does not overwrite it and fails.
+The tag must match the version in `package.json`: version `2.6.6` requires tag `v2.6.6`. If they differ, the workflow fails. A tag build runs the **Build Tauri app** workflow, builds the installer and all artifacts, and then creates a draft GitHub Release with the installer, `.sig` signature, portable ZIP, `latest.json`, and `SHA256SUMS.txt`. A regular push to `main` builds artifacts but does not create a draft. If a draft or published release already exists for the tag, the workflow does not overwrite it and fails.
 
-Until the draft is published with **Publish**, the links in `latest.json` are not visible to users and auto-update to 2.6.5 is unaffected. After checking the files on Windows, publish the draft on the release page; users will receive the notification and can download and install the update. To roll back after publication, delete the release or publish a fixed version.
+Until the draft is published with **Publish**, the links in `latest.json` are not visible to users and auto-update to 2.6.6 is unaffected. After checking the files on Windows, publish the draft on the release page (always write release notes in English first, followed by Russian); users will receive the notification and can download and install the update. To roll back after publication, delete the release or publish a fixed version.
 
 Before publishing, follow the [manual release checklist](docs/RELEASE-CHECKLIST.md) (in Russian).
 
 ## macOS app
 
-Version 2.6.5 is built as a universal app for Apple Silicon (arm64) and Intel (x86_64). The minimum system version is macOS 10.15 Catalina.
+Version 2.6.6 is built as a universal app for Apple Silicon (arm64) and Intel (x86_64). The minimum system version is macOS 10.15 Catalina.
 
 ### Installation
 
 The `TradeJournal-macos-<sha>` CI artifact contains:
 
-- `TradeJournal_2.6.5_universal.dmg` — the app image;
+- `TradeJournal_2.6.6_universal.dmg` — the app image;
 - `SHA256SUMS.txt` — the DMG checksum.
 
 1. Open the DMG and drag `TradeJournal.app` into the **Applications** folder.
@@ -327,7 +334,7 @@ The path and the **Open data folder**, **Create backup**, and **Restore** button
 
 ### Updates
 
-On macOS, TradeJournal checks GitHub Releases automatically on launch (and on demand in **Settings → App and local files**) and shows an update banner when a newer version is published. Clicking install opens the GitHub Release page so you can download the new `TradeJournal_2.6.5_universal.dmg`, replace the app in **Applications**, and confirm launch in **Privacy & Security** if needed. The journal and settings are preserved.
+On macOS, TradeJournal checks GitHub Releases automatically on launch (and on demand in **Settings → App and local files**) and shows an update banner when a newer version is published. Clicking install opens the GitHub Release page so you can download the new `TradeJournal_2.6.6_universal.dmg`, replace the app in **Applications**, and confirm launch in **Privacy & Security** if needed. The journal and settings are preserved.
 
 ### Building the universal DMG
 
@@ -337,7 +344,7 @@ The build runs in the **Build macOS app** GitHub Actions workflow (`.github/work
 gh workflow run macos.yml --ref main
 ```
 
-When it finishes, download the `TradeJournal-macos-<sha>` artifact — it contains `TradeJournal_2.6.5_universal.dmg` and `SHA256SUMS.txt`.
+When it finishes, download the `TradeJournal-macos-<sha>` artifact — it contains `TradeJournal_2.6.6_universal.dmg` and `SHA256SUMS.txt`.
 
 Locally on a Mac:
 

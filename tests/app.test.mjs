@@ -2122,3 +2122,60 @@ test('IDEA-08: encrypted JSON and ZIP exports decrypt and trigger import confirm
   assert.match(confirmText, /сделок 1/);
   TJ.app.resolveConfirm(false);
 });
+
+test('TJ.symbols provides Binance pairs and deduplicates user history', function () {
+  const { TJ } = loadApp();
+  assert.ok(TJ.symbols.BINANCE_PAIRS.length >= 100);
+  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('BTCUSDT'));
+  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('SOLUSDT'));
+  assert.ok(TJ.symbols.BINANCE_PAIRS.includes('PEPEUSDT'));
+
+  const catalog = TJ.symbols.getCatalog(['mycoinusdt', 'BTCUSDT']);
+  assert.equal(catalog[0].symbol, 'MYCOINUSDT');
+  assert.equal(catalog[0].group, 'history');
+  assert.equal(catalog[1].symbol, 'BTCUSDT');
+  assert.equal(catalog[1].group, 'history');
+  const btcEntries = catalog.filter(function (item) { return item.symbol === 'BTCUSDT'; });
+  assert.equal(btcEntries.length, 1);
+});
+
+test('custom period comparison compares two arbitrary date ranges', function () {
+  const { TJ } = loadApp();
+  const s = TJ.store;
+  s.state.trades = [
+    s.normalizeTrade({ id: 'c1', date: '2026-01-10', symbol: 'BTCUSDT', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 140, date: '2026-01-10' }] }),
+    s.normalizeTrade({ id: 'c2', date: '2026-03-15', symbol: 'ETHUSDT', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 90, date: '2026-03-15' }] })
+  ];
+  TJ.app.state.compareMode = 'custom';
+  TJ.app.state.compareAFrom = '2026-03-01';
+  TJ.app.state.compareATo = '2026-03-31';
+  TJ.app.state.compareBFrom = '2026-01-01';
+  TJ.app.state.compareBTo = '2026-01-31';
+
+  const cmp = TJ.app.buildPeriodComparison();
+  assert.ok(cmp);
+  assert.equal(cmp.isCustom, true);
+  assert.equal(cmp.currentRange.from, '2026-03-01');
+  assert.equal(cmp.prevRange.from, '2026-01-01');
+  assert.equal(cmp.current.net, -10);
+  assert.equal(cmp.prev.net, 40);
+  assert.equal(cmp.deltas.net, -50);
+});
+
+test('buildPeriodReportData respects reportPeriod and custom report dates', function () {
+  const { TJ } = loadApp();
+  const s = TJ.store;
+  s.state.trades = [
+    s.normalizeTrade({ id: 'r1', date: '2026-01-05', symbol: 'BTCUSDT', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 120, date: '2026-01-05' }] }),
+    s.normalizeTrade({ id: 'r2', date: '2026-02-05', symbol: 'ETHUSDT', side: 'long', entry: 100, qty: 1, exits: [{ qty: 1, price: 150, date: '2026-02-05' }] })
+  ];
+  TJ.app.state.period = 'all';
+  TJ.app.state.reportPeriod = 'custom';
+  TJ.app.state.reportFrom = '2026-02-01';
+  TJ.app.state.reportTo = '2026-02-28';
+
+  const report = TJ.app.buildPeriodReportData();
+  assert.equal(report.range.from, '2026-02-01');
+  assert.equal(report.range.to, '2026-02-28');
+  assert.equal(report.kpis[0].value.includes('50'), true);
+});

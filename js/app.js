@@ -4,7 +4,7 @@
   const U = NS.utils;
   const store = NS.store;
   const desktop = window.tradeJournalDesktop || null;
-  const APP_VERSION = '2.6.5';
+  const APP_VERSION = '2.6.6';
   const DRAFT_PREFIX = 'tradejournal.draft.v1.';
   const META_KEY = store.META_KEY;
   // Drafts live in localStorage even on desktop, so a full screenshot data URL
@@ -49,6 +49,14 @@
     periodFrom: '',
     periodTo: '',
     comparePeriods: false,
+    compareMode: 'auto',
+    compareAFrom: '',
+    compareATo: '',
+    compareBFrom: '',
+    compareBTo: '',
+    reportPeriod: '',
+    reportFrom: '',
+    reportTo: '',
     riskBase: 'current',
     filters: { search: '', side: 'all', result: 'all', setup: 'all' },
     journalFilters: { search: '', mood: 'all', tag: 'all' },
@@ -165,6 +173,10 @@
     buildEmotionSelect();
     refreshDatalists();
     bindEvents();
+    if (NS.ui) {
+      NS.ui.refresh(document);
+      if ($('#tradeSymbol')) NS.ui.enhanceSymbolInput($('#tradeSymbol'), getSymbolCatalog);
+    }
     initDesktopUi();
     if (NS.pwa && typeof NS.pwa.init === 'function') {
       NS.pwa.init({ onUpdate: showPwaUpdateBanner });
@@ -387,6 +399,7 @@
 
   function navigate(view, options) {
     options = options || {};
+    if (NS.ui) NS.ui.closeAll();
     if (!Object.prototype.hasOwnProperty.call(VIEW_META, view)) view = 'dashboard';
     state.view = view;
 
@@ -607,6 +620,19 @@
   let datalistsCacheKey = '';
   let datalistsTradesRef = null;
 
+  function getSymbolCatalog() {
+    const trades = store.state.trades || [];
+    const userSymbols = trades.map(function (t) { return t.symbol; }).filter(Boolean);
+    if (NS.symbols && typeof NS.symbols.getCatalog === 'function') {
+      return NS.symbols.getCatalog(userSymbols);
+    }
+    return Array.from(new Set(
+      ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols)
+    )).sort().map(function (sym) {
+      return { symbol: sym, group: 'classic' };
+    });
+  }
+
   function refreshDatalists() {
     const trades = store.state.trades;
     const rev = store.cacheVersion ? store.cacheVersion() : 0;
@@ -616,11 +642,10 @@
     datalistsCacheKey = key;
     datalistsTradesRef = trades;
 
-    const symbols = Array.from(new Set(
-      ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY']
-        .concat(trades.map(function (t) { return t.symbol; }))
-        .filter(Boolean)
-    )).sort();
+    const userSymbols = trades.map(function (t) { return t.symbol; }).filter(Boolean);
+    const symbols = (NS.symbols && typeof NS.symbols.allSymbols === 'function')
+      ? NS.symbols.allSymbols(userSymbols)
+      : Array.from(new Set(['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSD', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols))).sort();
 
     const setups = Array.from(new Set(
       NS.SETUPS.map(T).concat(trades.map(function (t) { return t.setup; }))
@@ -631,6 +656,9 @@
     if (symbolList) symbolList.innerHTML = symbols.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
     const setupList = $('#setupList');
     if (setupList) setupList.innerHTML = setups.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
+    if ($('#tradeSymbol') && $('#tradeSymbol')._tjCombo) {
+      $('#tradeSymbol')._tjCombo.refresh();
+    }
   }
 
   function splitTags(value) {
@@ -649,21 +677,25 @@
      Periods
      ============================================================ */
 
-  function currentRange() {
+  function resolveRangeFor(periodKey, fromVal, toVal) {
     const today = todayInAccount();
-    switch (state.period) {
+    switch (periodKey) {
       case '30': return { from: U.addDaysISO(today, -29), to: today };
       case '90': return { from: U.addDaysISO(today, -89), to: today };
       case 'month': return { from: today.slice(0, 8) + '01', to: today };
       case 'year': return { from: today.slice(0, 4) + '-01-01', to: today };
       case 'custom': {
-        let from = U.validDateISO(state.periodFrom);
-        let to = U.validDateISO(state.periodTo);
+        let from = U.validDateISO(fromVal);
+        let to = U.validDateISO(toVal);
         if (from && to && from > to) { const tmp = from; from = to; to = tmp; }
         return { from: from || null, to: to || null };
       }
       default: return { from: null, to: null };
     }
+  }
+
+  function currentRange() {
+    return resolveRangeFor(state.period, state.periodFrom, state.periodTo);
   }
 
   function dateInRange(dateStr, range) {
@@ -783,6 +815,11 @@
     $$('#dateModeSegmented [data-date-mode]').forEach(function (btn) {
       btn.classList.toggle('active', btn.dataset.dateMode === state.dateMode);
     });
+    if (NS.ui) {
+      if (sel) NS.ui.syncSelect(sel);
+      if (fromEl) NS.ui.syncDate(fromEl);
+      if (toEl) NS.ui.syncDate(toEl);
+    }
   }
 
   /* ============================================================
@@ -2008,7 +2045,28 @@
     return { range: range, filtered: filtered, base: base, m: store.metrics(filtered, base) };
   }
 
-  function resolveComparisonRanges(currentData) {
+  function normalizeCustomRangePair(fromVal, toVal) {
+    let from = U.validDateISO(fromVal);
+    let to = U.validDateISO(toVal);
+    if (from && to && from > to) {
+      const tmp = from;
+      from = to;
+      to = tmp;
+    }
+    return { from: from || null, to: to || null };
+  }
+
+  function resolveComparisonRanges(currentData, options) {
+    options = options || {};
+    const mode = options.mode || state.compareMode || 'auto';
+    if (mode === 'custom') {
+      return {
+        currentRange: normalizeCustomRangePair(state.compareAFrom, state.compareATo),
+        prevRange: normalizeCustomRangePair(state.compareBFrom, state.compareBTo),
+        splitAll: false,
+        isCustom: true
+      };
+    }
     const range = currentData.range || { from: null, to: null };
     const today = todayInAccount();
     if (state.period === 'month' && range.from) {
@@ -2020,7 +2078,8 @@
       return {
         currentRange: { from: range.from, to: range.to || today },
         prevRange: { from: py + '-' + pad2(pm) + '-01', to: py + '-' + pad2(pm) + '-' + pad2(lastDay) },
-        splitAll: false
+        splitAll: false,
+        isCustom: false
       };
     }
     if (state.period === 'year' && range.from) {
@@ -2028,7 +2087,8 @@
       return {
         currentRange: { from: range.from, to: range.to || today },
         prevRange: { from: py + '-01-01', to: py + '-12-31' },
-        splitAll: false
+        splitAll: false,
+        isCustom: false
       };
     }
     if (range.from) {
@@ -2039,7 +2099,8 @@
       return {
         currentRange: { from: range.from, to: end },
         prevRange: { from: prevFrom, to: prevTo },
-        splitAll: false
+        splitAll: false,
+        isCustom: false
       };
     }
     // For 'all': split active trading history into second half vs first half.
@@ -2064,7 +2125,8 @@
     return {
       currentRange: { from: curFrom, to: maxD },
       prevRange: { from: minD, to: prevTo },
-      splitAll: true
+      splitAll: true,
+      isCustom: false
     };
   }
 
@@ -2072,7 +2134,9 @@
     const baseData = currentData || buildPeriodMetrics();
     const ranges = resolveComparisonRanges(baseData);
     if (!ranges) return null;
-    const curRes = ranges.splitAll ? computeRangeMetrics(baseData.closedAll, ranges.currentRange) : { range: ranges.currentRange, m: baseData.m };
+    const curRes = (ranges.splitAll || ranges.isCustom)
+      ? computeRangeMetrics(baseData.closedAll, ranges.currentRange)
+      : { range: ranges.currentRange, m: baseData.m };
     const prevRes = computeRangeMetrics(baseData.closedAll, ranges.prevRange);
     const cm = curRes.m;
     const pm = prevRes.m;
@@ -2098,6 +2162,7 @@
       currentRange: ranges.currentRange,
       prevRange: ranges.prevRange,
       splitAll: ranges.splitAll,
+      isCustom: Boolean(ranges.isCustom),
       current: cm,
       prev: pm,
       deltas: {
@@ -2112,6 +2177,29 @@
     };
   }
 
+  function prefillCustomComparisonDates(baseData) {
+    if (state.compareAFrom || state.compareATo || state.compareBFrom || state.compareBTo) return;
+    const autoRanges = resolveComparisonRanges(baseData || buildPeriodMetrics(), { mode: 'auto' });
+    if (autoRanges && autoRanges.currentRange && autoRanges.prevRange) {
+      state.compareAFrom = autoRanges.currentRange.from || '';
+      state.compareATo = autoRanges.currentRange.to || '';
+      state.compareBFrom = autoRanges.prevRange.from || '';
+      state.compareBTo = autoRanges.prevRange.to || '';
+      return;
+    }
+    const today = todayInAccount();
+    const curStart = today.slice(0, 8) + '01';
+    const y = Number(today.slice(0, 4));
+    const mo = Number(today.slice(5, 7));
+    const py = mo === 1 ? y - 1 : y;
+    const pm = mo === 1 ? 12 : mo - 1;
+    const lastDay = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+    state.compareAFrom = curStart;
+    state.compareATo = today;
+    state.compareBFrom = py + '-' + pad2(pm) + '-01';
+    state.compareBTo = py + '-' + pad2(pm) + '-' + pad2(lastDay);
+  }
+
   function renderPeriodComparison(currentData) {
     const toggle = $('#comparePeriodToggle');
     if (toggle) toggle.checked = Boolean(state.comparePeriods);
@@ -2123,12 +2211,72 @@
       return;
     }
     card.hidden = false;
-    const cmp = buildPeriodComparison(currentData);
+    const baseData = currentData || buildPeriodMetrics();
+    const isCustom = state.compareMode === 'custom';
+    const cmp = buildPeriodComparison(baseData);
+
+    const modeTabsHtml =
+      '<div class="segmented compare-mode" role="group" aria-label="' + U.escapeHtml(T('Режим сравнения')) + '">' +
+        '<button type="button" data-compare-mode="auto" class="' + (!isCustom ? 'active' : '') + '">' + U.escapeHtml(T('Авто')) + '</button>' +
+        '<button type="button" data-compare-mode="custom" class="' + (isCustom ? 'active' : '') + '">' + U.escapeHtml(T('Свои даты')) + '</button>' +
+      '</div>';
+
+    const customPickerHtml = isCustom
+      ? '<div class="compare-custom-ranges">' +
+          '<div class="compare-range-group">' +
+            '<span class="compare-range-label">' + U.escapeHtml(T('Период A')) + '</span>' +
+            '<input type="date" id="compareAFrom" value="' + U.escapeHtml(state.compareAFrom || '') + '" aria-label="' + U.escapeHtml(T('Период A: дата начала')) + '">' +
+            '<span class="compare-range-sep" aria-hidden="true">—</span>' +
+            '<input type="date" id="compareATo" value="' + U.escapeHtml(state.compareATo || '') + '" aria-label="' + U.escapeHtml(T('Период A: дата окончания')) + '">' +
+          '</div>' +
+          '<div class="compare-range-group">' +
+            '<span class="compare-range-label">' + U.escapeHtml(T('Период B')) + '</span>' +
+            '<input type="date" id="compareBFrom" value="' + U.escapeHtml(state.compareBFrom || '') + '" aria-label="' + U.escapeHtml(T('Период B: дата начала')) + '">' +
+            '<span class="compare-range-sep" aria-hidden="true">—</span>' +
+            '<input type="date" id="compareBTo" value="' + U.escapeHtml(state.compareBTo || '') + '" aria-label="' + U.escapeHtml(T('Период B: дата окончания')) + '">' +
+          '</div>' +
+        '</div>'
+      : '';
+
+    const bindCompareEvents = function () {
+      if (typeof card.querySelectorAll === 'function') {
+        $$('[data-compare-mode]', card).forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            const nextMode = btn.dataset.compareMode === 'custom' ? 'custom' : 'auto';
+            if (nextMode === 'custom') prefillCustomComparisonDates(baseData);
+            state.compareMode = nextMode;
+            renderPeriodComparison();
+          });
+        });
+      }
+      if (typeof card.querySelector === 'function') {
+        [
+          ['#compareAFrom', 'compareAFrom'],
+          ['#compareATo', 'compareATo'],
+          ['#compareBFrom', 'compareBFrom'],
+          ['#compareBTo', 'compareBTo']
+        ].forEach(function (pair) {
+          const el = $(pair[0], card);
+          if (!el) return;
+          el.addEventListener('change', function () {
+            state[pair[1]] = el.value || '';
+            renderPeriodComparison();
+          });
+        });
+      }
+      if (NS.ui) NS.ui.refresh(card);
+    };
+
     if (!cmp) {
-      card.innerHTML = '<div class="compare-head"><h3>' + U.escapeHtml(T('Сравнение с прошлым периодом')) + '</h3></div>' +
+      card.innerHTML =
+        '<div class="compare-head"><h3>' + U.escapeHtml(T('Сравнение с прошлым периодом')) + '</h3>' +
+        '<div class="compare-head-right">' + modeTabsHtml + '</div></div>' +
+        customPickerHtml +
         '<p class="muted small">' + U.escapeHtml(T('Недостаточно истории для сравнения двух периодов.')) + '</p>';
+      bindCompareEvents();
       return;
     }
+
     const cm = cmp.current;
     const pm = cmp.prev;
     const d = cmp.deltas;
@@ -2177,26 +2325,35 @@
         '<td class="num ' + (item.deltaWr > 0.05 ? 'pos' : (item.deltaWr < -0.05 ? 'neg' : '')) + '">' + U.escapeHtml(fmtDeltaPp(item.deltaWr)) + '</td></tr>';
     }).join('');
 
-    const titleText = cmp.splitAll
-      ? T('Сравнение: вторая половина vs первая половина')
-      : T('Сравнение с прошлым периодом');
+    const titleText = cmp.isCustom
+      ? T('Сравнение периодов')
+      : (cmp.splitAll ? T('Сравнение: вторая половина vs первая половина') : T('Сравнение с прошлым периодом'));
+    const colCur = cmp.isCustom ? T('Период A') : T('Текущий');
+    const colPrev = cmp.isCustom ? T('Период B') : T('Прошлый');
+    const prevPrefix = cmp.isCustom ? T('Период B') : T('было');
+
     card.innerHTML =
       '<div class="compare-head"><h3>' + U.escapeHtml(titleText) + '</h3>' +
-      '<span class="compare-ranges">' + U.escapeHtml(formatRangeLabel(cmp.currentRange) + ' vs ' + formatRangeLabel(cmp.prevRange)) + '</span></div>' +
+      '<div class="compare-head-right">' +
+        '<span class="compare-ranges">' + U.escapeHtml(formatRangeLabel(cmp.currentRange) + ' vs ' + formatRangeLabel(cmp.prevRange)) + '</span>' +
+        modeTabsHtml +
+      '</div></div>' +
+      customPickerHtml +
       '<div class="compare-grid">' + tiles.map(function (tile) {
         return '<div class="compare-tile"><span>' + U.escapeHtml(tile.label) + '</span>' +
           '<strong>' + U.escapeHtml(tile.val) + '</strong>' +
-          '<div class="compare-tile-meta"><span>' + U.escapeHtml(T('было') + ': ' + tile.prev) + '</span>' +
+          '<div class="compare-tile-meta"><span>' + U.escapeHtml(prevPrefix + ': ' + tile.prev) + '</span>' +
           '<span class="compare-delta ' + tile.tone + '">' + U.escapeHtml(tile.delta) + '</span></div></div>';
       }).join('') + '</div>' +
       (setupRows
         ? '<div class="table-wrap"><table class="data-table compact-table"><thead><tr>' +
           '<th>' + U.escapeHtml(T('Сетап')) + '</th>' +
-          '<th class="num">' + U.escapeHtml(T('Текущий')) + '</th>' +
-          '<th class="num">' + U.escapeHtml(T('Прошлый')) + '</th>' +
+          '<th class="num">' + U.escapeHtml(colCur) + '</th>' +
+          '<th class="num">' + U.escapeHtml(colPrev) + '</th>' +
           '<th class="num">Δ P&amp;L</th>' +
           '<th class="num">Δ WR</th></tr></thead><tbody>' + setupRows + '</tbody></table></div>'
         : '');
+    bindCompareEvents();
   }
 
   function formatRangeLabel(range) {
@@ -2237,8 +2394,25 @@
       '</svg>';
   }
 
-  function buildPeriodReportHtml() {
-    const data = buildPeriodMetrics();
+  function activeReportRange(rangeOverride) {
+    if (rangeOverride) return rangeOverride;
+    if (state.reportPeriod) {
+      return resolveRangeFor(state.reportPeriod, state.reportFrom, state.reportTo);
+    }
+    return currentRange();
+  }
+
+  function buildPeriodReportData(rangeOverride) {
+    const range = activeReportRange(rangeOverride);
+    const closedAll = store.sortTrades((store.state.trades || []).filter(store.hasRealized), 'asc');
+    const res = computeRangeMetrics(closedAll, range);
+    const data = {
+      range: res.range,
+      closedAll: closedAll,
+      filtered: res.filtered,
+      base: res.base,
+      m: res.m
+    };
     const m = data.m;
     const account = store.activeAccount();
     const accountName = account ? account.name : T('Основной счёт');
@@ -2257,7 +2431,7 @@
       .slice()
       .sort(function (a, b) { return String(b.date).localeCompare(String(a.date)); });
 
-    const kpisHtml = [
+    const kpis = [
       { label: T('Чистый P&L'), value: m.count ? U.money(m.net, { sign: true }) : '—', tone: toneClass(m.net), sub: m.count ? 'ROI ' + (roi > 0 ? '+' : '') + U.percent(roi, 1) : '' },
       { label: T('Винрейт'), value: m.count ? U.percent(m.winRate, 0) : '—', tone: '', sub: m.count ? m.wins + 'W · ' + m.losses + 'L · ' + m.be + 'BE' : '' },
       { label: T('Средний R'), value: m.rCount ? U.rfmt(m.avgR, { sign: true }) : '—', tone: m.rCount ? toneClass(m.avgR) : '', sub: m.rCount ? T('Итого {total}').replace('{total}', U.rfmt(m.totalR, { sign: true })) : '' },
@@ -2266,14 +2440,70 @@
       { label: T('Мат. ожидание'), value: m.count ? U.money(m.expectancy, { sign: true }) : '—', tone: toneClass(m.expectancy), sub: T('На сделку') },
       { label: T('Средняя дисциплина'), value: m.avgDiscipline > 0 ? decimal(m.avgDiscipline, 1) + ' / 5' : '—', tone: '', sub: '' },
       { label: T('Комиссии'), value: U.money(-m.fees), tone: m.fees > 0 ? 'neg' : '', sub: '' }
-    ].map(function (item) {
+    ];
+
+    const setupRows = setups.map(function (g) {
+      const label = g.key === '__EMPTY__' ? T('Без сетапа') : g.key;
+      const gPf = g.profitFactor === Infinity ? '∞' : decimal(g.profitFactor, 2);
+      return [
+        { text: label, tone: '', bold: true },
+        { text: String(g.count), tone: '' },
+        { text: U.percent(g.winRate, 0), tone: '' },
+        { text: g.rCount ? U.rfmt(g.avgR, { sign: true }) : '—', tone: '' },
+        { text: U.money(g.pnl, { sign: true }), tone: toneClass(g.pnl), bold: true },
+        { text: gPf, tone: '' }
+      ];
+    });
+
+    const emotionRows = emotions.map(function (g) {
+      const meta = U.emotionMeta(g.key);
+      return [
+        { text: meta.emoji + ' ' + meta.label, tone: '' },
+        { text: String(g.count), tone: '' },
+        { text: U.percent(g.winRate, 0), tone: '' },
+        { text: U.money(g.pnl, { sign: true }), tone: toneClass(g.pnl), bold: true }
+      ];
+    });
+
+    const notes = periodNotes.slice(0, 30).map(function (note) {
+      const mood = U.moodMeta(note.mood);
+      return {
+        dateLabel: U.formatDate(note.date, 'long'),
+        moodLabel: mood.emoji + ' ' + mood.label,
+        title: note.title || '',
+        text: note.text || ''
+      };
+    });
+
+    return {
+      title: T('Разбор периода'),
+      accountName: accountName,
+      range: data.range,
+      rangeLabel: rangeLabel,
+      modeLabel: modeLabel,
+      metaLabel: rangeLabel + ' · ' + modeLabel,
+      generatedLabel: U.formatDate(todayInAccount(), 'long'),
+      kpis: kpis,
+      eqPoints: eqPoints,
+      setups: setups,
+      emotions: emotions,
+      periodNotes: periodNotes,
+      setupRows: setupRows,
+      emotionRows: emotionRows,
+      notes: notes
+    };
+  }
+
+  function buildPeriodReportHtml(rangeOverride) {
+    const report = buildPeriodReportData(rangeOverride);
+    const kpisHtml = report.kpis.map(function (item) {
       return '<div class="report-kpi"><span>' + U.escapeHtml(item.label) + '</span>' +
         '<strong class="' + (item.tone || '') + '">' + U.escapeHtml(item.value) + '</strong>' +
         (item.sub ? '<small>' + U.escapeHtml(item.sub) + '</small>' : '') + '</div>';
     }).join('');
 
-    const setupRowsHtml = setups.length
-      ? setups.map(function (g) {
+    const setupRowsHtml = report.setups.length
+      ? report.setups.map(function (g) {
         const label = g.key === '__EMPTY__' ? T('Без сетапа') : g.key;
         const gPf = g.profitFactor === Infinity ? '∞' : decimal(g.profitFactor, 2);
         return '<tr><td data-i18n-skip>' + U.escapeHtml(label) + '</td>' +
@@ -2285,17 +2515,17 @@
       }).join('')
       : '<tr><td colspan="6" class="muted">' + U.escapeHtml(T('Нет данных за период')) + '</td></tr>';
 
-    const emotionHtml = emotions.length
+    const emotionHtml = report.emotions.length
       ? '<div class="report-section"><h4>' + U.escapeHtml(T('Эмоции и психология')) + '</h4>' +
         '<table class="report-table"><thead><tr><th>' + U.escapeHtml(T('Эмоция')) + '</th><th class="num">' + U.escapeHtml(T('Сделок')) + '</th><th class="num">' + U.escapeHtml(T('Винрейт')) + '</th><th class="num">P&amp;L</th></tr></thead><tbody>' +
-        emotions.map(function (g) {
+        report.emotions.map(function (g) {
           const meta = U.emotionMeta(g.key);
           return '<tr><td>' + U.escapeHtml(meta.emoji + ' ' + meta.label) + '</td><td class="num">' + g.count + '</td><td class="num">' + U.escapeHtml(U.percent(g.winRate, 0)) + '</td><td class="num ' + toneClass(g.pnl) + '">' + U.escapeHtml(U.money(g.pnl, { sign: true })) + '</td></tr>';
         }).join('') + '</tbody></table></div>'
       : '';
 
-    const notesHtml = periodNotes.length
-      ? periodNotes.slice(0, 30).map(function (note) {
+    const notesHtml = report.periodNotes.length
+      ? report.periodNotes.slice(0, 30).map(function (note) {
         const mood = U.moodMeta(note.mood);
         return '<div class="report-note"><div class="report-note-head"><strong>' + U.escapeHtml(U.formatDate(note.date, 'long')) + '</strong><span>' + U.escapeHtml(mood.emoji + ' ' + mood.label) + '</span></div>' +
           (note.title ? '<div style="font-weight:600;margin-bottom:4px" data-i18n-skip>' + U.escapeHtml(note.title) + '</div>' : '') +
@@ -2305,11 +2535,11 @@
 
     return '<div class="report-sheet">' +
       '<header class="report-head"><div>' +
-      '<h3>' + U.escapeHtml(T('Разбор периода')) + ' — <span data-i18n-skip>' + U.escapeHtml(accountName) + '</span></h3>' +
-      '<div class="report-meta">' + U.escapeHtml(rangeLabel + ' · ' + modeLabel) + '</div>' +
-      '</div><div class="report-meta">' + U.escapeHtml(U.formatDate(todayInAccount(), 'long')) + '</div></header>' +
+      '<h3>' + U.escapeHtml(report.title) + ' — <span data-i18n-skip>' + U.escapeHtml(report.accountName) + '</span></h3>' +
+      '<div class="report-meta">' + U.escapeHtml(report.metaLabel) + '</div>' +
+      '</div><div class="report-meta">' + U.escapeHtml(report.generatedLabel) + '</div></header>' +
       '<div class="report-kpis">' + kpisHtml + '</div>' +
-      '<div class="report-section"><h4>' + U.escapeHtml(T('Кривая капитала')) + '</h4>' + buildEquitySvg(eqPoints) + '</div>' +
+      '<div class="report-section"><h4>' + U.escapeHtml(T('Кривая капитала')) + '</h4>' + buildEquitySvg(report.eqPoints) + '</div>' +
       '<div class="report-section"><h4>' + U.escapeHtml(T('Эффективность сетапов')) + '</h4>' +
       '<table class="report-table"><thead><tr><th>' + U.escapeHtml(T('Сетап')) + '</th><th class="num">' + U.escapeHtml(T('Сделок')) + '</th><th class="num">' + U.escapeHtml(T('Винрейт')) + '</th><th class="num">' + U.escapeHtml(T('Средний R')) + '</th><th class="num">P&amp;L</th><th class="num">' + U.escapeHtml(T('Профит-фактор')) + '</th></tr></thead>' +
       '<tbody>' + setupRowsHtml + '</tbody></table></div>' +
@@ -2318,13 +2548,39 @@
       '</div>';
   }
 
-  function openPeriodReport() {
+  function renderReportControls() {
+    const sel = $('#reportPeriodSelect');
+    const customBox = $('#reportCustomRange');
+    const fromEl = $('#reportPeriodFrom');
+    const toEl = $('#reportPeriodTo');
+    if (sel && sel.value !== state.reportPeriod) sel.value = state.reportPeriod;
+    if (customBox) customBox.hidden = state.reportPeriod !== 'custom';
+    if (fromEl && fromEl.value !== (state.reportFrom || '')) fromEl.value = state.reportFrom || '';
+    if (toEl && toEl.value !== (state.reportTo || '')) toEl.value = state.reportTo || '';
+    if (NS.ui) {
+      if (sel) NS.ui.syncSelect(sel);
+      if (fromEl) NS.ui.syncDate(fromEl);
+      if (toEl) NS.ui.syncDate(toEl);
+    }
+  }
+
+  function refreshPeriodReportPreview() {
+    renderReportControls();
     const body = $('#reportPreviewBody');
     const sheet = $('#printReport');
     const html = buildPeriodReportHtml();
     if (body) body.innerHTML = html;
     if (sheet) sheet.innerHTML = html;
-    openModal('reportModal', '#printReportBtn');
+  }
+
+  function openPeriodReport() {
+    state.reportPeriod = state.period || 'all';
+    state.reportFrom = state.periodFrom || '';
+    state.reportTo = state.periodTo || '';
+    refreshPeriodReportPreview();
+    const modal = $('#reportModal');
+    if (modal && NS.ui) NS.ui.refresh(modal);
+    openModal('reportModal', '#downloadReportPdfBtn');
   }
 
   function printPeriodReport() {
@@ -2338,6 +2594,31 @@
     window.addEventListener('afterprint', cleanup);
     if (typeof window.print === 'function') window.print();
     setTimeout(cleanup, 1500);
+  }
+
+  async function downloadPeriodReportPdf() {
+    if (!NS.pdf || typeof NS.pdf.generatePeriodReportPdf !== 'function') {
+      toast('Генератор PDF недоступен.', 'error');
+      return;
+    }
+    const btn = $('#downloadReportPdfBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const report = buildPeriodReportData();
+      const pdfBytes = NS.pdf.generatePeriodReportPdf(report);
+      const r = report.range || {};
+      const suffix = (r.from || r.to)
+        ? ((r.from || 'start') + '_' + (r.to || todayInAccount()))
+        : todayInAccount();
+      const res = await U.downloadBytes('tradejournal-report-' + suffix + '.pdf', pdfBytes, 'application/pdf');
+      if (res && !res.canceled && res.ok) {
+        toast('PDF-отчёт скачан');
+      }
+    } catch (err) {
+      toast(T('Не удалось создать PDF-отчёт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function buildInsights(m) {
@@ -3541,6 +3822,18 @@
     }
   }
 
+  function reconcileUpscaleBalanceFromList(tjAccountId, accounts, upscaleAccountId) {
+    if (!NS.upscale || typeof NS.upscale.syncAccountBalance !== 'function') return { changed: false };
+    const list = Array.isArray(accounts) ? accounts : [];
+    const matched = list.find(function (a) {
+      return a && String(a.accountId || '') === String(upscaleAccountId || '');
+    });
+    if (!matched) return { changed: false };
+    const target = store.accountById(tjAccountId);
+    if (!target) return { changed: false };
+    return NS.upscale.syncAccountBalance(target, matched, store);
+  }
+
   async function checkUpscaleAccounts(showToast) {
     if (!desktop || typeof desktop.upscaleRequest !== 'function') return false;
     const tjAccountId = store.state.activeAccountId;
@@ -3555,15 +3848,23 @@
         return true;
       }
       const cfg = getActiveUpscaleConfig();
+      let selectedId = cfg.accountId;
       const stillValid = accounts.some(function (a) { return a && a.accountId === cfg.accountId; });
+      let cfgChanged = false;
       if (!stillValid) {
         const preferred = accounts.find(function (a) { return a && a.status === 'active' && a.apiTrading !== false; })
           || accounts.find(function (a) { return a && a.apiTrading !== false; })
           || accounts[0];
         if (preferred && preferred.accountId) {
+          selectedId = preferred.accountId;
           setActiveUpscaleConfig({ accountId: preferred.accountId });
-          await persist();
+          cfgChanged = true;
         }
+      }
+      const balRes = reconcileUpscaleBalanceFromList(tjAccountId, accounts, selectedId);
+      if (cfgChanged || balRes.changed) {
+        await persist();
+        if (balRes.changed) renderAll();
       }
       const apiEnabledCount = accounts.filter(function (a) { return a && a.apiTrading !== false; }).length;
       const msg = apiEnabledCount
@@ -3616,7 +3917,7 @@
     if (options.manual) setUpscaleStatusText(T('Синхронизация сделок Upscale…'));
     renderUpscaleSettings();
     try {
-      const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId);
+      const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId, { syncBalance: true });
       const nowIso = new Date().toISOString();
       if (store.state.activeAccountId === tjAccountId) {
         setActiveUpscaleConfig({ lastSyncAt: nowIso });
@@ -3627,9 +3928,14 @@
       } else if (options.manual) {
         await persist();
       }
-      const summary = result.changed
-        ? T('Upscale: добавлено {added}, обновлено {updated}.').replace('{added}', result.added).replace('{updated}', result.updated)
-        : T('Upscale: новых изменений нет.');
+      let summary;
+      if (result.added || result.updated) {
+        summary = T('Upscale: добавлено {added}, обновлено {updated}.').replace('{added}', result.added).replace('{updated}', result.updated);
+      } else if (result.balanceChanged && result.apiBalance !== null && result.apiBalance !== undefined) {
+        summary = T('Upscale: баланс счёта обновлён ({balance}).').replace('{balance}', U.money(result.apiBalance));
+      } else {
+        summary = T('Upscale: новых изменений нет.');
+      }
       setUpscaleStatusText(summary);
       if (options.manual || result.changed) {
         toast(summary, 'success', null, { skip: true });
@@ -3656,8 +3962,11 @@
     if ($('#upscaleSyncNowBtn')) $('#upscaleSyncNowBtn').addEventListener('click', function () { syncUpscaleNow({ manual: true }); });
     if ($('#upscaleAccountSelect')) {
       $('#upscaleAccountSelect').addEventListener('change', async function (event) {
-        setActiveUpscaleConfig({ accountId: event.target.value || '' });
+        const nextId = event.target.value || '';
+        setActiveUpscaleConfig({ accountId: nextId });
+        const balRes = reconcileUpscaleBalanceFromList(store.state.activeAccountId, upscaleUi.accounts, nextId);
         await persist();
+        if (balRes.changed) renderAll();
         renderUpscaleSettings();
         scheduleUpscaleAutoSync(false);
       });
@@ -5499,6 +5808,7 @@
         '<button type="button" class="icon-btn exit-remove" data-remove-entry="' + index + '" title="' + T('Удалить вход') + '" aria-label="' + T('Удалить вход') + '">×</button>' +
         '</div>';
     }).join('');
+    if (NS.ui) NS.ui.refresh(editor);
     syncEntryAggregate();
   }
 
@@ -5814,6 +6124,7 @@
         '<button type="button" class="icon-btn exit-remove" data-remove-exit="' + index + '" title="' + T('Удалить выход') + '" aria-label="' + T('Удалить выход') + '">×</button>' +
         '</div>';
     }).join('');
+    if (NS.ui) NS.ui.refresh(editor);
     updateExitsSummary();
     renderPositionHistory();
   }
@@ -5894,6 +6205,7 @@
     setSide(fields.side);
     setDiscipline(Number(fields.discipline) || 0);
     renderFeePresets();
+    if (NS.ui) NS.ui.syncDate($('#tradeDate'));
   }
 
   function addExitRow(qty, price) {
@@ -7042,6 +7354,7 @@
     state.noteId = note ? note.id : null;
     $('#noteModalTitle').textContent = note ? T('Редактировать запись') : T('Новая запись');
     $('#noteDate').value = note ? note.date : ((preset && preset.date) || presetDate || todayInAccount());
+    if (NS.ui) NS.ui.syncDate($('#noteDate'));
     $('#noteTitle').value = note ? (note.title || '') : ((preset && preset.title) || '');
     $('#noteText').value = note ? note.text : ((preset && preset.text) || '');
     $('#noteTags').value = note ? note.tags.join(', ') : (preset && Array.isArray(preset.tags) ? preset.tags.join(', ') : '');
@@ -7210,6 +7523,7 @@
   function openModal(id, focusSelector) {
     const modal = document.getElementById(id);
     if (!modal) return;
+    if (NS.ui) NS.ui.closeAll();
     if (modal.hidden) {
       state.focusStack.push({ id: id, trigger: document.activeElement });
     }
@@ -7230,7 +7544,13 @@
   function closeModal(id) {
     const modal = document.getElementById(id);
     if (!modal || modal.hidden) return;
+    if (NS.ui) NS.ui.closeAll();
     modal.hidden = true;
+    if (id === 'reportModal') {
+      state.reportPeriod = '';
+      state.reportFrom = '';
+      state.reportTo = '';
+    }
     if (id === 'confirmModal' && state.confirmResolver) {
       const resolve = state.confirmResolver;
       state.confirmResolver = null;
@@ -7574,6 +7894,32 @@
     }
     if ($('#periodReportBtn')) $('#periodReportBtn').addEventListener('click', openPeriodReport);
     if ($('#printReportBtn')) $('#printReportBtn').addEventListener('click', printPeriodReport);
+    if ($('#downloadReportPdfBtn')) $('#downloadReportPdfBtn').addEventListener('click', downloadPeriodReportPdf);
+    if ($('#reportPeriodSelect')) {
+      $('#reportPeriodSelect').addEventListener('change', function (event) {
+        state.reportPeriod = event.target.value;
+        if (state.reportPeriod === 'custom' && !state.reportFrom && !state.reportTo) {
+          const today = todayInAccount();
+          state.reportFrom = today.slice(0, 8) + '01';
+          state.reportTo = today;
+        }
+        refreshPeriodReportPreview();
+      });
+    }
+    if ($('#reportPeriodFrom')) {
+      $('#reportPeriodFrom').addEventListener('change', function (event) {
+        state.reportFrom = event.target.value || '';
+        state.reportPeriod = 'custom';
+        refreshPeriodReportPreview();
+      });
+    }
+    if ($('#reportPeriodTo')) {
+      $('#reportPeriodTo').addEventListener('change', function (event) {
+        state.reportTo = event.target.value || '';
+        state.reportPeriod = 'custom';
+        refreshPeriodReportPreview();
+      });
+    }
     $('#calPrev').addEventListener('click', function () { changeMonth(-1); });
     $('#calNext').addEventListener('click', function () { changeMonth(1); });
     $('#calToday').addEventListener('click', function () {
@@ -8020,6 +8366,10 @@
     }
 
     if (key === 'Escape') {
+      if (NS.ui && typeof NS.ui.hasOpen === 'function' && NS.ui.hasOpen()) {
+        NS.ui.closeAll();
+        return;
+      }
       if (lightboxOpen) {
         closeShotLightbox();
         return;
@@ -8118,6 +8468,7 @@
     redrawAnalyticsCharts: redrawAnalyticsCharts,
     renderAnalytics: renderAnalytics,
     buildPeriodComparison: buildPeriodComparison,
+    buildPeriodReportData: buildPeriodReportData,
     buildPeriodReportHtml: buildPeriodReportHtml,
     fillTimezoneOptions: fillTimezoneOptions,
     buildPeriodMetrics: buildPeriodMetrics,

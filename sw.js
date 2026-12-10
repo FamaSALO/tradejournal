@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'tradejournal-v2.6.5';
+const CACHE_NAME = 'tradejournal-v2.6.6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -13,10 +13,13 @@ const APP_SHELL = [
   './js/blobstore.js',
   './js/store.js',
   './js/sample.js',
+  './js/symbols.js',
   './js/csv.js',
   './js/crypto.js',
   './js/zip.js',
   './js/upscale.js',
+  './js/pdf.js',
+  './js/ui-widgets.js',
   './js/pwa.js',
   './js/charts.js',
   './js/app.js',

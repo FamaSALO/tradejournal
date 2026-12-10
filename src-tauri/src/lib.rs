@@ -1335,6 +1335,7 @@ fn sanitize_download_filename(filename: &str) -> (String, Option<&'static str>) 
         "json" => Some("json"),
         "csv" => Some("csv"),
         "zip" => Some("zip"),
+        "pdf" => Some("pdf"),
         _ => None,
     };
 
@@ -1364,6 +1365,7 @@ fn choose_download_path(app: &tauri::AppHandle, filename: &str) -> Option<PathBu
         Some("json") => dialog = dialog.add_filter("JSON", &["json"]),
         Some("csv") => dialog = dialog.add_filter("CSV", &["csv"]),
         Some("zip") => dialog = dialog.add_filter("ZIP", &["zip"]),
+        Some("pdf") => dialog = dialog.add_filter("PDF", &["pdf"]),
         _ => {}
     }
 
@@ -2649,6 +2651,10 @@ mod tests {
         assert_eq!(
             sanitize_download_filename("archive.zip"),
             ("archive.zip".to_string(), Some("zip"))
+        );
+        assert_eq!(
+            sanitize_download_filename("report.PDF"),
+            ("report.pdf".to_string(), Some("pdf"))
         );
         assert_eq!(
             sanitize_download_filename("CON.json"),

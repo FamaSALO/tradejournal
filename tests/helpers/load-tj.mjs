@@ -46,7 +46,7 @@ export function loadTradeJournal(extraFiles, options) {
   if (options.desktop) sandbox.tradeJournalDesktop = options.desktop;
   vm.createContext(sandbox);
 
-  const files = ['js/utils.js', 'js/blobstore.js', 'js/store.js', 'js/csv.js', 'js/crypto.js', 'js/zip.js', 'js/upscale.js'].concat(extraFiles || []);
+  const files = ['js/utils.js', 'js/blobstore.js', 'js/store.js', 'js/symbols.js', 'js/csv.js', 'js/crypto.js', 'js/zip.js', 'js/upscale.js', 'js/pdf.js'].concat(extraFiles || []);
   files.forEach(function (file) {
     const full = path.join(ROOT, file);
     vm.runInContext(readFileSync(full, 'utf8'), sandbox, { filename: full });

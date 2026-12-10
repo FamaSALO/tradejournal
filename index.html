@@ -950,7 +950,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17.5 8.5 12l4 3L21 6"/><path d="M15 6h6v6"/></svg>
             </div>
             <div>
-              <h3>TradeJournal <span class="version" id="appVersion">v2.6.5</span></h3>
+              <h3>TradeJournal <span class="version" id="appVersion">v2.6.6</span></h3>
               <p>Локальный дневник трейдера без серверов и регистрации. Сделки, календарь P&L, аналитика по сетапам и эмоциям, журнал наблюдений и калькулятор риска — всё в одном приложении. <span class="kbd">N</span> — новая сделка, <span class="kbd">Esc</span> — закрыть окно.</p>
             </div>
           </article>
@@ -1334,17 +1334,36 @@
     <header class="modal-head">
       <div>
         <h2 id="reportModalTitle">Разбор периода</h2>
-        <p>Локальный печатный отчёт — распечатайте или сохраните в PDF через диалог печати</p>
+        <p>Локальный отчёт за выбранный период — скачайте PDF-файл или распечатайте</p>
       </div>
       <button type="button" class="icon-btn" data-close="reportModal" aria-label="Закрыть">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </header>
+    <div class="report-toolbar">
+      <span class="report-toolbar-label">Период отчёта</span>
+      <label class="select-wrap report-period-wrap">
+        <select id="reportPeriodSelect" data-custom-select aria-label="Период отчёта">
+          <option value="all">Всё время</option>
+          <option value="30">30 дней</option>
+          <option value="90">90 дней</option>
+          <option value="month">Этот месяц</option>
+          <option value="year">Этот год</option>
+          <option value="custom">Свой период</option>
+        </select>
+      </label>
+      <div class="report-custom-range" id="reportCustomRange" hidden>
+        <input type="date" id="reportPeriodFrom" aria-label="Дата начала отчёта">
+        <span aria-hidden="true">—</span>
+        <input type="date" id="reportPeriodTo" aria-label="Дата окончания отчёта">
+      </div>
+    </div>
     <div class="modal-body report-modal-body" id="reportPreviewBody"></div>
     <footer class="modal-foot">
       <div class="spacer"></div>
       <button type="button" class="btn btn-ghost" data-close="reportModal">Закрыть</button>
-      <button type="button" class="btn btn-primary" id="printReportBtn">Печать / PDF</button>
+      <button type="button" class="btn btn-ghost" id="printReportBtn">Печать</button>
+      <button type="button" class="btn btn-primary" id="downloadReportPdfBtn">Скачать PDF</button>
     </footer>
   </div>
 </div>
@@ -1358,10 +1377,13 @@
 <script src="js/blobstore.js"></script>
 <script src="js/store.js"></script>
 <script src="js/sample.js"></script>
+<script src="js/symbols.js"></script>
 <script src="js/csv.js"></script>
 <script src="js/crypto.js"></script>
 <script src="js/zip.js"></script>
 <script src="js/upscale.js"></script>
+<script src="js/pdf.js"></script>
+<script src="js/ui-widgets.js"></script>
 <script src="js/pwa.js"></script>
 <script src="js/charts.js"></script>
 <script src="js/app.js"></script>

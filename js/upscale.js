@@ -318,7 +318,45 @@
     };
   }
 
-  async function syncAccount(desktop, storeApi, tjAccountId, upscaleAccountId) {
+  function extractApiBalance(upscaleAccount) {
+    if (!upscaleAccount || typeof upscaleAccount !== 'object') return null;
+    const candidates = [
+      upscaleAccount.accountBalance,
+      upscaleAccount.currentEquity,
+      upscaleAccount.initialAccountBalance
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const val = num(candidates[i]);
+      if (val !== null && val >= 0) return Math.round(val * 100) / 100;
+    }
+    return null;
+  }
+
+  function syncAccountBalance(targetAccount, upscaleAccount, storeApi) {
+    if (!targetAccount || !targetAccount.settings || !storeApi) {
+      return { changed: false, apiBalance: null };
+    }
+    const apiBalance = extractApiBalance(upscaleAccount);
+    if (apiBalance === null) {
+      return { changed: false, apiBalance: null };
+    }
+    let realizedPnl = 0;
+    (Array.isArray(targetAccount.trades) ? targetAccount.trades : []).forEach(function (trade) {
+      const pnl = typeof storeApi.tradePnl === 'function' ? storeApi.tradePnl(trade) : null;
+      if (pnl !== null && Number.isFinite(pnl)) realizedPnl += pnl;
+    });
+    const desiredStart = Math.max(0, Math.round((apiBalance - realizedPnl) * 100) / 100);
+    const currentStart = num(targetAccount.settings.startBalance) || 0;
+    if (Math.abs(desiredStart - currentStart) < 0.01) {
+      return { changed: false, apiBalance: apiBalance, startBalance: currentStart };
+    }
+    targetAccount.settings.startBalance = desiredStart;
+    if (typeof storeApi.invalidateCache === 'function') storeApi.invalidateCache();
+    return { changed: true, apiBalance: apiBalance, startBalance: desiredStart };
+  }
+
+  async function syncAccount(desktop, storeApi, tjAccountId, upscaleAccountId, options) {
+    options = options || {};
     if (!desktop || typeof desktop.upscaleRequest !== 'function') {
       throw new Error('Интеграция Upscale доступна только в настольном приложении.');
     }
@@ -327,6 +365,20 @@
       throw new Error('Счёт TradeJournal не найден.');
     }
     const timeZone = (account.settings && account.settings.timezone) || U.systemTimeZone();
+
+    let matchedAccount = options.upscaleAccount || null;
+    if (!matchedAccount && options.syncBalance) {
+      try {
+        const accountsRaw = await desktop.upscaleRequest(tjAccountId, { kind: 'accounts' });
+        if (Array.isArray(accountsRaw)) {
+          matchedAccount = accountsRaw.find(function (a) {
+            return a && String(a.accountId || '') === String(upscaleAccountId || '');
+          }) || null;
+        }
+      } catch (err) {
+        matchedAccount = null;
+      }
+    }
 
     const marketsRaw = await desktop.upscaleRequest(tjAccountId, {
       kind: 'markets',
@@ -395,7 +447,15 @@
     // Re-lookup target account in case accounts changed during network I/O
     const targetAccount = storeApi.accountById(tjAccountId);
     if (!targetAccount) {
-      return { added: 0, updated: 0, unchanged: 0, total: positions.length, changed: false };
+      return {
+        added: 0,
+        updated: 0,
+        unchanged: 0,
+        total: positions.length,
+        balanceChanged: false,
+        apiBalance: null,
+        changed: false
+      };
     }
     const merged = mergePositionsIntoTrades(targetAccount.trades, drafts, storeApi, timeZone);
     if (merged.changed) {
@@ -403,12 +463,20 @@
       targetAccount.demo = false;
       storeApi.invalidateCache();
     }
+    const balanceRes = matchedAccount
+      ? syncAccountBalance(targetAccount, matchedAccount, storeApi)
+      : { changed: false, apiBalance: null };
+    if (balanceRes.changed) {
+      targetAccount.demo = false;
+    }
     return {
       added: merged.added,
       updated: merged.updated,
       unchanged: merged.unchanged,
       total: positions.length,
-      changed: merged.changed
+      balanceChanged: balanceRes.changed,
+      apiBalance: balanceRes.apiBalance,
+      changed: merged.changed || balanceRes.changed
     };
   }
 
@@ -416,6 +484,8 @@
     buildMarketMap: buildMarketMap,
     positionToTradeDraft: positionToTradeDraft,
     mergePositionsIntoTrades: mergePositionsIntoTrades,
+    extractApiBalance: extractApiBalance,
+    syncAccountBalance: syncAccountBalance,
     syncAccount: syncAccount
   };
 })();

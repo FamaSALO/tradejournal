@@ -310,3 +310,52 @@ test('IDEA-11: saveUpscaleKey clears input, never stores raw secret in journal, 
   await new Promise(function (resolve) { setTimeout(resolve, 20); });
   assert.ok(deletedAccounts.includes(acc1), 'deleting account must call upscaleDeleteKey');
 });
+
+test('Upscale balance reconciliation adjusts startBalance so current balance matches API balance', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const account = s.activeAccount();
+  account.settings.startBalance = 10000;
+
+  // Case 1: No trades -> startBalance becomes exact API balance
+  const res1 = TJ.upscale.syncAccountBalance(account, { accountBalance: '50000', currentEquity: '50000' }, s);
+  assert.equal(res1.changed, true);
+  assert.equal(res1.apiBalance, 50000);
+  assert.equal(account.settings.startBalance, 50000);
+  assert.equal(s.riskCapital('current'), 50000);
+
+  // Case 2: With realized PnL (+1200) and API balance 51250 (e.g. funding +50) -> startBalance becomes 50050
+  account.trades = [
+    s.normalizeTrade({
+      id: 'up-bal-1',
+      date: '2026-06-01',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      entry: 60000,
+      qty: 1,
+      fees: 0,
+      exits: [{ qty: 1, price: 61200, date: '2026-06-01' }]
+    })
+  ];
+  const res2 = TJ.upscale.syncAccountBalance(account, { accountBalance: '51250' }, s);
+  assert.equal(res2.changed, true);
+  assert.equal(account.settings.startBalance, 50050);
+  assert.equal(s.riskCapital('current'), 51250);
+
+  // Case 3: syncAccount reconciles balance automatically when syncBalance is enabled
+  const desktop = {
+    isDesktop: true,
+    upscaleRequest: async function (tjAccId, req) {
+      if (req.kind === 'accounts') return [{ accountId: 'up-acc-2', accountBalance: '52000' }];
+      if (req.kind === 'markets') return [];
+      if (req.kind === 'active') return [];
+      if (req.kind === 'history') return { data: [], totalCount: 0 };
+      return [];
+    }
+  };
+  const syncRes = await TJ.upscale.syncAccount(desktop, s, account.id, 'up-acc-2', { syncBalance: true });
+  assert.equal(syncRes.balanceChanged, true);
+  assert.equal(syncRes.changed, true);
+  assert.equal(syncRes.apiBalance, 52000);
+  assert.equal(s.riskCapital('current'), 52000);
+});
