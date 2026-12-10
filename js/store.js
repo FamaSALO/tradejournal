@@ -186,8 +186,11 @@
     }).then(function (raw) {
       return raw !== null && raw !== undefined && raw !== '';
     }).catch(function (err) {
+      // If IndexedDB cannot be read, assume data may exist so startup shows
+      // the recovery screen instead of overwriting the journal with demo data.
+      loadError = err;
       console.warn('TradeJournal: не удалось проверить IndexedDB журнала', err);
-      return false;
+      return true;
     });
   }
 
@@ -790,6 +793,7 @@
     const journalStore = getJournalStore();
     let raw = null;
     let fromLocal = false;
+    let idbReadError = null;
     if (journalStore && typeof journalStore.get === 'function') {
       try {
         const idbRaw = await journalStore.get(KEY);
@@ -798,6 +802,7 @@
           idbJournalActive = true;
         }
       } catch (err) {
+        idbReadError = err;
         console.warn('TradeJournal: не удалось прочитать журнал из IndexedDB', err);
       }
     }
@@ -806,7 +811,10 @@
       fromLocal = raw !== null && raw !== undefined;
       idbJournalActive = false;
     }
-    if (raw === null || raw === undefined) return false;
+    if (raw === null || raw === undefined) {
+      if (idbReadError) loadError = idbReadError;
+      return false;
+    }
 
     try {
       const parsed = JSON.parse(raw);

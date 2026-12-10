@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTradeJournal } from './helpers/load-tj.mjs';
+import { fakeDocument } from './helpers/fake-dom.mjs';
 
 const PNG = 'data:image/png;base64,AAAA';
 
@@ -523,4 +524,67 @@ test('multiple screenshots (up to 4) migrate, protect GC refs, and embed on expo
   const legacyNormalized = store.normalizeTrade(trade());
   assert.deepEqual(JSON.parse(JSON.stringify(legacyNormalized.screenshots)), [{ src: PNG, label: '' }]);
   assert.equal(legacyNormalized.screenshot, PNG);
+});
+
+test('hasStored returns true and load records loadError when IndexedDB read throws (FIX-01)', async function () {
+  const err = new Error('IDB transaction failed');
+  const failingReadAdapter = {
+    put: function () { return Promise.resolve(); },
+    get: function () { return Promise.reject(err); },
+    remove: function () { return Promise.resolve(); },
+    persist: function () { return Promise.resolve(false); },
+    persisted: function () { return Promise.resolve(false); },
+    estimate: function () { return Promise.resolve(null); }
+  };
+  const loaded = loadTradeJournal();
+  loaded.TJ.blobStore.configureJournal(failingReadAdapter);
+  const store = loaded.TJ.store;
+  // Simulate migrated web journal: localStorage is empty, journal lives in IDB.
+  assert.equal(loaded.storage.getItem(store.KEY), null);
+
+  const originalWarn = console.warn;
+  console.warn = function () {};
+  try {
+    assert.equal(await store.hasStored(), true);
+    assert.equal(await store.load(), false);
+    assert.equal(store.loadError, err);
+
+    // Verify app init() enters recovery mode and never replaces data with demo.
+    const classes = new Set();
+    let appended = 0;
+    const doc = fakeDocument();
+    doc.readyState = 'loading';
+    doc.body = {
+      classList: {
+        add: function (c) { classes.add(c); },
+        remove: function (c) { classes.delete(c); }
+      },
+      appendChild: function () { appended++; }
+    };
+    const dummyBtn = { disabled: false, textContent: '', addEventListener: function () {} };
+    doc.createElement = function () { return { className: '', innerHTML: '' }; };
+    doc.querySelector = function (sel) {
+      if (sel === '#recoveryDownload' || sel === '#recoveryReload' || sel === '#recoveryReset') return dummyBtn;
+      return null;
+    };
+    let domReadyHandler = null;
+    doc.addEventListener = function (evt, fn) {
+      if (evt === 'DOMContentLoaded') domReadyHandler = fn;
+    };
+    const appLoaded = loadTradeJournal(['js/app.js'], { globals: { document: doc } });
+    appLoaded.TJ.blobStore.configureJournal(failingReadAdapter);
+    let setDemoCalled = false;
+    const origSetDemo = appLoaded.TJ.store.setDemo;
+    appLoaded.TJ.store.setDemo = function () {
+      setDemoCalled = true;
+      return origSetDemo.apply(this, arguments);
+    };
+    domReadyHandler();
+    await new Promise(function (resolve) { setTimeout(resolve, 25); });
+    assert.equal(setDemoCalled, false);
+    assert.equal(classes.has('recovery-mode'), true);
+    assert.equal(appended, 1);
+  } finally {
+    console.warn = originalWarn;
+  }
 });
