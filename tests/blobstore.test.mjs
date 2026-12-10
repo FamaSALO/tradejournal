@@ -588,3 +588,119 @@ test('hasStored returns true and load records loadError when IndexedDB read thro
     console.warn = originalWarn;
   }
 });
+
+test('createIdbAdapter retries after open error and resets dbPromise on close/versionchange (FIX-02)', async function () {
+  const loaded = loadTradeJournal();
+  let openCalls = 0;
+  let closedCount = 0;
+  let lastDb = null;
+  const rows = new Map([['k1', 'v1']]);
+
+  const fakeIndexedDB = {
+    open: function () {
+      openCalls++;
+      const req = {};
+      queueMicrotask(function () {
+        if (openCalls === 1) {
+          req.error = new Error('transient open failure');
+          if (req.onerror) req.onerror();
+          return;
+        }
+        const db = {
+          objectStoreNames: { contains: function () { return true; } },
+          close: function () { closedCount++; },
+          transaction: function () {
+            const tx = {};
+            tx.objectStore = function () {
+              return {
+                get: function (id) {
+                  const getReq = {};
+                  queueMicrotask(function () {
+                    getReq.result = rows.get(id);
+                    if (getReq.onsuccess) getReq.onsuccess();
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return getReq;
+                }
+              };
+            };
+            return tx;
+          }
+        };
+        lastDb = db;
+        req.result = db;
+        if (req.onsuccess) req.onsuccess();
+      });
+      return req;
+    }
+  };
+
+  const adapter = loaded.TJ.blobStore.createIdbAdapter({ indexedDB: fakeIndexedDB });
+  await assert.rejects(function () { return adapter.get('k1'); }, /transient open failure/);
+  assert.equal(openCalls, 1);
+
+  // Subsequent get() must reopen instead of reusing the rejected promise.
+  assert.equal(await adapter.get('k1'), 'v1');
+  assert.equal(openCalls, 2);
+
+  // onversionchange must close the connection and clear dbPromise so next call reopens.
+  assert.equal(typeof lastDb.onversionchange, 'function');
+  lastDb.onversionchange();
+  assert.equal(closedCount, 1);
+  assert.equal(await adapter.get('k1'), 'v1');
+  assert.equal(openCalls, 3);
+
+  // onclose must also clear dbPromise.
+  assert.equal(typeof lastDb.onclose, 'function');
+  lastDb.onclose();
+  assert.equal(await adapter.get('k1'), 'v1');
+  assert.equal(openCalls, 4);
+});
+
+test('concurrent web store.save() calls serialize so the newer snapshot wins without round-trip failure (FIX-02)', async function () {
+  const data = new Map();
+  let putIndex = 0;
+  const slowFirstAdapter = {
+    put: function (id, value) {
+      putIndex++;
+      const delay = putIndex === 1 ? 35 : 5;
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          data.set(id, value);
+          resolve();
+        }, delay);
+      });
+    },
+    get: function (id) {
+      return Promise.resolve(data.get(id) || null);
+    },
+    remove: function (id) {
+      data.delete(id);
+      return Promise.resolve();
+    },
+    persist: function () { return Promise.resolve(false); },
+    persisted: function () { return Promise.resolve(false); },
+    estimate: function () { return Promise.resolve(null); }
+  };
+
+  const loaded = loadTradeJournal();
+  loaded.TJ.blobStore.configureJournal(slowFirstAdapter);
+  const store = loaded.TJ.store;
+
+  store.state.trades = [store.normalizeTrade(Object.assign(trade(), { id: 'first-1', screenshot: '' }))];
+  const p1 = store.save();
+
+  store.state.trades = [
+    store.normalizeTrade(Object.assign(trade(), { id: 'first-1', screenshot: '' })),
+    store.normalizeTrade(Object.assign(trade(), { id: 'second-2', screenshot: '' }))
+  ];
+  const p2 = store.save();
+
+  const [ok1, ok2] = await Promise.all([p1, p2]);
+  assert.equal(ok1, true);
+  assert.equal(ok2, true);
+  assert.equal(store.usesIdbJournal, true);
+
+  const saved = JSON.parse(data.get(store.KEY));
+  assert.deepEqual(saved.accounts[0].trades.map(function (t) { return t.id; }), ['first-1', 'second-2']);
+});

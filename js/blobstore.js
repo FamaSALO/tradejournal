@@ -176,7 +176,7 @@
 
     function open() {
       if (dbPromise) return dbPromise;
-      dbPromise = new Promise(function (resolve, reject) {
+      const pending = new Promise(function (resolve, reject) {
         let request;
         try {
           request = factory.open(dbName, DB_VERSION);
@@ -188,9 +188,33 @@
           const db = request.result;
           if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName);
         };
-        request.onsuccess = function () { resolve(request.result); };
-        request.onerror = function () { reject(request.error || new Error('Не удалось открыть IndexedDB.')); };
-        request.onblocked = function () { reject(new Error('IndexedDB заблокирована другой вкладкой.')); };
+        request.onsuccess = function () {
+          const db = request.result;
+          if (db) {
+            db.onclose = function () {
+              if (dbPromise === pending) dbPromise = null;
+            };
+            db.onversionchange = function () {
+              if (dbPromise === pending) dbPromise = null;
+              if (typeof db.close === 'function') {
+                try { db.close(); } catch (err) { /* ignore */ }
+              }
+            };
+          }
+          resolve(db);
+        };
+        request.onerror = function () {
+          if (dbPromise === pending) dbPromise = null;
+          reject(request.error || new Error('Не удалось открыть IndexedDB.'));
+        };
+        request.onblocked = function () {
+          if (dbPromise === pending) dbPromise = null;
+          reject(new Error('IndexedDB заблокирована другой вкладкой.'));
+        };
+      });
+      dbPromise = pending;
+      pending.catch(function () {
+        if (dbPromise === pending) dbPromise = null;
       });
       return dbPromise;
     }
@@ -202,6 +226,7 @@
           try {
             tx = db.transaction(storeName, mode);
           } catch (err) {
+            dbPromise = null;
             reject(err);
             return;
           }
@@ -251,6 +276,7 @@
           try {
             tx = db.transaction(storeName, 'readonly');
           } catch (err) {
+            dbPromise = null;
             reject(err);
             return;
           }

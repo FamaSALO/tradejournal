@@ -47,6 +47,7 @@
   let loadError = null;
   let pendingMigration = false;
   let idbJournalActive = false;
+  let webSaveChain = Promise.resolve();
   let cacheRevision = 0;
   let dayPnlCache = null;
   let pnlEventsCache = null;
@@ -859,6 +860,12 @@
     return readLocalJournalRaw();
   }
 
+  function enqueueWebWrite(task) {
+    const run = webSaveChain.then(task, task);
+    webSaveChain = run.then(function () {}, function () {});
+    return run;
+  }
+
   async function clearRaw() {
     if (desktop) {
       try {
@@ -868,14 +875,16 @@
         return false;
       }
     }
-    let cleared = true;
-    const journalStore = getJournalStore();
-    if (journalStore && typeof journalStore.remove === 'function') {
-      try { await journalStore.remove(KEY); } catch (err) { cleared = false; }
-    }
-    try { localStorage.removeItem(KEY); } catch (err) { cleared = false; }
-    idbJournalActive = false;
-    return cleared;
+    return enqueueWebWrite(async function () {
+      let cleared = true;
+      const journalStore = getJournalStore();
+      if (journalStore && typeof journalStore.remove === 'function') {
+        try { await journalStore.remove(KEY); } catch (err) { cleared = false; }
+      }
+      try { localStorage.removeItem(KEY); } catch (err) { cleared = false; }
+      idbJournalActive = false;
+      return cleared;
+    });
   }
 
   async function save() {
@@ -891,32 +900,34 @@
         return false;
       }
     }
-    const journalStore = getJournalStore();
-    if (journalStore && typeof journalStore.put === 'function' && typeof journalStore.get === 'function') {
+    return enqueueWebWrite(async function () {
+      const journalStore = getJournalStore();
+      if (journalStore && typeof journalStore.put === 'function' && typeof journalStore.get === 'function') {
+        try {
+          await journalStore.put(KEY, raw);
+          const verified = await journalStore.get(KEY);
+          if (verified !== raw) throw new Error('Round-trip check failed');
+          removeLocalJournalRaw();
+          idbJournalActive = true;
+          pendingMigration = false;
+          requestPersistentStorageOnce();
+          try { await gcScreenshots(); } catch (err) { /* ignore */ }
+          return true;
+        } catch (err) {
+          console.warn('TradeJournal: не удалось сохранить журнал в IndexedDB, пробуем localStorage', err);
+        }
+      }
       try {
-        await journalStore.put(KEY, raw);
-        const verified = await journalStore.get(KEY);
-        if (verified !== raw) throw new Error('Round-trip check failed');
-        removeLocalJournalRaw();
-        idbJournalActive = true;
+        localStorage.setItem(KEY, raw);
+        idbJournalActive = false;
         pendingMigration = false;
-        requestPersistentStorageOnce();
         try { await gcScreenshots(); } catch (err) { /* ignore */ }
         return true;
       } catch (err) {
-        console.warn('TradeJournal: не удалось сохранить журнал в IndexedDB, пробуем localStorage', err);
+        console.warn('TradeJournal: не удалось сохранить данные', err);
+        return false;
       }
-    }
-    try {
-      localStorage.setItem(KEY, raw);
-      idbJournalActive = false;
-      pendingMigration = false;
-      try { await gcScreenshots(); } catch (err) { /* ignore */ }
-      return true;
-    } catch (err) {
-      console.warn('TradeJournal: не удалось сохранить данные', err);
-      return false;
-    }
+    });
   }
 
   async function replaceData(raw, options) {
