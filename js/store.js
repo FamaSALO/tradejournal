@@ -28,7 +28,8 @@
   // drops screenshots. Web keeps a lower limit because localStorage is small.
   const MAX_SCREENSHOT_LENGTH = desktop ? 8000000 : 3000000;
   const SAFE_SCREENSHOT_RE = /^data:image\/(?:png|jpe?g|webp);base64,[a-z0-9+/=]+$/i;
-  const SAFE_SCREENSHOT_FILE_RE = /^file:screenshots\/[a-z0-9_-]{1,80}\.(?:jpe?g|png|webp)$/i;
+  const SAFE_SCREENSHOT_FILE_RE = /^file:screenshots\/([a-z0-9_-]{1,80})\.(?:jpe?g|png|webp)$/i;
+  const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
   const IDB_SCREENSHOT_RE = /^idb:screenshots\/[a-z0-9-]{1,80}$/i;
   // Refs used earlier in this session stay protected so that undo can restore
   // a deleted or replaced screenshot. They are collected on the next launch.
@@ -495,7 +496,8 @@
 
   function isAllowedScreenshotRef(value) {
     if (typeof value !== 'string' || !value) return false;
-    if (SAFE_SCREENSHOT_FILE_RE.test(value)) return true;
+    const fileMatch = SAFE_SCREENSHOT_FILE_RE.exec(value);
+    if (fileMatch) return !WINDOWS_RESERVED_NAME_RE.test(fileMatch[1]);
     if (!desktop && IDB_SCREENSHOT_RE.test(value)) return true;
     return value.length <= MAX_SCREENSHOT_LENGTH && SAFE_SCREENSHOT_RE.test(value);
   }

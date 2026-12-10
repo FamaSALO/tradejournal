@@ -987,3 +987,23 @@ test('changing settings.timezone invalidates dayPnlMap cache and shifts same-day
   assert.equal(mapMsk.has('2026-01-05'), false);
   assert.equal(mapMsk.get('2026-01-06').pnl, 50);
 });
+
+test('normalizeTrade rejects Windows reserved device names in file screenshot refs (FIX-15)', function () {
+  const t = store.normalizeTrade({
+    id: 'win-res-1',
+    date: '2026-04-10',
+    symbol: 'BTCUSD',
+    side: 'long',
+    entry: 100,
+    qty: 1,
+    screenshots: [
+      { src: 'file:screenshots/CON.png', label: 'bad1' },
+      { src: 'file:screenshots/nul.jpg', label: 'bad2' },
+      { src: 'file:screenshots/COM1.webp', label: 'bad3' },
+      { src: 'file:screenshots/lpt9.png', label: 'bad4' },
+      { src: 'file:screenshots/shot-ok-1.png', label: 'good' }
+    ]
+  });
+  assert.equal(t.screenshots.length, 1);
+  assert.equal(t.screenshots[0].src, 'file:screenshots/shot-ok-1.png');
+});

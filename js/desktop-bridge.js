@@ -7,7 +7,7 @@
   const invoke = tauri.invoke;
   const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   let platform = /Mac/i.test(userAgent) ? 'darwin' : /Win/i.test(userAgent) ? 'win32' : 'linux';
-  let saveChain = Promise.resolve();
+  let storageChain = Promise.resolve();
 
   function syncPlatform(rawPlatform) {
     if (rawPlatform === 'macos' || rawPlatform === 'darwin') platform = 'darwin';
@@ -63,16 +63,16 @@
     });
   }
 
-  function enqueueSave(raw) {
-    const task = saveChain.then(function () {
-      return call('storage_save', { raw: raw });
+  function enqueueStorageOp(fn) {
+    const task = storageChain.then(function () {
+      return fn();
     });
-    saveChain = task.catch(function () { /* the next save must still run */ });
+    storageChain = task.catch(function () { /* subsequent storage operations must still run */ });
     return task;
   }
 
-  function waitForSaves() {
-    return saveChain;
+  function waitForStorageOps() {
+    return storageChain;
   }
 
   window.tradeJournalDesktop = {
@@ -81,25 +81,27 @@
     translateMessage: translateDesktopMessage,
 
     hasData: function () {
-      return waitForSaves().then(function () {
+      return waitForStorageOps().then(function () {
         return call('storage_has');
       });
     },
 
     load: function () {
-      return waitForSaves().then(function () {
+      return waitForStorageOps().then(function () {
         return call('storage_load');
       });
     },
 
     save: function (raw) {
-      return enqueueSave(raw).then(function () {
+      return enqueueStorageOp(function () {
+        return call('storage_save', { raw: raw });
+      }).then(function () {
         return true;
       });
     },
 
     clear: function () {
-      return waitForSaves().then(function () {
+      return enqueueStorageOp(function () {
         return call('storage_clear');
       }).then(function () {
         return true;
@@ -107,7 +109,7 @@
     },
 
     backup: function () {
-      return waitForSaves().then(function () {
+      return enqueueStorageOp(function () {
         return call('storage_backup');
       }).then(function (backup) {
         return { ok: true, backup: backup };
@@ -115,13 +117,13 @@
     },
 
     listBackups: function () {
-      return waitForSaves().then(function () {
+      return waitForStorageOps().then(function () {
         return call('storage_list_backups');
       });
     },
 
     restoreBackup: function (name) {
-      return waitForSaves().then(function () {
+      return enqueueStorageOp(function () {
         return call('storage_restore', { name: name });
       }).then(function (raw) {
         return { ok: true, name: name, raw: raw };
@@ -129,7 +131,7 @@
     },
 
     restorePrevious: function () {
-      return waitForSaves().then(function () {
+      return enqueueStorageOp(function () {
         return call('storage_restore_previous');
       }).then(function (raw) {
         return { ok: true, raw: raw };
@@ -152,7 +154,7 @@
     },
 
     storageHealth: function (protectedRefs) {
-      return waitForSaves().then(function () {
+      return waitForStorageOps().then(function () {
         return call('storage_health', {
           protectedRefs: Array.isArray(protectedRefs) ? protectedRefs : []
         });
@@ -160,7 +162,7 @@
     },
 
     cleanupUnusedScreenshots: function (names, protectedRefs) {
-      return waitForSaves().then(function () {
+      return enqueueStorageOp(function () {
         return call('storage_cleanup_unused', {
           names: names || [],
           protectedRefs: Array.isArray(protectedRefs) ? protectedRefs : []

@@ -4,9 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-#[cfg(any(target_os = "macos", test))]
-use std::io::Read;
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "macos")]
@@ -18,7 +16,13 @@ use tauri::{Manager, State};
 
 const MAX_STORAGE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES: usize = 6 * 1024 * 1024;
-const MAX_BACKUPS: usize = 20;
+const MAX_SCREENSHOT_B64_LEN: usize = MAX_SCREENSHOT_BYTES.div_ceil(3) * 4;
+const MAX_DIRECT_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STAGED_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_STAGED_DOWNLOADS: usize = 16;
+const STAGED_DOWNLOAD_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_AUTO_BACKUPS: usize = 20;
+const MAX_MANUAL_BACKUPS: usize = 20;
 const BACKUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 // A screenshot is written just before the journal that references it. Keep a
 // grace period so a scan cannot offer a brand-new file for deletion while the
@@ -40,6 +44,18 @@ struct StagedDownload {
     target_path: PathBuf,
     temp_path: PathBuf,
     writer: Option<BufWriter<fs::File>>,
+    written_bytes: u64,
+    last_activity: Instant,
+    committed: bool,
+}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        drop(self.writer.take());
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +64,7 @@ struct AppState {
     save_lock: Arc<Mutex<()>>,
     last_auto_backup: Arc<Mutex<Option<Instant>>>,
     staged_downloads: Arc<Mutex<HashMap<String, StagedDownload>>>,
+    dialog_lock: Arc<tauri::async_runtime::Mutex<()>>,
 }
 
 #[derive(Serialize)]
@@ -210,6 +227,65 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     ))
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        const BACKOFFS_MS: [u64; 4] = [15, 35, 70, 120];
+        for delay_ms in BACKOFFS_MS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let retryable = error.kind() == ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32));
+                    if !retryable {
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+        fs::rename(from, to)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn read_regular_file_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Файл не является обычным файлом.",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Файл превышает допустимый размер ({max_bytes} байт)."),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Файл превышает допустимый размер ({max_bytes} байт)."),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_regular_file_bytes(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(ErrorKind::InvalidData, "Файл не является корректным UTF-8.")
+    })
+}
+
 fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
@@ -232,7 +308,7 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
         return Err(error);
     }
 
-    match fs::rename(&temp_path, path) {
+    match rename_with_retry(&temp_path, path) {
         Ok(()) => Ok(()),
         Err(error) => {
             // Never fall back to copying over the live file: a failed copy can
@@ -244,11 +320,16 @@ fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 fn read_journal(path: &Path) -> Result<Option<String>, String> {
-    match fs::read_to_string(path) {
+    match read_regular_file_string(path, MAX_STORAGE_BYTES) {
         Ok(raw) => Ok(Some(raw)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("Не удалось прочитать файл журнала: {error}")),
     }
+}
+
+fn load_journal(state: &AppState) -> Result<Option<String>, String> {
+    let _guard = lock_or_recover(&state.save_lock);
+    read_journal(&state.paths.journal)
 }
 
 fn backup_reason(name: &str) -> String {
@@ -258,6 +339,10 @@ fn backup_reason(name: &str) -> String {
         }
     }
     "backup".to_string()
+}
+
+fn is_manual_backup_reason(reason: &str) -> bool {
+    matches!(reason, "manual" | "before-restore" | "removed")
 }
 
 fn unique_backup_path(backup_dir: &Path, reason: &str) -> PathBuf {
@@ -274,14 +359,14 @@ fn unique_backup_path(backup_dir: &Path, reason: &str) -> PathBuf {
         safe_reason
     };
 
+    let timestamp = now_millis();
     let mut index = 0u32;
     loop {
-        let suffix = if index == 0 {
-            String::new()
+        let name = if index == 0 {
+            format!("journal-{timestamp}-{reason}.json")
         } else {
-            format!("-{index}")
+            format!("journal-{timestamp}-{index}-{reason}.json")
         };
-        let name = format!("journal-{}-{}{}.json", now_millis(), reason, suffix);
         let path = backup_dir.join(name);
         if !path.exists() {
             return path;
@@ -291,8 +376,8 @@ fn unique_backup_path(backup_dir: &Path, reason: &str) -> PathBuf {
 }
 
 fn backup_info(path: &Path) -> Option<BackupInfo> {
-    let metadata = fs::metadata(path).ok()?;
-    if !metadata.is_file() {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
         return None;
     }
     let file_name = path.file_name()?.to_string_lossy().to_string();
@@ -316,33 +401,49 @@ fn prune_backups(backup_dir: &Path) {
         return;
     };
 
-    let mut files: Vec<(PathBuf, u64)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_string_lossy();
-            if !name.starts_with("journal-") || !name.ends_with(".json") {
-                return None;
-            }
-            let metadata = entry.metadata().ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some((path, mtime_millis(&metadata)))
-        })
-        .collect();
+    let mut manual_files: Vec<(PathBuf, u64, String)> = Vec::new();
+    let mut auto_files: Vec<(PathBuf, u64, String)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+            continue;
+        };
+        if !name.starts_with("journal-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let item = (path, mtime_millis(&metadata), name.clone());
+        if is_manual_backup_reason(&backup_reason(&name)) {
+            manual_files.push(item);
+        } else {
+            auto_files.push(item);
+        }
+    }
 
-    sort_newest_first(&mut files, |file| file.1);
-    for (path, _) in files.into_iter().skip(MAX_BACKUPS) {
+    let sort_desc = |files: &mut Vec<(PathBuf, u64, String)>| {
+        files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    };
+    sort_desc(&mut manual_files);
+    sort_desc(&mut auto_files);
+    for (path, _, _) in manual_files.into_iter().skip(MAX_MANUAL_BACKUPS) {
+        let _ = fs::remove_file(path);
+    }
+    for (path, _, _) in auto_files.into_iter().skip(MAX_AUTO_BACKUPS) {
         let _ = fs::remove_file(path);
     }
 }
 
-fn make_backup(
+fn make_backup_ex(
     paths: &StorePaths,
     reason: &str,
     raw: &str,
     force: bool,
+    prune: bool,
     last_auto_backup: &Mutex<Option<Instant>>,
 ) -> Result<Option<BackupInfo>, String> {
     if !force {
@@ -360,10 +461,24 @@ fn make_backup(
     write_atomic(&target, raw.as_bytes())
         .map_err(|error| format!("Не удалось создать резервную копию: {error}"))?;
 
-    *lock_or_recover(last_auto_backup) = Some(Instant::now());
-    prune_backups(&paths.backups);
+    if !force {
+        *lock_or_recover(last_auto_backup) = Some(Instant::now());
+    }
+    if prune {
+        prune_backups(&paths.backups);
+    }
 
     Ok(backup_info(&target))
+}
+
+fn make_backup(
+    paths: &StorePaths,
+    reason: &str,
+    raw: &str,
+    force: bool,
+    last_auto_backup: &Mutex<Option<Instant>>,
+) -> Result<Option<BackupInfo>, String> {
+    make_backup_ex(paths, reason, raw, force, true, last_auto_backup)
 }
 
 fn save_journal(state: &AppState, raw: String) -> Result<usize, String> {
@@ -373,7 +488,7 @@ fn save_journal(state: &AppState, raw: String) -> Result<usize, String> {
     fs::create_dir_all(&state.paths.data_dir)
         .map_err(|error| format!("Не удалось создать папку данных: {error}"))?;
 
-    if let Ok(old_raw) = fs::read_to_string(&state.paths.journal) {
+    if let Ok(old_raw) = read_regular_file_string(&state.paths.journal, MAX_STORAGE_BYTES) {
         if validate_raw(&old_raw).is_ok() {
             if let Err(error) = write_atomic(&state.paths.previous, old_raw.as_bytes()) {
                 eprintln!("TradeJournal: не удалось обновить предыдущую версию: {error}");
@@ -406,6 +521,7 @@ fn create_manual_backup(state: &AppState) -> Result<BackupInfo, String> {
 }
 
 fn list_backups(state: &AppState) -> Result<Vec<BackupInfo>, String> {
+    let _guard = lock_or_recover(&state.save_lock);
     fs::create_dir_all(&state.paths.backups)
         .map_err(|error| format!("Не удалось создать папку резервных копий: {error}"))?;
     let entries = fs::read_dir(&state.paths.backups)
@@ -415,7 +531,7 @@ fn list_backups(state: &AppState) -> Result<Vec<BackupInfo>, String> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("journal-") || !name.ends_with(".json") {
+            if !valid_backup_name(&name) {
                 return None;
             }
             backup_info(&entry.path())
@@ -428,17 +544,19 @@ fn list_backups(state: &AppState) -> Result<Vec<BackupInfo>, String> {
 }
 
 fn valid_backup_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.starts_with("journal-")
-        && name.ends_with(".json")
-        && !name.contains("..")
-        && !name
-            .chars()
-            .any(|character| character == '/' || character == '\\' || character == '\0')
-        && Path::new(name)
-            .file_name()
-            .and_then(|file_name| file_name.to_str())
-            == Some(name)
+    if name.len() > 128 {
+        return false;
+    }
+    let Some(rest) = name
+        .strip_prefix("journal-")
+        .and_then(|value| value.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn restore_backup(state: &AppState, name: &str) -> Result<String, String> {
@@ -448,14 +566,15 @@ fn restore_backup(state: &AppState, name: &str) -> Result<String, String> {
 
     let _guard = lock_or_recover(&state.save_lock);
     let source = state.paths.backups.join(name);
-    let raw = fs::read_to_string(&source)
+    let raw = read_regular_file_string(&source, MAX_STORAGE_BYTES)
         .map_err(|_| "Резервная копия не найдена или повреждена.".to_string())?;
     validate_raw(&raw)?;
 
     fs::create_dir_all(&state.paths.data_dir)
         .map_err(|error| format!("Не удалось создать папку данных: {error}"))?;
 
-    if let Ok(current) = fs::read_to_string(&state.paths.journal) {
+    let mut created_before_restore = false;
+    if let Ok(current) = read_regular_file_string(&state.paths.journal, MAX_STORAGE_BYTES) {
         // On the recovery screen the current journal is usually corrupt. Do not
         // copy it into journal.previous.json or the backup list: that would make
         // the "previous version" button and the backup list point at bad data.
@@ -463,50 +582,66 @@ fn restore_backup(state: &AppState, name: &str) -> Result<String, String> {
             if let Err(error) = write_atomic(&state.paths.previous, current.as_bytes()) {
                 eprintln!("TradeJournal: не удалось обновить предыдущую версию: {error}");
             }
-            let _ = make_backup(
+            if make_backup_ex(
                 &state.paths,
                 "before-restore",
                 &current,
                 true,
+                false,
                 &state.last_auto_backup,
-            );
+            )
+            .is_ok()
+            {
+                created_before_restore = true;
+            }
         }
     }
 
     write_atomic(&state.paths.journal, raw.as_bytes())
         .map_err(|error| format!("Не удалось восстановить копию: {error}"))?;
+    if created_before_restore {
+        prune_backups(&state.paths.backups);
+    }
     Ok(raw)
 }
 
 fn restore_previous(state: &AppState) -> Result<String, String> {
     let _guard = lock_or_recover(&state.save_lock);
-    let raw = fs::read_to_string(&state.paths.previous)
+    let raw = read_regular_file_string(&state.paths.previous, MAX_STORAGE_BYTES)
         .map_err(|_| "Предыдущая версия журнала не найдена.".to_string())?;
     validate_raw(&raw)?;
 
     fs::create_dir_all(&state.paths.data_dir)
         .map_err(|error| format!("Не удалось создать папку данных: {error}"))?;
 
-    if let Ok(current) = fs::read_to_string(&state.paths.journal) {
-        if validate_raw(&current).is_ok() {
-            let _ = make_backup(
+    let mut created_before_restore = false;
+    if let Ok(current) = read_regular_file_string(&state.paths.journal, MAX_STORAGE_BYTES) {
+        if validate_raw(&current).is_ok()
+            && make_backup_ex(
                 &state.paths,
                 "before-restore",
                 &current,
                 true,
+                false,
                 &state.last_auto_backup,
-            );
+            )
+            .is_ok()
+        {
+            created_before_restore = true;
         }
     }
 
     write_atomic(&state.paths.journal, raw.as_bytes())
         .map_err(|error| format!("Не удалось восстановить предыдущую версию: {error}"))?;
+    if created_before_restore {
+        prune_backups(&state.paths.backups);
+    }
     Ok(raw)
 }
 
 fn clear_journal(state: &AppState) -> Result<(), String> {
     let _guard = lock_or_recover(&state.save_lock);
-    let raw = match fs::read_to_string(&state.paths.journal) {
+    let raw = match read_regular_file_string(&state.paths.journal, MAX_STORAGE_BYTES) {
         Ok(raw) => Some(raw),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(_) => None,
@@ -528,7 +663,7 @@ fn clear_journal(state: &AppState) -> Result<(), String> {
         unique_backup_path(&corrupt_dir, "corrupt")
     };
 
-    match fs::rename(&state.paths.journal, &target) {
+    match rename_with_retry(&state.paths.journal, &target) {
         Ok(()) => {}
         Err(_) => {
             fs::copy(&state.paths.journal, &target)
@@ -544,9 +679,38 @@ fn clear_journal(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn valid_screenshot_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
+        && !is_windows_reserved_name(id)
         && id.chars().all(|character| {
             character.is_ascii_alphanumeric() || character == '-' || character == '_'
         })
@@ -663,7 +827,7 @@ fn scan_referenced_screenshots(paths: &StorePaths) -> ReferencedScan {
 
     let mut refs = HashSet::new();
     for source in sources {
-        let raw = match fs::read_to_string(&source) {
+        let raw = match read_regular_file_string(&source, MAX_STORAGE_BYTES) {
             Ok(raw) => raw,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
@@ -911,6 +1075,9 @@ fn decode_screenshot_data_url(data_url: &str) -> Result<(String, Vec<u8>), Strin
         "image/webp" => "webp",
         _ => return Err("Поддерживаются только изображения JPEG, PNG и WebP.".to_string()),
     };
+    if payload.len() > MAX_SCREENSHOT_B64_LEN {
+        return Err("Скриншот слишком большой (более 6 МБ).".to_string());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .map_err(|_| "Не удалось декодировать изображение.".to_string())?;
@@ -931,6 +1098,7 @@ fn save_screenshot(state: &AppState, id: &str, data_url: &str) -> Result<Screens
         return Err("Некорректный идентификатор скриншота.".to_string());
     }
     let (extension, bytes) = decode_screenshot_data_url(data_url)?;
+    let _guard = lock_or_recover(&state.save_lock);
     fs::create_dir_all(&state.paths.screenshots)
         .map_err(|error| format!("Не удалось создать папку скриншотов: {error}"))?;
     let file_name = format!("{id}.{extension}");
@@ -947,7 +1115,13 @@ fn load_screenshot(state: &AppState, reference: &str) -> Result<String, String> 
     let file_name = screenshot_file_name(reference)
         .ok_or_else(|| "Некорректная ссылка на скриншот.".to_string())?;
     let path = state.paths.screenshots.join(file_name);
-    let bytes = fs::read(&path).map_err(|_| "Скриншот не найден.".to_string())?;
+    let bytes = read_regular_file_bytes(&path, MAX_SCREENSHOT_BYTES).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            "Скриншот слишком большой.".to_string()
+        } else {
+            "Скриншот не найден.".to_string()
+        }
+    })?;
     if bytes.len() > MAX_SCREENSHOT_BYTES {
         return Err("Скриншот слишком большой.".to_string());
     }
@@ -992,8 +1166,8 @@ fn storage_has(state: State<'_, AppState>) -> Result<bool, String> {
 
 #[tauri::command]
 async fn storage_load(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    let path = state.paths.journal.clone();
-    tauri::async_runtime::spawn_blocking(move || read_journal(&path))
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || load_journal(&state))
         .await
         .map_err(|error| format!("Не удалось выполнить чтение: {error}"))?
 }
@@ -1127,28 +1301,68 @@ fn open_data_folder(state: State<'_, AppState>) -> Result<OkResult, String> {
         .map_err(|error| format!("Не удалось открыть папку данных: {error}"))
 }
 
-fn choose_download_path(app: &tauri::AppHandle, filename: &str) -> Option<PathBuf> {
-    let file_name = Path::new(filename)
+fn sanitize_download_filename(filename: &str) -> (String, Option<&'static str>) {
+    let stripped: String = filename
+        .chars()
+        .filter(|ch| *ch != '\0' && !ch.is_control())
+        .collect();
+    let candidate = Path::new(&stripped)
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("tradejournal-download");
-    let extension = Path::new(file_name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .unwrap_or("");
+    let cleaned: String = candidate
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return ("tradejournal-download".to_string(), None);
+    }
+
+    let (raw_stem, raw_ext) = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) => (stem.trim().trim_matches('.'), ext.to_ascii_lowercase()),
+        None => (trimmed, String::new()),
+    };
+    let allowed_ext = match raw_ext.as_str() {
+        "json" => Some("json"),
+        "csv" => Some("csv"),
+        "zip" => Some("zip"),
+        _ => None,
+    };
+
+    let stem_source = if raw_stem.is_empty() || is_windows_reserved_name(raw_stem) {
+        "tradejournal-download"
+    } else {
+        raw_stem
+    };
+    let safe_stem: String = stem_source.chars().take(110).collect();
+    match allowed_ext {
+        Some(ext) => (format!("{safe_stem}.{ext}"), Some(ext)),
+        None => (safe_stem, None),
+    }
+}
+
+fn choose_download_path(app: &tauri::AppHandle, filename: &str) -> Option<PathBuf> {
+    let (file_name, allowed_ext) = sanitize_download_filename(filename);
 
     let mut dialog = rfd::FileDialog::new().set_file_name(file_name);
+    if let Some(main_window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&main_window);
+    }
     if let Ok(download_dir) = app.path().download_dir() {
         dialog = dialog.set_directory(download_dir);
     }
-    if extension == "json" {
-        dialog = dialog.add_filter("JSON", &["json"]);
-    } else if extension == "csv" {
-        dialog = dialog.add_filter("CSV", &["csv"]);
-    } else if extension == "zip" {
-        dialog = dialog.add_filter("ZIP", &["zip"]);
+    match allowed_ext {
+        Some("json") => dialog = dialog.add_filter("JSON", &["json"]),
+        Some("csv") => dialog = dialog.add_filter("CSV", &["csv"]),
+        Some("zip") => dialog = dialog.add_filter("ZIP", &["zip"]),
+        _ => {}
     }
 
     dialog.save_file()
@@ -1156,8 +1370,10 @@ fn choose_download_path(app: &tauri::AppHandle, filename: &str) -> Option<PathBu
 
 async fn choose_download_path_async(
     app: tauri::AppHandle,
+    state: &AppState,
     filename: String,
 ) -> Result<Option<PathBuf>, String> {
+    let _dialog_guard = state.dialog_lock.lock().await;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let dialog_app = app.clone();
     app.run_on_main_thread(move || {
@@ -1177,10 +1393,14 @@ async fn choose_download_path_async(
 #[tauri::command]
 async fn save_download(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     filename: String,
     content: String,
 ) -> Result<SaveDownloadResult, String> {
-    let Some(path) = choose_download_path_async(app, filename).await? else {
+    if content.len() > MAX_DIRECT_DOWNLOAD_BYTES {
+        return Err("Файл слишком большой для прямого сохранения (лимит 128 МБ).".to_string());
+    }
+    let Some(path) = choose_download_path_async(app, state.inner(), filename).await? else {
         return Ok(SaveDownloadResult {
             ok: true,
             canceled: true,
@@ -1204,10 +1424,14 @@ async fn save_download(
 #[tauri::command]
 async fn save_download_bytes(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     filename: String,
     content: String,
 ) -> Result<SaveDownloadResult, String> {
-    let Some(path) = choose_download_path_async(app, filename).await? else {
+    if content.len() > MAX_DIRECT_DOWNLOAD_BYTES.div_ceil(3) * 4 {
+        return Err("Файл слишком большой для прямого сохранения (лимит 128 МБ).".to_string());
+    }
+    let Some(path) = choose_download_path_async(app, state.inner(), filename).await? else {
         return Ok(SaveDownloadResult {
             ok: true,
             canceled: true,
@@ -1220,6 +1444,9 @@ async fn save_download_bytes(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(content.as_bytes())
             .map_err(|_| "Не удалось декодировать данные файла.".to_string())?;
+        if bytes.len() > MAX_DIRECT_DOWNLOAD_BYTES {
+            return Err("Файл слишком большой для прямого сохранения (лимит 128 МБ).".to_string());
+        }
         write_atomic(&path, &bytes)
             .map_err(|error| format!("Не удалось сохранить файл: {error}"))?;
         Ok::<(), String>(())
@@ -1234,7 +1461,23 @@ async fn save_download_bytes(
     })
 }
 
+fn purge_expired_staged_downloads(map: &mut HashMap<String, StagedDownload>) {
+    map.retain(|_, entry| entry.last_activity.elapsed() < STAGED_DOWNLOAD_TTL);
+}
+
+fn clear_all_staged_downloads(state: &AppState) {
+    let mut map = lock_or_recover(&state.staged_downloads);
+    map.clear();
+}
+
 fn begin_staged_download(state: &AppState, target_path: PathBuf) -> Result<String, String> {
+    {
+        let mut map = lock_or_recover(&state.staged_downloads);
+        purge_expired_staged_downloads(&mut map);
+        if map.len() >= MAX_STAGED_DOWNLOADS {
+            return Err("Слишком много незавершённых операций экспорта.".to_string());
+        }
+    }
     if let Some(directory) = target_path.parent() {
         fs::create_dir_all(directory)
             .map_err(|error| format!("Не удалось создать папку для экспорта: {error}"))?;
@@ -1251,7 +1494,9 @@ fn begin_staged_download(state: &AppState, target_path: PathBuf) -> Result<Strin
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let mut map = lock_or_recover(&state.staged_downloads);
-    if map.len() >= 16 {
+    purge_expired_staged_downloads(&mut map);
+    if map.len() >= MAX_STAGED_DOWNLOADS {
+        drop(file);
         let _ = fs::remove_file(&temp_path);
         return Err("Слишком много незавершённых операций экспорта.".to_string());
     }
@@ -1261,6 +1506,9 @@ fn begin_staged_download(state: &AppState, target_path: PathBuf) -> Result<Strin
             target_path,
             temp_path,
             writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+            written_bytes: 0,
+            last_activity: Instant::now(),
+            committed: false,
         },
     );
     Ok(token)
@@ -1274,26 +1522,50 @@ fn append_staged_download_chunk(
     if chunk_base64.len() > 8 * 1024 * 1024 {
         return Err("Слишком большой фрагмент экспорта.".to_string());
     }
+    {
+        let mut map = lock_or_recover(&state.staged_downloads);
+        purge_expired_staged_downloads(&mut map);
+        if !map.contains_key(token) {
+            return Err("Сессия экспорта не найдена.".to_string());
+        }
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk_base64.as_bytes())
         .map_err(|_| "Не удалось декодировать фрагмент файла.".to_string())?;
     let mut map = lock_or_recover(&state.staged_downloads);
-    let staged = map
-        .get_mut(token)
-        .ok_or_else(|| "Сессия экспорта не найдена.".to_string())?;
-    let writer = staged
-        .writer
-        .as_mut()
-        .ok_or_else(|| "Файл экспорта уже закрыт.".to_string())?;
-    writer
-        .write_all(&bytes)
-        .map_err(|error| format!("Не удалось записать фрагмент файла: {error}"))?;
+    purge_expired_staged_downloads(&mut map);
+    let write_res = {
+        let staged = map
+            .get_mut(token)
+            .ok_or_else(|| "Сессия экспорта не найдена.".to_string())?;
+        let next_total = staged.written_bytes.saturating_add(bytes.len() as u64);
+        if next_total > MAX_STAGED_DOWNLOAD_BYTES {
+            Err("Превышен максимальный размер файла экспорта (512 МБ).".to_string())
+        } else if let Some(writer) = staged.writer.as_mut() {
+            match writer.write_all(&bytes) {
+                Ok(()) => {
+                    staged.written_bytes = next_total;
+                    staged.last_activity = Instant::now();
+                    Ok(())
+                }
+                Err(error) => Err(format!("Не удалось записать фрагмент файла: {error}")),
+            }
+        } else {
+            Err("Файл экспорта уже закрыт.".to_string())
+        }
+    };
+    if let Err(err) = write_res {
+        // Removing from map invokes Drop, closing the handle and removing the .tmp file.
+        map.remove(token);
+        return Err(err);
+    }
     Ok(())
 }
 
 fn finish_staged_download(state: &AppState, token: &str) -> Result<String, String> {
     let mut staged = {
         let mut map = lock_or_recover(&state.staged_downloads);
+        purge_expired_staged_downloads(&mut map);
         map.remove(token)
             .ok_or_else(|| "Сессия экспорта не найдена.".to_string())?
     };
@@ -1306,28 +1578,21 @@ fn finish_staged_download(state: &AppState, token: &str) -> Result<String, Strin
                 .map_err(std::io::IntoInnerError::into_error)?;
             file.sync_all()?;
         }
-        fs::rename(&staged.temp_path, &staged.target_path)?;
+        rename_with_retry(&staged.temp_path, &staged.target_path)?;
         Ok(())
     })();
 
     if let Err(error) = finish_result {
-        drop(staged.writer.take());
-        let _ = fs::remove_file(&staged.temp_path);
         return Err(format!("Не удалось завершить сохранение файла: {error}"));
     }
 
+    staged.committed = true;
     Ok(staged.target_path.to_string_lossy().to_string())
 }
 
 fn abort_staged_download(state: &AppState, token: &str) {
-    let staged = {
-        let mut map = lock_or_recover(&state.staged_downloads);
-        map.remove(token)
-    };
-    if let Some(mut entry) = staged {
-        drop(entry.writer.take());
-        let _ = fs::remove_file(&entry.temp_path);
-    }
+    let mut map = lock_or_recover(&state.staged_downloads);
+    let _ = map.remove(token);
 }
 
 #[tauri::command]
@@ -1336,7 +1601,7 @@ async fn save_download_begin(
     state: State<'_, AppState>,
     filename: String,
 ) -> Result<DownloadBeginResult, String> {
-    let Some(path) = choose_download_path_async(app, filename).await? else {
+    let Some(path) = choose_download_path_async(app, state.inner(), filename).await? else {
         return Ok(DownloadBeginResult {
             ok: true,
             canceled: true,
@@ -1552,12 +1817,16 @@ async fn check_macos_update(current_version: String) -> Result<UpdateInfo, Strin
             .spawn()
             .map_err(|error| format!("Не удалось запустить проверку обновлений: {error}"))?;
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Не удалось открыть поток ответа проверки обновлений.".to_string())?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Не удалось открыть поток ответа проверки обновлений.".to_string());
+        };
         let stderr = child.stderr.take();
         let body_result = read_limited_utf8(stdout, MAX_MANIFEST_BYTES);
+        if body_result.is_err() {
+            let _ = child.kill();
+        }
         let stderr_text = stderr
             .map(|err_pipe| {
                 let mut err_buf = Vec::new();
@@ -1566,9 +1835,6 @@ async fn check_macos_update(current_version: String) -> Result<UpdateInfo, Strin
             })
             .unwrap_or_default();
 
-        if body_result.is_err() {
-            let _ = child.kill();
-        }
         let status = child
             .wait()
             .map_err(|error| format!("Не удалось завершить проверку обновлений: {error}"))?;
@@ -1739,6 +2005,7 @@ pub fn run() {
                 save_lock: Arc::new(Mutex::new(())),
                 last_auto_backup: Arc::new(Mutex::new(None)),
                 staged_downloads: Arc::new(Mutex::new(HashMap::new())),
+                dialog_lock: Arc::new(tauri::async_runtime::Mutex::new(())),
             });
             Ok(())
         })
@@ -1767,8 +2034,15 @@ pub fn run() {
             update_check,
             update_install
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TradeJournal");
+        .build(tauri::generate_context!())
+        .expect("error while building TradeJournal")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    clear_all_staged_downloads(&state);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1884,6 +2158,7 @@ mod tests {
                 save_lock: Arc::new(Mutex::new(())),
                 last_auto_backup: Arc::new(Mutex::new(None)),
                 staged_downloads: Arc::new(Mutex::new(HashMap::new())),
+                dialog_lock: Arc::new(tauri::async_runtime::Mutex::new(())),
             };
             Self { dir, state }
         }
@@ -2240,5 +2515,138 @@ mod tests {
         assert!(!is_allowed_release_url(
             "https://github.com/FamaSALO/tradejournal/releases/tag/v2.7.0-rc.1"
         ));
+    }
+
+    #[test]
+    fn reserved_device_names_and_unsafe_backup_names_are_rejected() {
+        for bad_id in [
+            "CON", "con", "NUL", "aux", "PRN", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            assert!(!valid_screenshot_id(bad_id), "should reject {bad_id}");
+            assert!(!valid_screenshot_file_name(&format!("{bad_id}.png")));
+        }
+        assert!(valid_screenshot_id("CON10"));
+        assert!(valid_screenshot_id("shot-1"));
+
+        assert!(valid_backup_name("journal-1700000000000-auto.json"));
+        assert!(valid_backup_name("journal-1700000000000-1-manual.json"));
+        assert!(valid_backup_name(
+            "journal-1700000000000-before-restore.json"
+        ));
+        assert!(!valid_backup_name("journal-123:ads.json"));
+        assert!(!valid_backup_name("journal-123\n-auto.json"));
+        assert!(!valid_backup_name("journal-123 auto.json"));
+        assert!(!valid_backup_name("journal-.json"));
+    }
+
+    #[test]
+    fn restore_backup_preserves_target_backup_if_journal_write_fails_at_quota() {
+        let store = TempStore::new("restore-quota-fail");
+        let oldest_raw = sample_journal("oldest");
+        let oldest_name = "journal-1000000000000-manual.json";
+        let oldest_path = store.state.paths.backups.join(oldest_name);
+        fs::write(&oldest_path, &oldest_raw).unwrap();
+
+        for i in 1..MAX_MANUAL_BACKUPS {
+            let path = store
+                .state
+                .paths
+                .backups
+                .join(format!("journal-1000000000{:03}-manual.json", i));
+            fs::write(&path, sample_journal(&format!("m-{i}"))).unwrap();
+        }
+        // Replace journal path with a non-empty directory so atomic rename fails.
+        fs::create_dir_all(store.state.paths.journal.join("blocker")).unwrap();
+
+        let err = restore_backup(&store.state, oldest_name).unwrap_err();
+        assert!(err.contains("Не удалось восстановить копию"));
+        assert!(
+            oldest_path.exists(),
+            "restored backup must not be pruned on failure"
+        );
+    }
+
+    #[test]
+    fn staged_download_enforces_limits_ttl_and_cleans_temp_files() {
+        let store = TempStore::new("staged-hardening");
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        // Reject invalid token before decoding invalid base64.
+        let err = append_staged_download_chunk(&store.state, "missing-token", "!!!not-base64!!!")
+            .unwrap_err();
+        assert!(err.contains("Сессия экспорта не найдена"));
+
+        // Enforce 512 MiB cumulative limit and clean up temp file on overflow.
+        let overflow_target = store.dir.join("overflow.zip");
+        let token = begin_staged_download(&store.state, overflow_target.clone()).unwrap();
+        let temp_path = {
+            let mut map = lock_or_recover(&store.state.staged_downloads);
+            let entry = map.get_mut(&token).unwrap();
+            entry.written_bytes = MAX_STAGED_DOWNLOAD_BYTES - 2;
+            entry.temp_path.clone()
+        };
+        assert!(temp_path.exists());
+        let overflow_err =
+            append_staged_download_chunk(&store.state, &token, &b64(b"1234")).unwrap_err();
+        assert!(overflow_err.contains("512 МБ"));
+        assert!(!temp_path.exists(), "temp file must be removed on overflow");
+
+        // Enforce MAX_STAGED_DOWNLOADS without leaving orphan temp files when full.
+        let mut tokens = Vec::new();
+        for i in 0..MAX_STAGED_DOWNLOADS {
+            let t =
+                begin_staged_download(&store.state, store.dir.join(format!("f-{i}.zip"))).unwrap();
+            tokens.push(t);
+        }
+        let before_tmps = fs::read_dir(&store.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert!(begin_staged_download(&store.state, store.dir.join("extra.zip")).is_err());
+        let after_tmps = fs::read_dir(&store.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(
+            before_tmps, after_tmps,
+            "must not create .tmp when cap is full"
+        );
+
+        // Clearing all staged downloads (as on RunEvent::Exit) drops and deletes every .tmp file.
+        clear_all_staged_downloads(&store.state);
+        let leftover_tmps: Vec<String> = fs::read_dir(&store.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tj-") && name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temps: {leftover_tmps:?}"
+        );
+    }
+
+    #[test]
+    fn sanitize_download_filename_strips_nul_and_enforces_extension_allowlist() {
+        assert_eq!(
+            sanitize_download_filename("backup\0.json"),
+            ("backup.json".to_string(), Some("json"))
+        );
+        assert_eq!(
+            sanitize_download_filename("../../evil.exe"),
+            ("evil".to_string(), None)
+        );
+        assert_eq!(
+            sanitize_download_filename("export.CSV"),
+            ("export.csv".to_string(), Some("csv"))
+        );
+        assert_eq!(
+            sanitize_download_filename("archive.zip"),
+            ("archive.zip".to_string(), Some("zip"))
+        );
+        assert_eq!(
+            sanitize_download_filename("CON.json"),
+            ("tradejournal-download.json".to_string(), Some("json"))
+        );
     }
 }

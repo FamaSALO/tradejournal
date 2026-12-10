@@ -1678,3 +1678,45 @@ test('FIX-11: preset bars update DOM in place without eating clicks, single-entr
   assert.equal(els['#calcBalance'].value, '50000');
   assert.equal(els['#calcRisk'].value, '0.5');
 });
+
+test('FIX-15: desktop-bridge serializes mutating storage operations through a single queue', async function () {
+  const order = [];
+  let releaseRestore;
+  const invoke = function (cmd) {
+    order.push('start:' + cmd);
+    if (cmd === 'storage_restore') {
+      return new Promise(function (resolve) {
+        releaseRestore = function () {
+          order.push('end:' + cmd);
+          resolve('{}');
+        };
+      });
+    }
+    return Promise.resolve().then(function () {
+      order.push('end:' + cmd);
+      return cmd === 'storage_cleanup_unused' ? { deleted_count: 0 } : true;
+    });
+  };
+  const { sandbox } = loadTradeJournal(['js/desktop-bridge.js'], {
+    globals: {
+      __TAURI__: { core: { invoke: invoke } },
+      navigator: { userAgent: 'Windows' }
+    }
+  });
+  const desk = sandbox.window.tradeJournalDesktop;
+  const pRestore = desk.restoreBackup('journal-1-manual.json');
+  const pSave = desk.save('{"version":4}');
+  const pCleanup = desk.cleanupUnusedScreenshots(['a.png'], []);
+  await new Promise(function (r) { setTimeout(r, 15); });
+  assert.deepEqual(order, ['start:storage_restore'], 'save and cleanup must wait for in-flight restoreBackup');
+  releaseRestore();
+  await Promise.all([pRestore, pSave, pCleanup]);
+  assert.deepEqual(order, [
+    'start:storage_restore',
+    'end:storage_restore',
+    'start:storage_save',
+    'end:storage_save',
+    'start:storage_cleanup_unused',
+    'end:storage_cleanup_unused'
+  ]);
+});
