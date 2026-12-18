@@ -31,8 +31,19 @@
     return ID_RE.test(id) ? id : '';
   }
 
+  function extractDataUrl(value) {
+    if (typeof value === 'string') return value;
+    if (value && typeof value === 'object' && typeof value.data === 'string') return value.data;
+    return '';
+  }
+
+  function extractCreatedAt(value) {
+    if (value && typeof value === 'object' && Number.isFinite(value.createdAt)) return value.createdAt;
+    return null;
+  }
+
   function dataUrlSize(value) {
-    return typeof value === 'string' ? value.length : 0;
+    return extractDataUrl(value).length;
   }
 
   function createBlobStore(adapter) {
@@ -48,7 +59,7 @@
         return Promise.reject(new Error(tr('Некорректное изображение скриншота.')));
       }
       const id = NS.utils.uid();
-      return Promise.resolve(adapter.put(id, value)).then(function () {
+      return Promise.resolve(adapter.put(id, { data: value, createdAt: Date.now() })).then(function () {
         return refFor(id);
       });
     }
@@ -57,7 +68,7 @@
       const id = idFromRef(ref);
       if (!id) return Promise.resolve('');
       return Promise.resolve(adapter.get(id)).then(function (value) {
-        return typeof value === 'string' ? value : '';
+        return extractDataUrl(value);
       }).catch(function (err) {
         console.warn('TradeJournal: не удалось прочитать скриншот из IndexedDB', err);
         return '';
@@ -78,7 +89,11 @@
     function list() {
       return Promise.resolve(adapter.list()).then(function (items) {
         return (Array.isArray(items) ? items : []).map(function (item) {
-          return { id: String(item.id), size: Math.max(0, Number(item.size) || 0) };
+          return {
+            id: String(item.id),
+            size: Math.max(0, Number(item.size) || 0),
+            createdAt: Number.isFinite(item.createdAt) ? item.createdAt : null
+          };
         });
       }).catch(function (err) {
         console.warn('TradeJournal: не удалось получить список скриншотов', err);
@@ -86,14 +101,23 @@
       });
     }
 
-    function gc(referenced) {
+    function gc(referenced, options) {
+      options = options || {};
+      const graceMs = Number.isFinite(options.graceMs) && options.graceMs > 0 ? options.graceMs : 0;
+      const now = Number.isFinite(options.now) ? options.now : Date.now();
       const keep = new Set();
       (referenced || []).forEach(function (value) {
         const id = idFromRef(value);
         if (id) keep.add(id);
       });
       return list().then(function (items) {
-        const orphans = items.filter(function (item) { return !keep.has(item.id); });
+        const orphans = items.filter(function (item) {
+          if (keep.has(item.id)) return false;
+          if (graceMs > 0 && Number.isFinite(item.createdAt) && (now - item.createdAt) < graceMs) {
+            return false;
+          }
+          return true;
+        });
         let deleted = 0;
         let bytes = 0;
         return orphans.reduce(function (chain, item) {
@@ -288,7 +312,11 @@
           request.onsuccess = function () {
             const cursor = request.result;
             if (!cursor) return;
-            items.push({ id: String(cursor.key), size: dataUrlSize(cursor.value) });
+            items.push({
+              id: String(cursor.key),
+              size: dataUrlSize(cursor.value),
+              createdAt: extractCreatedAt(cursor.value)
+            });
             cursor.continue();
           };
           request.onerror = function () { reject(request.error || tx.error || new Error(tr('Ошибка IndexedDB.'))); };

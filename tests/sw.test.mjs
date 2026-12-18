@@ -126,10 +126,11 @@ test('index.html does not load local scripts outside js/', function () {
   });
 });
 
-test('FIX-12: navigate handler does not cache HTTP 503 responses and falls back to cache', async function () {
+test('H-01: navigate handler serves cached HTML cache-first without fetching or overwriting CACHE_NAME', async function () {
   const listeners = new Map();
   const puts = [];
-  const cachedIndex = { status: 200, ok: true, type: 'basic', body: 'cached-index' };
+  let fetchCalls = 0;
+  const cachedIndex = { status: 200, ok: true, type: 'basic', body: 'cached-v2.6.7-index' };
   const cache = {
     addAll: function () { return Promise.resolve(); },
     put: function (req, res) {
@@ -137,9 +138,7 @@ test('FIX-12: navigate handler does not cache HTTP 503 responses and falls back 
       return Promise.resolve();
     },
     match: function (req) {
-      if (req === './index.html' || (req && req.url === 'https://example.test/')) {
-        return Promise.resolve(cachedIndex);
-      }
+      if (req === './index.html') return Promise.resolve(cachedIndex);
       return Promise.resolve(null);
     }
   };
@@ -150,10 +149,12 @@ test('FIX-12: navigate handler does not cache HTTP 503 responses and falls back 
       return { url: String(url), cache: options && options.cache };
     },
     fetch: function () {
+      fetchCalls += 1;
       return Promise.resolve({
-        status: 503,
-        ok: false,
+        status: 200,
+        ok: true,
         type: 'basic',
+        body: 'newer-release-html',
         clone: function () { return this; }
       });
     },
@@ -180,8 +181,93 @@ test('FIX-12: navigate handler does not cache HTTP 503 responses and falls back 
   });
   const res = await responsePromise;
   await Promise.all(waitPromises);
-  assert.equal(puts.length, 0, '503 navigate response must not overwrite cache');
-  assert.equal(res, cachedIndex, '503 navigate response should fall back to cached shell when available');
+  assert.equal(res, cachedIndex, 'navigate must serve cached HTML from CACHE_NAME');
+  assert.equal(fetchCalls, 0, 'navigate cache hit must not fetch newer HTML from network');
+  assert.equal(puts.length, 0, 'navigate must not overwrite CACHE_NAME');
+});
+
+test('H-01: navigate handler falls back to fetch on cache miss without caching HTTP 503 or overwriting CACHE_NAME', async function () {
+  const listeners = new Map();
+  const puts = [];
+  let nextFetchResult = function () {
+    return Promise.resolve({
+      status: 503,
+      ok: false,
+      type: 'basic',
+      clone: function () { return this; }
+    });
+  };
+  const cache = {
+    addAll: function () { return Promise.resolve(); },
+    put: function (req, res) {
+      puts.push({ req: req, res: res });
+      return Promise.resolve();
+    },
+    match: function () { return Promise.resolve(null); }
+  };
+  const waitPromises = [];
+  const sandbox = {
+    URL: URL,
+    Request: function Request(url, options) {
+      return { url: String(url), cache: options && options.cache };
+    },
+    fetch: function () { return nextFetchResult(); },
+    caches: {
+      open: function () { return Promise.resolve(cache); },
+      keys: function () { return Promise.resolve([]); },
+      delete: function () { return Promise.resolve(true); },
+      match: function (req) { return cache.match(req); }
+    },
+    self: {
+      location: { origin: 'https://example.test', href: 'https://example.test/sw.js' },
+      addEventListener: function (type, handler) { listeners.set(type, handler); },
+      clients: { claim: function () { return Promise.resolve(); } },
+      skipWaiting: function () {}
+    }
+  };
+  vm.runInNewContext(swSource, sandbox, { filename: 'sw.js' });
+
+  let responsePromise = null;
+  listeners.get('fetch')({
+    request: { method: 'GET', mode: 'navigate', url: 'https://example.test/' },
+    respondWith: function (p) { responsePromise = p; },
+    waitUntil: function (p) { waitPromises.push(p); }
+  });
+  const res503 = await responsePromise;
+  await Promise.all(waitPromises);
+  assert.equal(puts.length, 0, '503 navigate response must not be cached');
+  assert.equal(res503.status, 503);
+
+  nextFetchResult = function () {
+    return Promise.resolve({
+      status: 200,
+      ok: true,
+      type: 'basic',
+      body: 'network-html',
+      clone: function () { return this; }
+    });
+  };
+  let okPromise = null;
+  listeners.get('fetch')({
+    request: { method: 'GET', mode: 'navigate', url: 'https://example.test/' },
+    respondWith: function (p) { okPromise = p; },
+    waitUntil: function (p) { waitPromises.push(p); }
+  });
+  const res200 = await okPromise;
+  assert.equal(res200.status, 200);
+  assert.equal(puts.length, 0, 'cache miss navigate 200 must not overwrite CACHE_NAME');
+
+  nextFetchResult = function () {
+    return Promise.reject(new Error('offline'));
+  };
+  let errPromise = null;
+  listeners.get('fetch')({
+    request: { method: 'GET', mode: 'navigate', url: 'https://example.test/' },
+    respondWith: function (p) { errPromise = p; },
+    waitUntil: function (p) { waitPromises.push(p); }
+  });
+  const resOffline = await errPromise;
+  assert.equal(resOffline, null);
 });
 
 test('FIX-12: non-shell asset revalidation registers waitUntil and app-shell assets serve strictly from versioned cache', async function () {

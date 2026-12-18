@@ -29,7 +29,7 @@ export default [
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'script',
-      globals: Object.assign({}, globals.serviceworker, globals.browser)
+      globals: Object.assign({}, globals.serviceworker)
     },
     rules: {
       eqeqeq: ['warn', 'smart']

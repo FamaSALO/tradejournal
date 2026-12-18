@@ -302,10 +302,50 @@ fn map_upscale_response(code: u16, body: &str) -> Result<serde_json::Value, Stri
     }
 }
 
-fn upscale_get(api_key: &str, path: &str) -> Result<serde_json::Value, String> {
+fn build_curl_args(url: &str) -> [&str; 21] {
+    [
+        "-q",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--max-redirs",
+        "0",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        UPSCALE_TIMEOUT_SECS,
+        "--request",
+        "GET",
+        "--header",
+        "Accept: application/json",
+        "--write-out",
+        "\\n%{http_code}",
+        "--config",
+        "-",
+        url,
+    ]
+}
+
+fn build_curl_config(api_key: &str) -> Result<String, String> {
     if !valid_upscale_key(api_key) {
         return Err("Некорректный формат API-ключа Upscale.".to_string());
     }
+    Ok(format!("header = \"Authorization: Bearer {api_key}\"\n"))
+}
+
+fn format_curl_connect_error(stderr_text: &str, api_key: &str) -> String {
+    let detail = scrub_secret(stderr_text.trim(), api_key);
+    if detail.is_empty() {
+        "Не удалось подключиться к Upscale.".to_string()
+    } else {
+        format!("Не удалось подключиться к Upscale: {detail}")
+    }
+}
+
+fn upscale_get(api_key: &str, path: &str) -> Result<serde_json::Value, String> {
+    let config = build_curl_config(api_key)?;
     if !valid_endpoint_path(path) {
         return Err("Неизвестный запрос Upscale.".to_string());
     }
@@ -313,29 +353,7 @@ fn upscale_get(api_key: &str, path: &str) -> Result<serde_json::Value, String> {
 
     let mut command = Command::new(curl_binary());
     command
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "--max-redirs",
-            "0",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            UPSCALE_TIMEOUT_SECS,
-            "--request",
-            "GET",
-            "--header",
-            "Accept: application/json",
-            "--write-out",
-            "\\n%{http_code}",
-            "--config",
-            "-",
-            &url,
-        ])
+        .args(build_curl_args(&url))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -351,7 +369,6 @@ fn upscale_get(api_key: &str, path: &str) -> Result<serde_json::Value, String> {
         .map_err(|error| format!("Не удалось запустить запрос к Upscale: {error}"))?;
 
     // The secret header travels only through stdin, never through argv.
-    let config = format!("header = \"Authorization: Bearer {api_key}\"\n");
     let write_result = match child.stdin.take() {
         Some(mut stdin) => stdin.write_all(config.as_bytes()),
         None => Err(std::io::Error::other("stdin unavailable")),
@@ -385,12 +402,7 @@ fn upscale_get(api_key: &str, path: &str) -> Result<serde_json::Value, String> {
         return Err("Ответ Upscale слишком большой.".to_string());
     }
     if !status.success() {
-        let detail = scrub_secret(&stderr_text, api_key);
-        return Err(if detail.is_empty() {
-            "Не удалось подключиться к Upscale.".to_string()
-        } else {
-            format!("Не удалось подключиться к Upscale: {detail}")
-        });
+        return Err(format_curl_connect_error(&stderr_text, api_key));
     }
     let text =
         String::from_utf8(stdout).map_err(|_| "Ответ Upscale не является UTF-8.".to_string())?;
@@ -1155,6 +1167,130 @@ mod tests {
         );
         delete_fallback_secret(&paths, "acc1").unwrap();
         assert!(load_fallback_secret(&paths, "acc1").unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn try_symlink_file(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link).is_ok()
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = (original, link);
+            false
+        }
+    }
+
+    #[test]
+    fn curl_args_and_config_enforce_https_get_and_stdin_secret() {
+        let key = "usk_TestSecretKey_1234";
+        let url = "https://api.upscale.trade/v2/markets";
+        let args = build_curl_args(url);
+        assert!(args.windows(2).any(|pair| pair == ["--proto", "=https"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--proto-redir", "=https"]));
+        assert!(args.contains(&"--tlsv1.2"));
+        assert!(args.windows(2).any(|pair| pair == ["--max-redirs", "0"]));
+        assert!(args.windows(2).any(|pair| pair == ["--request", "GET"]));
+        assert!(args.windows(2).any(|pair| pair == ["--config", "-"]));
+        assert_eq!(args.last().copied(), Some(url));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("Authorization") || arg.contains("usk_")));
+
+        let config = build_curl_config(key).unwrap();
+        assert_eq!(
+            config,
+            format!("header = \"Authorization: Bearer {key}\"\n")
+        );
+        assert!(build_curl_config("bad_key").is_err());
+        assert!(build_curl_config("usk_newline\n123456").is_err());
+    }
+
+    #[test]
+    fn stderr_secret_scrubbing_redacts_secrets_and_handles_empty_stderr() {
+        let key = "usk_SecretToken_9999";
+        let err = format_curl_connect_error(
+            "  curl: (22) Authorization: Bearer usk_SecretToken_9999 failed for usk_SecretToken_9999  ",
+            key,
+        );
+        assert!(!err.contains(key));
+        assert_eq!(
+            err,
+            "Не удалось подключиться к Upscale: curl: (22) Authorization: Bearer *** failed for ***"
+        );
+        assert_eq!(
+            format_curl_connect_error("   \n\t ", key),
+            "Не удалось подключиться к Upscale."
+        );
+        assert_eq!(scrub_secret("unchanged", ""), "unchanged");
+    }
+
+    #[test]
+    fn fallback_secret_handles_overwrite_invalid_content_symlinks_and_permissions() {
+        let (dir, paths) = temp_paths("secret-edge");
+        let first_key = "usk_FirstKey_111111";
+        let second_key = "usk_SecondKey_22222";
+
+        store_fallback_secret(&paths, "acc-over", first_key).unwrap();
+        store_fallback_secret(&paths, "acc-over", second_key).unwrap();
+        assert_eq!(
+            load_fallback_secret(&paths, "acc-over").unwrap().as_deref(),
+            Some(second_key)
+        );
+        let secret_path = secret_fallback_path(&paths, "acc-over");
+        let leftover_tmps: Vec<String> = fs::read_dir(secrets_dir(&paths))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".tj-") && name.ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(secrets_dir(&paths))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Non-UTF-8 / corrupt ciphertext must return an error.
+        let corrupt_path = secret_fallback_path(&paths, "acc-corrupt");
+        fs::write(&corrupt_path, [0xFF, 0xFE, 0x00]).unwrap();
+        assert!(load_fallback_secret(&paths, "acc-corrupt").is_err());
+
+        // Invalid key format stored in fallback yields Ok(None) rather than returning an unsafe key.
+        store_fallback_secret(&paths, "acc-badfmt", "not-a-valid-usk-key").unwrap();
+        assert_eq!(load_fallback_secret(&paths, "acc-badfmt").unwrap(), None);
+
+        // Oversized fallback file is rejected by read_private_file.
+        let big_path = secret_fallback_path(&paths, "acc-big");
+        fs::write(&big_path, vec![b'a'; 17 * 1024]).unwrap();
+        assert!(read_private_file(&big_path).is_err());
+
+        // Symlinked secret file must be rejected by read_private_file.
+        let link_path = secret_fallback_path(&paths, "acc-link");
+        if try_symlink_file(&secret_path, &link_path) {
+            assert!(read_private_file(&link_path).is_err());
+        }
+
+        // Deleting an existing or already-missing key succeeds idempotently.
+        delete_fallback_secret(&paths, "acc-over").unwrap();
+        delete_fallback_secret(&paths, "acc-over").unwrap();
+        assert_eq!(load_fallback_secret(&paths, "acc-over").unwrap(), None);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

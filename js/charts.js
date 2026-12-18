@@ -224,6 +224,12 @@
     const pad = { l: 48, r: 12, t: 12, b: 24 };
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
+    if (plotW <= 0 || plotH <= 0) {
+      canvas._tjMove = null;
+      canvas._tjLeave = null;
+      hideTooltip(tooltip);
+      return;
+    }
 
     const values = new Array(points.length);
     for (let i = 0; i < points.length; i++) {
@@ -381,6 +387,12 @@
     const pad = { l: 54, r: 12, t: 14, b: 24 };
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
+    if (plotW <= 0 || plotH <= 0) {
+      canvas._tjMove = null;
+      canvas._tjLeave = null;
+      hideTooltip(tooltip);
+      return;
+    }
 
     const values = new Array(points.length);
     for (let i = 0; i < points.length; i++) values[i] = points[i].value;
@@ -419,36 +431,7 @@
 
     const isPositive = values[values.length - 1] >= values[0];
     const color = isPositive ? POS : NEG;
-
-    ctx.font = '9px ' + FONT;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (let i = 0; i <= gridLevels; i++) {
-      const value = gridValueAt(min, max, i, gridLevels);
-      const y = yAt(value);
-      ctx.strokeStyle = GRID;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(pad.l, Math.round(y) + 0.5);
-      ctx.lineTo(w - pad.r, Math.round(y) + 0.5);
-      ctx.stroke();
-      ctx.fillStyle = MUTED;
-      ctx.fillText(moneyTick(value), pad.l - 8, y);
-    }
-
     const labelCount = w < 420 ? 3 : 5;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = MUTED;
-    ctx.font = '9px ' + FONT;
-    const used = new Set();
-    for (let i = 0; i < labelCount; i++) {
-      const index = Math.round((i / (labelCount - 1)) * (points.length - 1));
-      if (used.has(index)) continue;
-      used.add(index);
-      const label = axisDate(points[index].label);
-      ctx.fillText(label, xAt(index), h - pad.b + 7);
-    }
 
     const areaGradient = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
     areaGradient.addColorStop(0, hexToRgba(color, 0.2));
@@ -593,6 +576,12 @@
     const pad = { l: 52, r: 10, t: 12, b: 25 };
     const plotW = w - pad.l - pad.r;
     const plotH = h - pad.t - pad.b;
+    if (plotW <= 0 || plotH <= 0) {
+      canvas._tjMove = null;
+      canvas._tjLeave = null;
+      hideTooltip(tooltip);
+      return;
+    }
 
     const values = new Array(points.length + 1);
     for (let i = 0; i < points.length; i++) values[i] = points[i].value;

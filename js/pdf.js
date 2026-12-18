@@ -76,7 +76,10 @@
       const hPt = Number(page.heightPt || A4_HEIGHT_PT).toFixed(2);
       const wPx = Math.max(1, Math.round(Number(page.widthPx || PAGE_W)));
       const hPx = Math.max(1, Math.round(Number(page.heightPx || PAGE_H)));
-      const jpeg = page.jpegBytes instanceof Uint8Array ? page.jpegBytes : new Uint8Array(page.jpegBytes || 0);
+      const rawBytes = page.jpegBytes;
+      const jpeg = ArrayBuffer.isView(rawBytes)
+        ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+        : new Uint8Array(rawBytes || 0);
 
       const pageObjId = 3 + i * 3;
       const contentObjId = pageObjId + 1;
@@ -471,6 +474,7 @@
         const titleH = note.title ? 26 : 0;
         const cardH = Math.max(76, 44 + titleH + bodyLines.length * 23 + 14);
 
+        ensureSpace(80);
         if (cardH <= CONTENT_BOTTOM - MARGIN_TOP && y + cardH > CONTENT_BOTTOM) {
           newPage();
         }
@@ -493,15 +497,17 @@
         }
         ctx.fillStyle = '#334155';
         ctx.font = '400 16px ' + FONT_FAMILY;
+        let brokePage = false;
         for (let li = 0; li < bodyLines.length; li++) {
           if (ny + 24 > CONTENT_BOTTOM) {
             newPage();
+            brokePage = true;
             ny = y + 16;
           }
           ctx.fillText(bodyLines[li], MARGIN_X + 16, ny);
           ny += 23;
         }
-        y = Math.max(y + cardH + 12, ny + 18);
+        y = brokePage ? (ny + 18) : Math.max(y + cardH + 12, ny + 18);
       });
     }
 
@@ -544,6 +550,7 @@
 
   NS.pdf = {
     buildPdfFromJpegs: buildPdfFromJpegs,
+    renderReportCanvases: renderReportCanvases,
     generatePeriodReportPdf: generatePeriodReportPdf
   };
 })();

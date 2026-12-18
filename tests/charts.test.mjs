@@ -213,3 +213,43 @@ test('charts handle 150k points without stack overflow and survive Infinity/1e30
   ]);
   assert.ok(Date.now() - start < 2000, 'charts must not hang on extreme/non-finite values');
 });
+
+test('L-02: narrow canvases with plotW <= 0 return cleanly and ignore hover events', function () {
+  const charts = loadCharts(true);
+  const narrow = makeCanvas(40, 220, true);
+  const eqPoints = [
+    { label: '2026-01-01', value: 10000 },
+    { label: '2026-01-02', value: 10100 }
+  ];
+  const ddPoints = [
+    { label: '2026-01-01', value: 0, dd: 0, ddPct: 0 },
+    { label: '2026-01-02', value: -5, dd: 500, ddPct: 5 }
+  ];
+  const barPoints = [
+    { label: '2026-01-01', value: 100 },
+    { label: '2026-01-02', value: -50 }
+  ];
+
+  // First render wide to attach a hover handler, then shrink to narrow (plotW <= 0)
+  let width = 400;
+  narrow.canvas.getBoundingClientRect = function () {
+    return { left: 0, top: 0, width: width, height: 220 };
+  };
+  charts.equity(narrow.canvas, eqPoints);
+  narrow.listeners.get('pointerdown')({ clientX: 200, clientY: 100 });
+  assert.equal(narrow.classes.has('show'), true);
+
+  width = 40;
+  charts.equity(narrow.canvas, eqPoints);
+  assert.equal(narrow.classes.has('show'), false);
+  narrow.listeners.get('pointerdown')({ clientX: 20, clientY: 100 });
+  assert.equal(narrow.classes.has('show'), false);
+
+  charts.drawdown(narrow.canvas, ddPoints);
+  narrow.listeners.get('pointermove')({ clientX: 20, clientY: 100 });
+  assert.equal(narrow.classes.has('show'), false);
+
+  charts.bars(narrow.canvas, barPoints);
+  narrow.listeners.get('pointermove')({ clientX: 20, clientY: 100 });
+  assert.equal(narrow.classes.has('show'), false);
+});

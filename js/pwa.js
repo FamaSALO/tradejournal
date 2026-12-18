@@ -54,8 +54,9 @@
 
   function applyUpdate() {
     updateRequested = true;
-    if (waitingWorker) {
-      waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+    const target = (registration && registration.waiting) || waitingWorker;
+    if (target && target.state === 'installed') {
+      target.postMessage({ type: 'SKIP_WAITING' });
       return;
     }
     location.reload();

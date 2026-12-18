@@ -152,7 +152,10 @@
     });
   }
 
+  let memoryPrefs = null;
+
   function read() {
+    if (memoryPrefs) return normalize(memoryPrefs);
     try {
       const raw = localStorage.getItem(KEY);
       return normalize(raw ? JSON.parse(raw) : {});
@@ -179,7 +182,6 @@
     const panel = state.panel || base.panel;
     const lightBg = luminance(bg) > 0.22;
     const lightPanel = luminance(panel) > 0.22;
-    const lightSurface = lightBg || lightPanel;
     const text = lightBg ? '#1a2633' : '#e9eff7';
     const muted = lightBg ? '#4c5c6f' : '#8fa1b8';
     const muted2 = lightBg ? '#526275' : '#7c8fa6';
@@ -225,7 +227,7 @@
     root.style.setProperty('--input-bg', shade(panel, lightPanel ? -0.02 : -0.055));
     root.style.setProperty('--hover-bg', rgba(lightBg ? '#1a2633' : '#ffffff', lightBg ? 0.055 : 0.035));
     root.style.setProperty('--hover-bg-strong', rgba(lightBg ? '#1a2633' : '#ffffff', lightBg ? 0.09 : 0.06));
-    if (lightSurface) {
+    if (lightPanel) {
       root.style.setProperty('--green', '#067a57');
       root.style.setProperty('--green-2', '#087a59');
       root.style.setProperty('--green-soft', 'rgba(6, 122, 87, 0.1)');
@@ -283,7 +285,12 @@
       }
     }
     const next = normalize(merged);
-    try { localStorage.setItem(KEY, JSON.stringify(next)); } catch (err) { /* storage can be unavailable */ }
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next));
+      memoryPrefs = null;
+    } catch (err) {
+      memoryPrefs = next;
+    }
     apply(next);
     return next;
   }
@@ -292,7 +299,12 @@
     const current = read();
     const keepLanguage = !!(options && options.keepLanguage);
     const next = normalize(keepLanguage ? { lang: current.lang } : {});
-    try { localStorage.setItem(KEY, JSON.stringify(next)); } catch (err) { /* ignore */ }
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next));
+      memoryPrefs = null;
+    } catch (err) {
+      memoryPrefs = next;
+    }
     apply(next);
     return next;
   }

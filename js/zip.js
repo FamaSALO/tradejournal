@@ -35,8 +35,13 @@
   }
 
   function asBytes(value) {
-    if (value instanceof Uint8Array) return value;
-    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) {
+      if (value instanceof Uint8Array) return value;
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') {
+      return new Uint8Array(value);
+    }
     if (Array.isArray(value)) return new Uint8Array(value);
     return utf8(value);
   }
@@ -516,7 +521,7 @@
 
   var DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp);base64,([a-z0-9+/=]+)$/i;
   var ZIP_SHOT_REF_RE = /^zip:(screenshots\/[a-z0-9_-]{1,80}\.(?:png|jpe?g|webp))$/i;
-  var MAX_ZIP_SHOT_BYTES = 8 * 1024 * 1024;
+  var MAX_ZIP_SHOT_BYTES = 5.5 * 1024 * 1024;
 
   function base64ToBytes(b64) {
     var binary = atob(b64);
@@ -711,6 +716,7 @@
     readJournal: readJournal,
     MAX_ENTRIES: MAX_ENTRIES,
     MAX_TOTAL_SIZE: MAX_TOTAL_SIZE,
-    MAX_ENTRY_SIZE: MAX_ENTRY_SIZE
+    MAX_ENTRY_SIZE: MAX_ENTRY_SIZE,
+    MAX_ZIP_SHOT_BYTES: MAX_ZIP_SHOT_BYTES
   };
 })();

@@ -27,7 +27,14 @@ function memoryAdapter() {
     },
     list: function () {
       return Promise.resolve(Array.from(data.entries()).map(function (entry) {
-        return { id: entry[0], size: entry[1].length };
+        const val = entry[1];
+        const size = typeof val === 'string'
+          ? val.length
+          : (val && typeof val.data === 'string' ? val.data.length : 0);
+        const createdAt = val && typeof val === 'object' && Number.isFinite(val.createdAt)
+          ? val.createdAt
+          : null;
+        return { id: entry[0], size: size, createdAt: createdAt };
       }));
     },
     persist: function () {
@@ -196,7 +203,9 @@ test('web migration moves embedded screenshots to IndexedDB', async function () 
   assert.ok(adapter.calls.get >= 1, 'migration must verify the stored blob with a get');
   assert.ok(normalized.screenshot.startsWith('idb:screenshots/'));
   assert.equal(adapter.data.size, 1);
-  assert.equal(adapter.data.get(loaded.TJ.blobStore.idFromRef(normalized.screenshot)), PNG);
+  const storedRecord = adapter.data.get(loaded.TJ.blobStore.idFromRef(normalized.screenshot));
+  assert.equal(storedRecord.data, PNG);
+  assert.equal(Number.isFinite(storedRecord.createdAt), true);
 
   const raw = await store.getRaw();
   assert.equal(raw.includes(PNG), false);
@@ -348,6 +357,9 @@ test('a fresh session collects screenshots left by earlier undo history', async 
   await first.TJ.store.save();
   assert.equal(adapter.data.has(oldId), true);
 
+  // Simulate elapsed grace period (> 5 min) from previous session
+  adapter.data.get(oldId).createdAt = Date.now() - 6 * 60 * 1000;
+
   const second = createStore(adapter);
   const result = await second.TJ.store.gcScreenshots();
   assert.equal(result.deleted, 1);
@@ -373,6 +385,8 @@ test('garbage collection keeps screenshots referenced by another account', async
 
   store.state.trades = [];
   await store.save();
+
+  adapter.data.get(idA).createdAt = Date.now() - 6 * 60 * 1000;
 
   const second = createStore(adapter);
   await second.TJ.store.replaceData({
@@ -845,8 +859,178 @@ test('saveScreenshot and localStorage drafts protect screenshots from GC across 
   reloaded.TJ.blobStore.configure(blobAdapter);
   reloaded.TJ.blobStore.configureJournal(journalAdapter);
   await reloaded.TJ.store.load();
+  // Within the 5-minute grace period, another tab/session must not delete a fresh upload.
+  await reloaded.TJ.store.gcScreenshots();
+  assert.equal(blobAdapter.data.has(draftId), true);
+  assert.equal(blobAdapter.data.has(openModalId), true);
+
+  // Once older than the grace period, only the draft screenshot stays protected.
+  blobAdapter.data.get(openModalId).createdAt = Date.now() - 6 * 60 * 1000;
   await reloaded.TJ.store.gcScreenshots();
 
   assert.equal(blobAdapter.data.has(draftId), true);
   assert.equal(blobAdapter.data.has(openModalId), false);
+});
+
+test('createIdbAdapter handles onupgradeneeded, put, get, remove and list cursor (H-04)', async function () {
+  const loaded = loadTradeJournal();
+  const stores = new Map();
+  let upgradeCalls = 0;
+
+  const fakeIndexedDB = {
+    open: function () {
+      const req = {};
+      queueMicrotask(function () {
+        const db = {
+          objectStoreNames: {
+            contains: function (name) { return stores.has(name); }
+          },
+          createObjectStore: function (name) {
+            stores.set(name, new Map());
+          },
+          close: function () {},
+          transaction: function (storeName) {
+            const tx = {};
+            const map = stores.get(storeName);
+            tx.objectStore = function () {
+              return {
+                put: function (value, id) {
+                  const r = {};
+                  queueMicrotask(function () {
+                    map.set(id, value);
+                    r.result = id;
+                    if (r.onsuccess) r.onsuccess();
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return r;
+                },
+                get: function (id) {
+                  const r = {};
+                  queueMicrotask(function () {
+                    r.result = map.get(id);
+                    if (r.onsuccess) r.onsuccess();
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return r;
+                },
+                delete: function (id) {
+                  const r = {};
+                  queueMicrotask(function () {
+                    map.delete(id);
+                    if (r.onsuccess) r.onsuccess();
+                    if (tx.oncomplete) tx.oncomplete();
+                  });
+                  return r;
+                },
+                openCursor: function () {
+                  const r = {};
+                  const entries = Array.from(map.entries());
+                  let idx = 0;
+                  function step() {
+                    queueMicrotask(function () {
+                      if (idx >= entries.length) {
+                        r.result = null;
+                        if (r.onsuccess) r.onsuccess();
+                        if (tx.oncomplete) tx.oncomplete();
+                        return;
+                      }
+                      const [key, value] = entries[idx++];
+                      r.result = {
+                        key: key,
+                        value: value,
+                        continue: step
+                      };
+                      if (r.onsuccess) r.onsuccess();
+                    });
+                  }
+                  step();
+                  return r;
+                }
+              };
+            };
+            return tx;
+          }
+        };
+        req.result = db;
+        if (typeof req.onupgradeneeded === 'function' && !stores.has('screenshots')) {
+          upgradeCalls++;
+          req.onupgradeneeded();
+        }
+        if (typeof req.onsuccess === 'function') req.onsuccess();
+      });
+      return req;
+    }
+  };
+
+  const adapter = loaded.TJ.blobStore.createIdbAdapter({ indexedDB: fakeIndexedDB });
+  const blobStore = loaded.TJ.blobStore.createBlobStore(adapter);
+
+  const ref = await blobStore.save(PNG);
+  const id = loaded.TJ.blobStore.idFromRef(ref);
+  assert.equal(upgradeCalls, 1);
+  assert.equal(stores.has('screenshots'), true);
+  assert.equal(await blobStore.load(ref), PNG);
+
+  // Also seed a legacy string record directly in the IDB store to test cursor backward compatibility
+  await adapter.put('legacy-shot', PNG);
+  const items = await blobStore.list();
+  assert.equal(items.length, 2);
+  const savedItem = items.find(function (item) { return item.id === id; });
+  const legacyItem = items.find(function (item) { return item.id === 'legacy-shot'; });
+  assert.equal(savedItem.size, PNG.length);
+  assert.equal(Number.isFinite(savedItem.createdAt), true);
+  assert.equal(legacyItem.size, PNG.length);
+  assert.equal(legacyItem.createdAt, null);
+
+  assert.equal(await blobStore.remove(ref), true);
+  assert.equal(await blobStore.load(ref), '');
+  assert.equal((await blobStore.list()).length, 1);
+});
+
+test('M-04: cross-tab gcScreenshots respects graceMs and migrateScreenshotData protects session refs', async function () {
+  const blobAdapter = memoryAdapter();
+  const journalAdapter = memoryAdapter();
+  const sharedStorage = loadTradeJournal().storage;
+
+  // 1) Direct blobs.gc skips records within graceMs and deletes expired/legacy ones
+  const direct = loadTradeJournal().TJ.blobStore.createBlobStore(blobAdapter);
+  const freshRef = await direct.save(PNG);
+  const oldRef = await direct.save(PNG);
+  const freshId = loadTradeJournal().TJ.blobStore.idFromRef(freshRef);
+  const oldId = loadTradeJournal().TJ.blobStore.idFromRef(oldRef);
+  const now = Date.now();
+  blobAdapter.data.get(freshId).createdAt = now - 60 * 1000;
+  blobAdapter.data.get(oldId).createdAt = now - 10 * 60 * 1000;
+  await blobAdapter.put('legacy-orphan', PNG);
+
+  const gcRes = await direct.gc([], { graceMs: 5 * 60 * 1000, now: now });
+  assert.equal(gcRes.deleted, 2);
+  assert.equal(blobAdapter.data.has(freshId), true);
+  assert.equal(blobAdapter.data.has(oldId), false);
+  assert.equal(blobAdapter.data.has('legacy-orphan'), false);
+
+  // 2) Cross-tab race: Tab A uploads screenshot (not yet saved to journal); Tab B saves & runs gcScreenshots
+  const tabA = loadTradeJournal(null, { storage: sharedStorage });
+  tabA.TJ.blobStore.configure(blobAdapter);
+  tabA.TJ.blobStore.configureJournal(journalAdapter);
+  const tabB = loadTradeJournal(null, { storage: sharedStorage });
+  tabB.TJ.blobStore.configure(blobAdapter);
+  tabB.TJ.blobStore.configureJournal(journalAdapter);
+
+  const tabARef = await tabA.TJ.store.saveScreenshot(PNG);
+  const tabAId = tabA.TJ.blobStore.idFromRef(tabARef);
+  await tabB.TJ.store.save();
+  assert.equal(blobAdapter.data.has(tabAId), true);
+
+  // 3) Migrated refs are added to sessionScreenshotRefs so same-session trade deletion keeps undo safety
+  const migratedTab = loadTradeJournal();
+  const migAdapter = memoryAdapter();
+  migratedTab.TJ.blobStore.configure(migAdapter);
+  migratedTab.TJ.blobStore.configureJournal(memoryAdapter());
+  migratedTab.TJ.store.state.trades = [migratedTab.TJ.store.normalizeTrade(trade())];
+  assert.equal(await migratedTab.TJ.store.migrateScreenshots(), 1);
+  const migId = migratedTab.TJ.blobStore.idFromRef(migratedTab.TJ.store.state.trades[0].screenshot);
+  migratedTab.TJ.store.state.trades = [];
+  await migratedTab.TJ.store.save();
+  assert.equal(migAdapter.data.has(migId), true);
 });

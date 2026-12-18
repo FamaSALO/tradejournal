@@ -163,3 +163,39 @@ test('price and qty preserve precision for FX pipettes and micro-cap crypto (FIN
   assert.equal(en.qty(0.000125), '0.000125');
   assert.equal(en.qty(1.23456), '1.2346');
 });
+
+test('M-01: untrimmed timeZone strings do not throw in formatter or offset helpers', function () {
+  assert.equal(U.validTimeZone(' Europe/Moscow '), true);
+  const utc = U.zonedToUtc('2026-01-15', '14:30', ' Europe/Moscow ');
+  assert.equal(utc, '2026-01-15T11:30:00.000Z');
+  const zoned = U.utcToZoned(utc, ' Europe/Moscow ');
+  assert.deepEqual(JSON.parse(JSON.stringify(zoned)), { date: '2026-01-15', time: '14:30' });
+  assert.equal(U.timeZoneOffsetLabel(' Europe/Moscow ', new Date('2026-01-15T12:00:00.000Z')), 'UTC+03:00');
+  assert.match(U.todayISO(' UTC '), /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(U.nowTime(' UTC '), /^\d{2}:\d{2}$/);
+});
+
+test('L-01: TJ.WEEKDAY_LABELS reflects runtime language switches', function () {
+  const doc = fakeDocument();
+  const storage = {
+    values: new Map(),
+    getItem: function (k) { return this.values.has(k) ? this.values.get(k) : null; },
+    setItem: function (k, v) { this.values.set(k, String(v)); },
+    removeItem: function (k) { this.values.delete(k); }
+  };
+  const { TJ: loaded } = loadTradeJournal(
+    ['js/preferences.js', 'js/i18n-en.js', 'js/i18n.js', 'js/utils.js'],
+    {
+      globals: {
+        document: doc,
+        NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 }
+      },
+      storage: storage
+    }
+  );
+  assert.deepEqual(Array.from(loaded.WEEKDAY_LABELS), ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']);
+  loaded.i18n.setLanguage('en');
+  assert.deepEqual(Array.from(loaded.WEEKDAY_LABELS), ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+  loaded.i18n.setLanguage('ru');
+  assert.deepEqual(Array.from(loaded.WEEKDAY_LABELS), ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']);
+});

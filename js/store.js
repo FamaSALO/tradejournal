@@ -368,14 +368,21 @@
       }
     }
 
-    allocateExitFees(exits, trade.fees, trade.qty);
+    const explicitFeeSum = exits.reduce(function (sum, exit) { return sum + exit.fees; }, 0);
+    const hasExplicitFees = exits.some(function (exit) { return exit.fees > 0; });
+    const preserveFees = !!(trade && trade.preserveExitFees) ||
+      (hasExplicitFees && Math.abs(explicitFeeSum - Math.max(0, (trade && trade.fees) || 0)) <= 1e-6);
+    if (!preserveFees) {
+      allocateExitFees(exits, trade.fees, trade.qty);
+    }
     return exits;
   }
 
   function normalizeTrade(raw, options) {
     if (!raw || typeof raw !== 'object') return null;
     options = options || {};
-    const timeZone = U.validTimeZone(options.timeZone) ? options.timeZone : U.systemTimeZone();
+    const rawZone = typeof options.timeZone === 'string' ? options.timeZone.trim() : '';
+    const timeZone = U.validTimeZone(rawZone) ? rawZone : U.systemTimeZone();
     const rawDate = U.validDateISO(raw.date);
     const rawTime = U.validTimeHM(raw.time);
     let timeUtc = U.normalizeUtc(raw.timeUtc);
@@ -421,15 +428,19 @@
     } else if (qty !== null && qty <= 0) {
       return null;
     }
-    let fees = boundedNum(raw.fees);
+    const feesOmitted = raw.fees === undefined || raw.fees === null || raw.fees === '';
+    let fees = feesOmitted ? null : boundedNum(raw.fees);
+    const multiplier = normalizeMultiplier(raw.multiplier);
+    const exits = normalizeExits(raw, {
+      date: date,
+      qty: qty,
+      fees: fees === null ? 0 : Math.max(0, fees),
+      preserveExitFees: fees === null
+    });
     if (fees === null) {
-      fees = (Array.isArray(raw.exits) ? raw.exits : []).reduce(function (sum, exit) {
-        return sum + Math.max(0, boundedNum(exit && exit.fees) || 0);
-      }, 0);
+      fees = exits.reduce(function (sum, exit) { return sum + exit.fees; }, 0);
     }
     fees = Math.max(0, fees || 0);
-    const multiplier = normalizeMultiplier(raw.multiplier);
-    const exits = normalizeExits(raw, { date: date, qty: qty, fees: fees });
     const fullyClosed = qty !== null && qty > 0 && sumExitQty(exits) >= qty - QTY_EPSILON;
     // A malformed legacy trade may have an exit price but no quantity. Keep the
     // original exit value instead of dropping data that cannot become a canonical exit.
@@ -640,6 +651,7 @@
     const risk = U.parseNum(raw.riskPercent);
     const daily = U.parseNum(raw.dailyLossLimit);
     const maxTrades = U.parseNum(raw.maxTradesPerDay);
+    const rawTimezone = typeof raw.timezone === 'string' ? raw.timezone.trim() : '';
     const settings = {
       currency: currency || '$',
       startBalance: startBalance !== null && startBalance >= 0 ? startBalance : 10000,
@@ -647,7 +659,7 @@
       riskBase: raw.riskBase === 'initial' ? 'initial' : 'current',
       dailyLossLimit: daily !== null && daily >= 0 ? U.clamp(daily, 0, 100) : 3,
       maxTradesPerDay: maxTrades !== null && maxTrades >= 0 ? U.clamp(Math.round(maxTrades), 0, 100) : 3,
-      timezone: U.validTimeZone(raw.timezone) ? raw.timezone : U.systemTimeZone(),
+      timezone: U.validTimeZone(rawTimezone) ? rawTimezone : U.systemTimeZone(),
       sessions: U.normalizeSessions(raw.sessions),
       feePresets: normalizeFeePresets(raw.feePresets),
       checklist: normalizeChecklistRules(raw.checklist)
@@ -813,7 +825,7 @@
       });
     });
 
-    stats.tradesDropped = stats.missingSymbols + stats.invalidDates;
+    stats.tradesDropped = stats.trades - stats.tradesAccepted;
     stats.notesDropped = stats.notes - stats.notesAccepted;
     return stats;
   }
@@ -1210,8 +1222,10 @@
   }
 
   function addAccount(name) {
+    if (root.accounts.length >= MAX_ACCOUNTS) return null;
     const current = activeAccount();
     const settings = Object.assign({}, DEFAULT_SETTINGS, current ? current.settings : {});
+    delete settings.upscale;
     const account = createAccount(name, settings, root.accounts.length);
     root.accounts.push(account);
     root.activeAccountId = account.id;
@@ -1345,6 +1359,7 @@
             var roundtrip = await blobs.load(ref);
             if (!roundtrip) throw new Error('Round-trip check failed');
             item.src = ref;
+            sessionScreenshotRefs.add(ref);
             changed++;
           } catch (err) {
             console.warn('TradeJournal: не удалось перенести скриншот в IndexedDB', err);
@@ -1407,7 +1422,7 @@
     refs.forEach(function (ref) { sessionScreenshotRefs.add(ref); });
     const keep = new Set(sessionScreenshotRefs);
     draftScreenshotRefs(IDB_SCREENSHOT_RE).forEach(function (ref) { keep.add(ref); });
-    return blobs.gc(Array.from(keep));
+    return blobs.gc(Array.from(keep), { graceMs: 5 * 60 * 1000 });
   }
 
   function requestPersistentStorage() {
@@ -1589,14 +1604,16 @@
     const dir = trade.side === 'short' ? -1 : 1;
     const multiplier = normalizeMultiplier(trade.multiplier);
     let pnl = 0;
+    let validCount = 0;
     exits.forEach(function (exit) {
       const exitQty = U.parseNum(exit.qty);
       const exitPrice = U.parseNum(exit.price);
       if (exitQty === null || exitQty <= 0 || exitPrice === null) return;
+      validCount++;
       const fees = Math.max(0, U.parseNum(exit.fees) || 0);
       pnl += (exitPrice - entry) * exitQty * multiplier * dir - fees;
     });
-    return pnl;
+    return validCount > 0 ? pnl : null;
   }
 
   // Daily views are based on the day a position was exited. A trade can
@@ -1735,7 +1752,13 @@
     const entry = U.parseNum(trade.entry);
     const stop = U.parseNum(trade.stop);
     let quantity = U.parseNum(trade.qty);
-    if (!(options && options.full) && isPartial(trade)) quantity = exitedQty(trade);
+    const exits = tradeExits(trade);
+    if (!(options && options.full) && exits.length) {
+      const exited = exitedQty(trade);
+      if (isPartial(trade) || (quantity !== null && exited > quantity)) {
+        quantity = exited;
+      }
+    }
     if (entry === null || stop === null || quantity === null || quantity <= 0) return null;
     const dir = trade.side === 'short' ? -1 : 1;
     const diff = (entry - stop) * dir;
@@ -2185,6 +2208,7 @@
     MAX_FEE_PRESETS: MAX_FEE_PRESETS,
     MAX_CHECKLIST: MAX_CHECKLIST,
     MAX_SCREENSHOTS: MAX_SCREENSHOTS,
+    MAX_ACCOUNTS: MAX_ACCOUNTS,
     MULTIPLIER_MIN: MULTIPLIER_MIN,
     MULTIPLIER_MAX: MULTIPLIER_MAX,
     QTY_EPSILON: QTY_EPSILON,

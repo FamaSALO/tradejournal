@@ -1098,3 +1098,128 @@ test('FIX-18: Web with IndexedDB imports 4MB desktop screenshot without dropping
   assert.equal(stats.screenshotsTooLarge, 0);
   assert.equal(stats.screenshots, 1);
 });
+
+test('M-01: store trims untrimmed timezone in normalizeTrade and normalizeSettings', function () {
+  const { TJ: fresh } = loadTradeJournal();
+  const s = fresh.store;
+
+  s.state.settings = { timezone: '  Europe/Moscow  ' };
+  assert.equal(s.state.settings.timezone, 'Europe/Moscow');
+
+  const t = s.normalizeTrade({
+    id: 'tz-trim',
+    date: '2026-01-15',
+    time: '14:30',
+    symbol: 'EURUSD',
+    side: 'long',
+    entry: 1.1,
+    qty: 1
+  }, { timeZone: '  America/New_York  ' });
+  assert.equal(t.timeUtc, '2026-01-15T19:30:00.000Z');
+  assert.equal(t.date, '2026-01-15');
+  assert.equal(t.time, '14:30');
+});
+
+test('M-02: analyzeImport counts all dropped trades including negative entry, zero qty, and oversized numbers', function () {
+  const stats = store.analyzeImport({
+    accounts: [{
+      trades: [
+        { date: '2026-01-05', symbol: 'BTC', side: 'long', entry: 100, qty: 1 },
+        { date: '2026-01-05', symbol: 'BTC', side: 'long', entry: -10, qty: 1 },
+        { date: '2026-01-05', symbol: 'BTC', side: 'long', entry: 100, qty: 0 },
+        { date: '2026-01-05', symbol: 'BTC', side: 'long', entry: 1e20, qty: 1 },
+        { date: '2026-01-05', symbol: '', side: 'long', entry: 100, qty: 1 },
+        { date: '2026-02-31', symbol: 'BTC', side: 'long', entry: 100, qty: 1 }
+      ],
+      notes: []
+    }]
+  });
+  assert.equal(stats.trades, 6);
+  assert.equal(stats.tradesAccepted, 1);
+  assert.equal(stats.tradesDropped, 5);
+});
+
+test('M-03: addAccount enforces MAX_ACCOUNTS and omits upscale settings from cloned active account', function () {
+  const { TJ: fresh } = loadTradeJournal();
+  const s = fresh.store;
+  assert.equal(s.MAX_ACCOUNTS, 50);
+
+  s.state.settings = Object.assign({}, s.state.settings, {
+    currency: '€',
+    riskPercent: 2.5,
+    upscale: { accountId: 'up-123', autoSync: true, intervalSec: 30 }
+  });
+
+  const second = s.addAccount('Second');
+  assert.ok(second);
+  assert.equal(second.settings.currency, '€');
+  assert.equal(second.settings.riskPercent, 2.5);
+  assert.equal(second.settings.upscale, undefined);
+
+  while (s.state.accounts.length < s.MAX_ACCOUNTS) {
+    assert.ok(s.addAccount('Acc ' + (s.state.accounts.length + 1)));
+  }
+  assert.equal(s.state.accounts.length, s.MAX_ACCOUNTS);
+  assert.equal(s.addAccount('Overflow'), null);
+  assert.equal(s.state.accounts.length, s.MAX_ACCOUNTS);
+});
+
+test('M-05: tradePnl returns null when all exits are invalid and tradeRisk matches over-exited qty', function () {
+  assert.equal(store.tradePnl({
+    entry: 100,
+    qty: 10,
+    side: 'long',
+    exits: [{ qty: 0, price: 110 }, { qty: -2, price: 120 }, { qty: 1, price: null }]
+  }), null);
+
+  const overExited = store.normalizeTrade({
+    id: 'over-1',
+    date: '2026-01-05',
+    symbol: 'BTCUSD',
+    side: 'long',
+    entry: 100,
+    stop: 95,
+    qty: 10,
+    exits: [{ id: 'e1', qty: 15, price: 110, date: '2026-01-05' }]
+  });
+  assert.equal(store.tradePnl(overExited), 150);
+  assert.equal(store.tradeRisk(overExited), 75);
+  assert.equal(store.tradeR(overExited), 2);
+  assert.equal(store.tradeRisk(overExited, { full: true }), 50);
+});
+
+test('L-01: normalizeTrade preserves distinct per-exit fees when raw.fees is omitted and stays idempotent', function () {
+  const omitted = store.normalizeTrade({
+    id: 'distinct-fees',
+    date: '2026-01-05',
+    symbol: 'ETHUSD',
+    side: 'long',
+    entry: 100,
+    qty: 10,
+    exits: [
+      { id: 'e1', qty: 5, price: 110, date: '2026-01-05', fees: 1 },
+      { id: 'e2', qty: 5, price: 120, date: '2026-01-06', fees: 9 }
+    ]
+  });
+  assert.equal(omitted.fees, 10);
+  assert.equal(omitted.exits[0].fees, 1);
+  assert.equal(omitted.exits[1].fees, 9);
+  assert.deepEqual(store.normalizeTrade(omitted), omitted);
+
+  const explicitZero = store.normalizeTrade({
+    id: 'explicit-zero',
+    date: '2026-01-05',
+    symbol: 'ETHUSD',
+    side: 'long',
+    entry: 100,
+    qty: 10,
+    fees: 0,
+    exits: [
+      { id: 'e1', qty: 5, price: 110, date: '2026-01-05', fees: 1 },
+      { id: 'e2', qty: 5, price: 120, date: '2026-01-06', fees: 9 }
+    ]
+  });
+  assert.equal(explicitZero.fees, 0);
+  assert.equal(explicitZero.exits[0].fees, 0);
+  assert.equal(explicitZero.exits[1].fees, 0);
+});

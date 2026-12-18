@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; object-src 'none'; frame-src 'none'; media-src 'none'; worker-src 'self'; base-uri 'none'; form-action 'none'">
   <title>TradeJournal — дневник трейдера</title>
   <meta name="description" content="Личный дневник трейдера: сделки, статистика, календарь прибыли, аналитика и риск-менеджмент.">
   <link rel="canonical" href="https://famasalo.github.io/tradejournal/">
@@ -1192,11 +1192,11 @@
             <span>Дата *</span>
             <input type="date" id="noteDate" required>
           </label>
-          <label class="field">
+          <div class="field">
             <span>Настроение</span>
             <div class="mood-picker" id="moodPicker"></div>
             <input type="hidden" id="noteMood" value="neutral">
-          </label>
+          </div>
           <label class="field span-2">
             <span>Заголовок</span>
             <input type="text" id="noteTitle" maxlength="90" placeholder="Например: держал план, но срезал прибыль">

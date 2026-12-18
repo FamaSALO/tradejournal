@@ -77,7 +77,7 @@ test('FIX-12: controllerchange reloads when an existing controller is replaced',
 
 test('FIX-12: applyUpdate triggers reload on subsequent controllerchange even if no initial controller', async function () {
   const messages = [];
-  const waiting = { postMessage: function (msg) { messages.push(msg); } };
+  const waiting = { state: 'installed', postMessage: function (msg) { messages.push(msg); } };
   const ctx = loadPwa({ controller: null, waiting: waiting });
   ctx.pwa.init({});
   await Promise.resolve();
@@ -86,4 +86,17 @@ test('FIX-12: applyUpdate triggers reload on subsequent controllerchange even if
   assert.equal(messages[0].type, 'SKIP_WAITING');
   ctx.triggerControllerChange();
   assert.equal(ctx.reloadCalls, 1);
+});
+
+test('M-17: applyUpdate reloads immediately when worker is redundant or activated instead of posting SKIP_WAITING', async function () {
+  for (const state of ['redundant', 'activated']) {
+    const messages = [];
+    const waiting = { state: state, postMessage: function (msg) { messages.push(msg); } };
+    const ctx = loadPwa({ controller: { state: 'activated' }, waiting: waiting });
+    ctx.pwa.init({});
+    await Promise.resolve();
+    ctx.pwa.applyUpdate();
+    assert.equal(messages.length, 0, 'must not post SKIP_WAITING when worker state is ' + state);
+    assert.equal(ctx.reloadCalls, 1, 'must reload immediately when worker state is ' + state);
+  }
 });

@@ -91,6 +91,7 @@
     noteMood: 'neutral',
     profileAvatarDraft: '',
     accountModalMode: 'create',
+    accountSaving: false,
     confirmResolver: null,
     backupPasswordResolver: null,
     backupPasswordMode: 'encrypt',
@@ -528,13 +529,18 @@
     }
   }
 
-  function renderSidebarAccounts() {
-    const select = $('#sidebarAccountSelect');
+  function renderAccountSelectOptions(select) {
     if (!select) return;
     select.innerHTML = store.state.accounts.map(function (account) {
       return '<option data-i18n-skip value="' + U.escapeHtml(account.id) + '">' + U.escapeHtml(account.name) + '</option>';
     }).join('');
     select.value = store.state.activeAccountId;
+  }
+
+  function renderSidebarAccounts() {
+    const select = $('#sidebarAccountSelect');
+    if (!select) return;
+    renderAccountSelectOptions(select);
     if (NS.ui) NS.ui.syncSelect(select);
   }
 
@@ -555,7 +561,7 @@
   }
 
   function hasActiveEditor() {
-    const modalIds = ['#tradeModal', '#noteModal', '#importModal', '#accountModal'];
+    const modalIds = ['#tradeModal', '#noteModal', '#csvModal', '#accountModal', '#confirmModal', '#backupPasswordModal'];
     return modalIds.some(function (sel) {
       const el = $(sel);
       return !!(el && !el.hidden);
@@ -778,6 +784,26 @@
 
   let periodMetricsCache = null;
 
+  function computeBeforePnl(closedAll, range) {
+    let beforePnl = 0;
+    if (!range || !range.from) return beforePnl;
+    if (state.dateMode === 'exit') {
+      closedAll.forEach(function (trade) {
+        store.tradePnlEvents(trade).forEach(function (ev) {
+          if ((ev.date || trade.date || '') < range.from) beforePnl += ev.pnl;
+        });
+      });
+    } else {
+      closedAll.forEach(function (trade) {
+        if (trade.date < range.from) {
+          const pnl = store.tradePnl(trade);
+          if (pnl !== null) beforePnl += pnl;
+        }
+      });
+    }
+    return beforePnl;
+  }
+
   function buildPeriodMetrics() {
     const settings = store.state.settings;
     const trades = store.state.trades;
@@ -800,23 +826,7 @@
     }
     const closedAll = store.sortTrades(trades.filter(store.hasRealized), 'asc');
     const filtered = filterByRange(closedAll, range);
-    let beforePnl = 0;
-    if (range.from) {
-      if (state.dateMode === 'exit') {
-        closedAll.forEach(function (trade) {
-          store.tradePnlEvents(trade).forEach(function (ev) {
-            if ((ev.date || trade.date || '') < range.from) beforePnl += ev.pnl;
-          });
-        });
-      } else {
-        closedAll.forEach(function (trade) {
-          if (trade.date < range.from) {
-            const pnl = store.tradePnl(trade);
-            if (pnl !== null) beforePnl += pnl;
-          }
-        });
-      }
-    }
+    const beforePnl = computeBeforePnl(closedAll, range);
     const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
     const m = store.metrics(filtered, base);
     const result = { range: range, closedAll: closedAll, filtered: filtered, base: base, m: m };
@@ -2054,23 +2064,7 @@
   function computeRangeMetrics(closedAll, range) {
     const filtered = filterByRange(closedAll, range);
     const settings = store.state.settings;
-    let beforePnl = 0;
-    if (range && range.from) {
-      if (state.dateMode === 'exit') {
-        closedAll.forEach(function (trade) {
-          store.tradePnlEvents(trade).forEach(function (ev) {
-            if ((ev.date || trade.date || '') < range.from) beforePnl += ev.pnl;
-          });
-        });
-      } else {
-        closedAll.forEach(function (trade) {
-          if (trade.date < range.from) {
-            const pnl = store.tradePnl(trade);
-            if (pnl !== null) beforePnl += pnl;
-          }
-        });
-      }
-    }
+    const beforePnl = computeBeforePnl(closedAll, range);
     const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
     return { range: range, filtered: filtered, base: base, m: store.metrics(filtered, base) };
   }
@@ -2617,13 +2611,30 @@
     const sheet = $('#printReport');
     if (sheet) sheet.innerHTML = buildPeriodReportHtml();
     document.body.classList.add('printing-report');
-    const cleanup = function () {
+    let timerId = 0;
+    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('print') : null;
+    const onMediaChange = function (event) {
+      if (!event.matches) cleanup();
+    };
+    function cleanup() {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = 0;
+      }
       document.body.classList.remove('printing-report');
       window.removeEventListener('afterprint', cleanup);
-    };
+      if (mql) {
+        if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', onMediaChange);
+        else if (typeof mql.removeListener === 'function') mql.removeListener(onMediaChange);
+      }
+    }
     window.addEventListener('afterprint', cleanup);
+    if (mql) {
+      if (typeof mql.addEventListener === 'function') mql.addEventListener('change', onMediaChange);
+      else if (typeof mql.addListener === 'function') mql.addListener(onMediaChange);
+    }
+    timerId = setTimeout(cleanup, 60000);
     if (typeof window.print === 'function') window.print();
-    setTimeout(cleanup, 1500);
   }
 
   async function downloadPeriodReportPdf() {
@@ -3470,12 +3481,7 @@
     $('#profileSavedAt').textContent = '';
 
     const accountSelect = $('#accountSelect');
-    if (accountSelect) {
-      accountSelect.innerHTML = store.state.accounts.map(function (item) {
-        return '<option data-i18n-skip value="' + U.escapeHtml(item.id) + '">' + U.escapeHtml(item.name) + '</option>';
-      }).join('');
-      accountSelect.value = store.state.activeAccountId;
-    }
+    renderAccountSelectOptions(accountSelect);
     const chip = $('#activeAccountChip');
     chip.setAttribute('data-i18n-skip', '');
     chip.textContent = account ? account.name : '—';
@@ -3708,8 +3714,8 @@
     statusAccountId: ''
   };
 
-  function getActiveUpscaleConfig() {
-    const cfg = store.state.settings && store.state.settings.upscale;
+  function getUpscaleConfigForAccount(account) {
+    const cfg = account && account.settings && account.settings.upscale;
     return {
       accountId: cfg && cfg.accountId ? String(cfg.accountId) : '',
       autoSync: Boolean(cfg && cfg.autoSync),
@@ -3718,10 +3724,15 @@
     };
   }
 
-  function setActiveUpscaleConfig(patch) {
-    const account = store.activeAccount();
+  function getActiveUpscaleConfig() {
+    return getUpscaleConfigForAccount(store.activeAccount());
+  }
+
+  function setUpscaleConfigForAccount(tjAccountId, patch) {
+    const account = store.accountById(tjAccountId);
     if (!account) return;
-    const next = Object.assign(getActiveUpscaleConfig(), patch || {});
+    if (!account.settings || typeof account.settings !== 'object') account.settings = {};
+    const next = Object.assign(getUpscaleConfigForAccount(account), patch || {});
     if (!next.accountId && !next.autoSync && !next.lastSyncAt) {
       delete account.settings.upscale;
     } else {
@@ -3732,6 +3743,10 @@
         lastSyncAt: next.lastSyncAt || ''
       };
     }
+  }
+
+  function setActiveUpscaleConfig(patch) {
+    setUpscaleConfigForAccount(store.state.activeAccountId, patch);
   }
 
   function setUpscaleStatusText(text, tone) {
@@ -3890,13 +3905,16 @@
     try {
       const list = await desktop.upscaleRequest(tjAccountId, { kind: 'accounts' });
       const accounts = Array.isArray(list) ? list : [];
-      upscaleUi.accounts = accounts;
+      const isStillActive = store.state.activeAccountId === tjAccountId;
+      if (isStillActive) upscaleUi.accounts = accounts;
       if (!accounts.length) {
-        setUpscaleStatusText(T('Ключ работает, но счета Upscale не найдены.'), 'warn');
-        renderUpscaleSettings();
+        if (isStillActive) {
+          setUpscaleStatusText(T('Ключ работает, но счета Upscale не найдены.'), 'warn');
+          renderUpscaleSettings();
+        }
         return true;
       }
-      const cfg = getActiveUpscaleConfig();
+      const cfg = getUpscaleConfigForAccount(store.accountById(tjAccountId));
       let selectedId = cfg.accountId;
       const stillValid = accounts.some(function (a) { return a && a.accountId === cfg.accountId; });
       let cfgChanged = false;
@@ -3906,28 +3924,32 @@
           || accounts[0];
         if (preferred && preferred.accountId) {
           selectedId = preferred.accountId;
-          setActiveUpscaleConfig({ accountId: preferred.accountId });
+          setUpscaleConfigForAccount(tjAccountId, { accountId: preferred.accountId });
           cfgChanged = true;
         }
       }
       const balRes = reconcileUpscaleBalanceFromList(tjAccountId, accounts, selectedId);
       if (cfgChanged || balRes.changed) {
         await persist();
-        if (balRes.changed) renderAll();
+        if (balRes.changed && store.state.activeAccountId === tjAccountId) renderAll();
       }
       const apiEnabledCount = accounts.filter(function (a) { return a && a.apiTrading !== false; }).length;
       const msg = apiEnabledCount
         ? T('Найдено счетов Upscale: {count}.').replace('{count}', accounts.length)
         : T('Счета найдены, но api_trading выключена. Включите её в терминале Upscale.');
-      setUpscaleStatusText(msg, apiEnabledCount ? '' : 'warn');
-      renderUpscaleSettings();
-      scheduleUpscaleAutoSync(false);
-      if (showToast) toast(msg, apiEnabledCount ? 'success' : 'warn', null, { skip: true });
+      if (store.state.activeAccountId === tjAccountId) {
+        setUpscaleStatusText(msg, apiEnabledCount ? '' : 'warn');
+        renderUpscaleSettings();
+        scheduleUpscaleAutoSync(false);
+        if (showToast) toast(msg, apiEnabledCount ? 'success' : 'warn', null, { skip: true });
+      }
       return true;
     } catch (err) {
       const msg = err && err.message ? err.message : T('Не удалось проверить подключение Upscale.');
-      setUpscaleStatusText(msg, 'error');
-      if (showToast) toast(msg, 'error', null, { skip: true });
+      if (store.state.activeAccountId === tjAccountId) {
+        setUpscaleStatusText(msg, 'error');
+        if (showToast) toast(msg, 'error', null, { skip: true });
+      }
       return false;
     }
   }
@@ -3939,17 +3961,21 @@
     try {
       await desktop.upscaleDeleteKey(tjAccountId);
     } catch (err) {
-      toast(err && err.message ? err.message : T('Не удалось удалить ключ Upscale.'), 'error', null, { skip: true });
+      if (store.state.activeAccountId === tjAccountId) {
+        toast(err && err.message ? err.message : T('Не удалось удалить ключ Upscale.'), 'error', null, { skip: true });
+      }
       return false;
     }
-    upscaleUi.connected = false;
-    upscaleUi.maskedKey = '';
-    upscaleUi.accounts = [];
-    setActiveUpscaleConfig({ accountId: '', autoSync: false, lastSyncAt: '' });
+    setUpscaleConfigForAccount(tjAccountId, { accountId: '', autoSync: false, lastSyncAt: '' });
     await persist();
-    renderUpscaleSettings();
-    setUpscaleStatusText(T('Интеграция Upscale отключена, ключ удалён из хранилища ОС.'));
-    toast('Upscale отключён, API-ключ удалён');
+    if (store.state.activeAccountId === tjAccountId) {
+      upscaleUi.connected = false;
+      upscaleUi.maskedKey = '';
+      upscaleUi.accounts = [];
+      renderUpscaleSettings();
+      setUpscaleStatusText(T('Интеграция Upscale отключена, ключ удалён из хранилища ОС.'));
+      toast('Upscale отключён, API-ключ удалён');
+    }
     return true;
   }
 
@@ -3957,7 +3983,7 @@
     options = options || {};
     if (!desktop || !NS.upscale || upscaleUi.syncing || !upscaleUi.connected) return null;
     const tjAccountId = store.state.activeAccountId;
-    const cfg = getActiveUpscaleConfig();
+    const cfg = getUpscaleConfigForAccount(store.accountById(tjAccountId));
     if (!cfg.accountId) {
       if (options.manual) toast('Выберите счёт Upscale для синхронизации.', 'warn');
       return null;
@@ -3968,12 +3994,10 @@
     try {
       const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId, { syncBalance: true });
       const nowIso = new Date().toISOString();
-      if (store.state.activeAccountId === tjAccountId) {
-        setActiveUpscaleConfig({ lastSyncAt: nowIso });
-      }
+      setUpscaleConfigForAccount(tjAccountId, { lastSyncAt: nowIso });
       if (result.changed) {
         const saved = await persist();
-        if (saved) renderAll();
+        if (saved && store.state.activeAccountId === tjAccountId) renderAll();
       } else if (options.manual) {
         await persist();
       }
@@ -3985,19 +4009,25 @@
       } else {
         summary = T('Upscale: новых изменений нет.');
       }
-      setUpscaleStatusText(summary);
-      if (options.manual || result.changed) {
-        toast(summary, 'success', null, { skip: true });
+      if (store.state.activeAccountId === tjAccountId) {
+        setUpscaleStatusText(summary);
+        if (options.manual || result.changed) {
+          toast(summary, 'success', null, { skip: true });
+        }
       }
       return result;
     } catch (err) {
       const msg = err && err.message ? err.message : T('Ошибка синхронизации Upscale.');
-      setUpscaleStatusText(msg, 'error');
-      if (options.manual) toast(msg, 'error', null, { skip: true });
+      if (store.state.activeAccountId === tjAccountId) {
+        setUpscaleStatusText(msg, 'error');
+        if (options.manual) toast(msg, 'error', null, { skip: true });
+      }
       return null;
     } finally {
       upscaleUi.syncing = false;
-      renderUpscaleSettings();
+      if (store.state.activeAccountId === tjAccountId) {
+        renderUpscaleSettings();
+      }
     }
   }
 
@@ -4662,12 +4692,35 @@
     openModal('accountModal', '#accountName');
   }
 
+  function snapshotJournalState() {
+    return JSON.parse(JSON.stringify(store.state));
+  }
+
+  async function restoreJournalState(snapshot, options) {
+    options = options || {};
+    const restored = await store.replaceData(snapshot);
+    if (options.clearAllDrafts) clearAllDrafts();
+    if (options.clearActiveDrafts) clearAccountDrafts(store.state.activeAccountId);
+    if (options.applyCurrency || options.resetPeriodState) applyCurrency();
+    if (options.resetCalc) resetCalculatorAccountDefaults();
+    if (options.resetPeriodState) {
+      state.calCursor = accountMonthStart();
+      state.selectedDay = todayInAccount();
+    }
+    renderAll();
+    if (options.toastSuccess || options.toastError) {
+      toast(restored ? options.toastSuccess : options.toastError, restored ? 'success' : 'error');
+    }
+    return restored;
+  }
+
   async function saveAccount(event) {
     event.preventDefault();
+    if (state.accountSaving) return;
     const name = $('#accountName').value.trim().slice(0, 40);
     if (!name) {
       $('#accountError').hidden = false;
-      $('#accountError').textContent = 'Укажите название счёта.';
+      $('#accountError').textContent = T('Укажите название счёта.');
       return;
     }
     const rename = state.accountModalMode === 'rename';
@@ -4678,37 +4731,56 @@
     if (rename) {
       if (!account || !store.renameAccount(account.id, name)) {
         $('#accountError').hidden = false;
-        $('#accountError').textContent = 'Не удалось переименовать счёт.';
+        $('#accountError').textContent = T('Не удалось переименовать счёт.');
         return;
       }
     } else {
       created = store.addAccount(name);
-    }
-    const ok = await persist();
-    if (!ok) {
-      if (rename && account) {
-        store.renameAccount(account.id, prevName);
-      } else if (created) {
-        store.deleteAccount(created.id);
-        if (prevActiveId) store.setActiveAccount(prevActiveId);
+      if (!created) {
+        $('#accountError').hidden = false;
+        $('#accountError').textContent = T('Достигнут лимит счетов (50).');
+        return;
       }
-      store.invalidateCache();
-      renderSidebar();
-      $('#accountError').hidden = false;
-      $('#accountError').textContent = 'Не удалось сохранить счёт. Проверьте папку данных.';
-      return;
     }
-    closeModal('accountModal');
-    applyCurrency();
-    if (!rename) resetCalculatorAccountDefaults();
-    state.calCursor = accountMonthStart();
-    state.selectedDay = todayInAccount();
-    renderAll();
-    toast(rename ? 'Счёт переименован' : 'Счёт создан');
+    const saveButton = $('#saveAccountBtn');
+    state.accountSaving = true;
+    if (saveButton) saveButton.disabled = true;
+    try {
+      const ok = await persist();
+      if (!ok) {
+        if (rename && account) {
+          store.renameAccount(account.id, prevName);
+        } else if (created) {
+          store.deleteAccount(created.id);
+          if (prevActiveId) store.setActiveAccount(prevActiveId);
+        }
+        store.invalidateCache();
+        renderSidebar();
+        $('#accountError').hidden = false;
+        $('#accountError').textContent = T('Не удалось сохранить счёт. Проверьте папку данных.');
+        return;
+      }
+      closeModal('accountModal');
+      applyCurrency();
+      if (!rename) resetCalculatorAccountDefaults();
+      state.calCursor = accountMonthStart();
+      state.selectedDay = todayInAccount();
+      renderAll();
+      toast(rename ? 'Счёт переименован' : 'Счёт создан');
+    } finally {
+      state.accountSaving = false;
+      if (saveButton) saveButton.disabled = false;
+    }
   }
 
   async function switchAccount(id) {
     if (!id || id === store.state.activeAccountId) return;
+    if (state.tradeSaving) {
+      toast(T('Сделка ещё сохраняется, подождите секунду.'), 'warn', null, { skip: true });
+      renderSidebarAccounts();
+      renderSettings();
+      return;
+    }
     if (!$('#tradeModal').hidden) {
       if (state.screenshotBusy) {
         toast('Скриншот ещё сохраняется, подождите пару секунд.', 'warn');
@@ -4752,7 +4824,7 @@
       okLabel: 'Удалить'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const before = JSON.parse(JSON.stringify(store.state));
+      const before = snapshotJournalState();
       const id = account.id;
       if (!store.deleteAccount(id)) {
         toast('Не удалось удалить счёт.', 'error');
@@ -4760,8 +4832,7 @@
       }
       const ok = await persist();
       if (!ok) {
-        await store.replaceData(before);
-        renderAll();
+        await restoreJournalState(before);
         toast('Удаление не сохранено: данные оставлены прежними.', 'error');
         return;
       }
@@ -4779,13 +4850,12 @@
       toast('Счёт удалён', 'success', {
         label: 'Отменить',
         onClick: async function () {
-          const restored = await store.replaceData(before);
-          applyCurrency();
-          resetCalculatorAccountDefaults();
-          state.calCursor = accountMonthStart();
-          state.selectedDay = todayInAccount();
-          renderAll();
-          toast(restored ? 'Счёт восстановлен' : 'Не удалось восстановить счёт', restored ? 'success' : 'error');
+          await restoreJournalState(before, {
+            resetCalc: true,
+            resetPeriodState: true,
+            toastSuccess: 'Счёт восстановлен',
+            toastError: 'Не удалось восстановить счёт'
+          });
         }
       });
     });
@@ -5188,7 +5258,7 @@
     if (!data || !data.result.trades.length) return;
     const account = store.activeAccount();
     if (!account) return;
-    const before = JSON.parse(JSON.stringify(store.state));
+    const before = snapshotJournalState();
     const existing = new Set(account.trades.map(function (trade) { return NS.csv.fingerprint(trade); }).filter(Boolean));
     let added = 0;
     let skipped = 0;
@@ -5212,8 +5282,7 @@
     store.state.demo = false;
     const ok = await persist();
     if (!ok) {
-      await store.replaceData(before);
-      renderAll();
+      await restoreJournalState(before);
       toast('Импорт не сохранён: журнал оставлен прежним.', 'error');
       return;
     }
@@ -5229,10 +5298,11 @@
       {
         label: 'Отменить',
         onClick: async function () {
-          const restored = await store.replaceData(before);
-          applyCurrency();
-          renderAll();
-          toast(restored ? 'Импорт CSV отменён' : 'Не удалось отменить импорт', restored ? 'success' : 'error');
+          await restoreJournalState(before, {
+            applyCurrency: true,
+            toastSuccess: 'Импорт CSV отменён',
+            toastError: 'Не удалось отменить импорт'
+          });
         }
       },
       { skip: true }
@@ -5403,12 +5473,10 @@
       okLabel: 'Импортировать'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const before = JSON.parse(JSON.stringify(store.state));
+      const before = snapshotJournalState();
       const ok = await store.replaceData(data, { strictDate: true });
       if (!ok) {
-        await store.replaceData(before);
-        applyCurrency();
-        renderAll();
+        await restoreJournalState(before, { applyCurrency: true });
         toast('Импорт не сохранён: не удалось записать данные. Журнал оставлен прежним.', 'error');
         return;
       }
@@ -5430,13 +5498,12 @@
       toast(importedMessage, stats.screenshotsDropped ? 'warn' : 'success', {
         label: 'Отменить',
         onClick: async function () {
-          const restored = await store.replaceData(before);
-          clearAllDrafts();
-          applyCurrency();
-          state.calCursor = accountMonthStart();
-          state.selectedDay = todayInAccount();
-          renderAll();
-          toast(restored ? 'Импорт отменён, прежние данные восстановлены' : 'Не удалось сохранить откат', restored ? 'success' : 'error');
+          await restoreJournalState(before, {
+            clearAllDrafts: true,
+            resetPeriodState: true,
+            toastSuccess: 'Импорт отменён, прежние данные восстановлены',
+            toastError: 'Не удалось сохранить откат'
+          });
         }
       }, { skip: true });
     });
@@ -5449,11 +5516,10 @@
       okLabel: 'Загрузить демо'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const before = JSON.parse(JSON.stringify(store.state));
+      const before = snapshotJournalState();
       const ok = await store.setDemo(NS.sample.generate());
       if (!ok) {
-        await store.replaceData(before);
-        renderAll();
+        await restoreJournalState(before);
         toast('Демо не сохранено: не удалось записать данные. Журнал оставлен прежним.', 'error');
         return;
       }
@@ -5465,13 +5531,12 @@
       toast('Демо-данные загружены', 'success', {
         label: 'Отменить',
         onClick: async function () {
-          const restored = await store.replaceData(before);
-          clearAccountDrafts(store.state.activeAccountId);
-          applyCurrency();
-          state.calCursor = accountMonthStart();
-          state.selectedDay = todayInAccount();
-          renderAll();
-          toast(restored ? 'Демо-данные убраны, прежние восстановлены' : 'Не удалось сохранить откат', restored ? 'success' : 'error');
+          await restoreJournalState(before, {
+            clearActiveDrafts: true,
+            resetPeriodState: true,
+            toastSuccess: 'Демо-данные убраны, прежние восстановлены',
+            toastError: 'Не удалось сохранить откат'
+          });
         }
       });
     });
@@ -5484,11 +5549,10 @@
       okLabel: 'Очистить всё'
     }).then(async function (confirmed) {
       if (!confirmed) return;
-      const before = JSON.parse(JSON.stringify(store.state));
+      const before = snapshotJournalState();
       const ok = await store.resetData(true);
       if (!ok) {
-        await store.replaceData(before);
-        renderAll();
+        await restoreJournalState(before);
         toast('Очистка не сохранена: не удалось записать данные. Журнал оставлен прежним.', 'error');
         return;
       }
@@ -5500,13 +5564,12 @@
       toast('Журнал очищен. Начинаем с чистого листа.', 'success', {
         label: 'Отменить',
         onClick: async function () {
-          const restored = await store.replaceData(before);
-          clearAccountDrafts(store.state.activeAccountId);
-          applyCurrency();
-          state.calCursor = accountMonthStart();
-          state.selectedDay = todayInAccount();
-          renderAll();
-          toast(restored ? 'Очистка отменена, данные восстановлены' : 'Не удалось сохранить откат', restored ? 'success' : 'error');
+          await restoreJournalState(before, {
+            clearActiveDrafts: true,
+            resetPeriodState: true,
+            toastSuccess: 'Очистка отменена, данные восстановлены',
+            toastError: 'Не удалось сохранить откат'
+          });
         }
       });
     });
@@ -7135,8 +7198,10 @@
     }
 
     const accountId = state.tradeAccountId || store.state.activeAccountId;
+    const targetAccount = store.accountById(accountId) || store.activeAccount();
+    if (!targetAccount) return;
     const draftTradeId = state.tradeId;
-    const existing = state.tradeId ? store.state.trades.find(function (t) { return t.id === state.tradeId; }) : null;
+    const existing = state.tradeId ? targetAccount.trades.find(function (t) { return t.id === state.tradeId; }) : null;
     const saveButton = $('#saveTradeBtn');
     state.tradeSaving = true;
     if (saveButton) saveButton.disabled = true;
@@ -7179,6 +7244,7 @@
         existing.date === date && (existing.time || '') === (tradeTime || '')
         ? existing.timeUtc
         : null;
+      const tradeTz = (targetAccount.settings && targetAccount.settings.timezone) || accountTimeZone();
       const trade = store.normalizeTrade({
         id: existing ? existing.id : U.uid(),
         date: date,
@@ -7206,36 +7272,44 @@
         }),
         screenshot: screenshot,
         screenshots: screenshots
-      }, { timeZone: accountTimeZone() });
+      }, { timeZone: tradeTz });
       if (!trade) throw new Error('Не удалось подготовить сделку к сохранению.');
 
       const prevDemo = store.state.demo;
       let existingIndex = -1;
       let previousTrade = null;
       let mutated = false;
+      const resolveTrades = function () {
+        const acc = store.accountById(accountId);
+        return acc ? acc.trades : targetAccount.trades;
+      };
       rollbackTrade = function () {
         if (!mutated) return;
         mutated = false;
+        const tradesList = resolveTrades();
         if (existing) {
-          if (existingIndex !== -1 && previousTrade) store.state.trades[existingIndex] = previousTrade;
+          if (existingIndex !== -1 && previousTrade) tradesList[existingIndex] = previousTrade;
         } else {
-          const addedIndex = store.state.trades.lastIndexOf(trade);
-          if (addedIndex !== -1) store.state.trades.splice(addedIndex, 1);
+          const addedIndex = tradesList.lastIndexOf(trade);
+          if (addedIndex !== -1) tradesList.splice(addedIndex, 1);
         }
         store.state.demo = prevDemo;
+        store.invalidateCache();
       };
 
+      const tradesList = resolveTrades();
       if (existing) {
-        existingIndex = store.state.trades.findIndex(function (t) { return t.id === existing.id; });
+        existingIndex = tradesList.findIndex(function (t) { return t.id === existing.id; });
         if (existingIndex !== -1) {
-          previousTrade = store.state.trades[existingIndex];
-          store.state.trades[existingIndex] = trade;
+          previousTrade = tradesList[existingIndex];
+          tradesList[existingIndex] = trade;
           mutated = true;
         }
       } else {
-        store.state.trades.push(trade);
+        tradesList.push(trade);
         mutated = true;
       }
+      store.invalidateCache();
 
       store.state.demo = false;
       const ok = await persist();
@@ -8396,6 +8470,13 @@
     const lightboxOpen = !!(lightbox && !lightbox.hidden);
 
     if (key === 'Tab' && !withModifier && !event.altKey) {
+      if (NS.ui && typeof NS.ui.hasOpen === 'function' && NS.ui.hasOpen()) {
+        const activePop = typeof NS.ui.activePopover === 'function' ? NS.ui.activePopover() : null;
+        if (activePop && focusableElements(activePop).length) {
+          trapFocusInContainer(event, activePop);
+          return;
+        }
+      }
       if (lightboxOpen) {
         trapFocusInContainer(event, $('.shot-lightbox-panel', lightbox) || lightbox);
         return;
@@ -8421,7 +8502,7 @@
 
     if (key === 'Escape') {
       if (NS.ui && typeof NS.ui.hasOpen === 'function' && NS.ui.hasOpen()) {
-        NS.ui.closeAll();
+        NS.ui.closeAll({ restoreFocus: true });
         return;
       }
       if (lightboxOpen) {
@@ -8500,6 +8581,7 @@
     calcUpdate: calcUpdate,
     openModal: openModal,
     closeModal: closeModal,
+    hasActiveEditor: hasActiveEditor,
     handleKeydown: handleKeydown,
     exportJSON: exportJSON,
     exportCSV: exportCSV,
@@ -8544,6 +8626,7 @@
     saveSettings: saveSettings,
     deleteActiveAccount: deleteActiveAccount,
     saveUpscaleKey: saveUpscaleKey,
+    checkUpscaleAccounts: checkUpscaleAccounts,
     disconnectUpscale: disconnectUpscale,
     syncUpscaleNow: syncUpscaleNow,
     resolveConfirm: resolveConfirm

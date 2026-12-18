@@ -8,8 +8,8 @@
 
 - [ ] Установлена версия 2.3.0 из GitHub Releases.
 - [ ] Создан и отправлен тег `v2.6.7` (`git tag v2.6.7 && git push origin v2.6.7`).
-- [ ] Завершён workflow **Build Tauri app**, скачан артефакт `TradeJournal-<sha>` с Windows-машины.
-- [ ] Завершён workflow **Build macOS app**, скачан артефакт `TradeJournal-macos-<sha>` с универсальным DMG.
+- [ ] Завершён workflow **Build Tauri app**, скачан артефакт `TradeJournal-windows-<sha>` с Windows-машины.
+- [ ] Завершён workflow **Build Tauri app**, скачан артефакт `TradeJournal-macos-<sha>` с универсальным DMG.
 - [ ] Открыт черновик релиза `v2.6.7` в GitHub (появляется после успешной сборки); проверены все вложения: установщик `TradeJournal_2.6.7_x64-setup.exe`, подпись `.sig`, портативный ZIP, `latest.json`, `SHA256SUMS.txt`.
 - [ ] Пока черновик не опубликован кнопкой **Publish**, автообновление версий 2.3.0 на 2.6.7 не затрагивается.
 - [ ] После публикации проверено, что в 2.3.0 работает поиск обновлений, скачивание и установка.

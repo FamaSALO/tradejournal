@@ -77,28 +77,16 @@ self.addEventListener('fetch', function (event) {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request).then(function (response) {
-        if (response && response.ok && response.type === 'basic') {
-          const copy = response.clone();
-          event.waitUntil(
-            caches.open(CACHE_NAME).then(function (cache) { return cache.put(request, copy); })
-          );
-          return response;
-        }
-        if (response && response.status >= 500) {
-          return caches.open(CACHE_NAME).then(function (cache) {
-            return cache.match(request).then(function (cached) {
-              return cached || cache.match('./index.html').then(function (fallback) {
-                return fallback || response;
-              });
+      caches.open(CACHE_NAME).then(function (cache) {
+        return cache.match(request).then(function (cached) {
+          if (cached) return cached;
+          return cache.match('./index.html').then(function (fallback) {
+            if (fallback) return fallback;
+            return fetch(request).then(function (response) {
+              return response;
+            }).catch(function () {
+              return cache.match('./index.html');
             });
-          });
-        }
-        return response;
-      }).catch(function () {
-        return caches.open(CACHE_NAME).then(function (cache) {
-          return cache.match(request).then(function (cached) {
-            return cached || cache.match('./index.html');
           });
         });
       })

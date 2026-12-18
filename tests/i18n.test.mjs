@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadTradeJournal } from './helpers/load-tj.mjs';
@@ -171,7 +171,10 @@ test('switching language persists the preference', function () {
 
 test('all T()/tr() message keys in JS modules exist and contain no Cyrillic after translation', function () {
   const { TJ } = loadI18n('en');
-  const files = ['js/app.js', 'js/csv.js', 'js/zip.js', 'js/store.js', 'js/utils.js', 'js/desktop-bridge.js'];
+  const files = readdirSync(path.join(ROOT, 'js'))
+    .filter(function (name) { return name.endsWith('.js') && name !== 'i18n-en.js'; })
+    .sort()
+    .map(function (name) { return 'js/' + name; });
   const missing = [];
   const untranslated = [];
   files.forEach(function (file) {
@@ -305,4 +308,115 @@ test('FIX-17: EN sessionOf fallback, textarea placeholder translation, trimmed v
     assert.doesNotMatch(err.message, /[А-Яа-яЁё]/);
     return true;
   });
+});
+
+test('M-16 & L-07: Upscale, store, and Rust IPC error messages translate cleanly to English without Cyrillic fragments', async function () {
+  const doc = fakeDocument();
+  const storage = {
+    values: new Map([['tradejournal.preferences.v1', JSON.stringify({ lang: 'en' })]]),
+    getItem: function (k) { return this.values.has(k) ? this.values.get(k) : null; },
+    setItem: function (k, v) { this.values.set(k, String(v)); },
+    removeItem: function (k) { this.values.delete(k); }
+  };
+  let nextInvokeError = 'Upscale вернул ошибку HTTP 502.';
+  const { TJ, sandbox } = loadTradeJournal(
+    ['js/preferences.js', 'js/i18n-en.js', 'js/i18n.js', 'js/desktop-bridge.js'],
+    {
+      globals: {
+        document: doc,
+        NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 },
+        __TAURI__: {
+          core: {
+            invoke: function () { return Promise.reject(new Error(nextInvokeError)); }
+          }
+        }
+      },
+      storage: storage
+    }
+  );
+
+  // L-07 dictionary fixes
+  assert.match(dictionary['. Очистка данных сайта удалит журнал — держите резервную копию. Глубокая проверка неиспользуемых скриншотов доступна в Windows-приложении.'], /in the desktop app\.$/);
+  assert.match(dictionary['. Сделки вне плана заметно ухудшают результат — начните с чек-листа перед входом.'], /^\. Trades outside/);
+  assert.equal(dictionary['копий. Остальные лежат в папке backups.'], 'copies. The rest are in the backups folder.');
+  assert.equal(dictionary['файла'], 'files');
+
+  // M-16 JS user-facing error strings & colon-prefix dictionary entries
+  [
+    'Интеграция Upscale доступна только в настольном приложении.',
+    'Счёт TradeJournal не найден.',
+    'Достигнут лимит счетов (50).',
+    'Сделка ещё сохраняется, подождите секунду.',
+    'Не удалось прочитать данные',
+    'Не удалось прочитать ответ сервера обновлений:',
+    'Не удалось прочитать ответ Upscale:',
+    'Не удалось прочитать ключ Upscale:'
+  ].forEach(function (msg) {
+    const out = TJ.i18n.t(msg);
+    assert.notEqual(out, msg, 'expected translation for: ' + msg);
+    assert.doesNotMatch(out, /[А-Яа-яЁё]/, 'half-translated string: ' + out);
+  });
+
+  // M-16 Rust IPC messages from lib.rs & upscale.rs
+  const rustMessages = [
+    'Файл не является обычным файлом.',
+    'Файл превышает допустимый размер (104857600 байт).',
+    'Файл не является корректным UTF-8.',
+    'Резервная копия не найдена или повреждена.',
+    'Предыдущая версия журнала не найдена.',
+    'Не удалось определить папку данных приложения: Access denied',
+    'Некорректный формат latest.json: expected value',
+    'В манифесте указана некорректная версия.',
+    'Не удалось сравнить версии приложения.',
+    'Ответ сервера обновлений слишком большой (лимит 65536 байт).',
+    'Не удалось запустить проверку обновлений: spawn failed',
+    'Сервер обновлений вернул код exit code 22',
+    'Сбой фоновой проверки обновлений: join error',
+    'Разрешены только ссылки на страницу релизов TradeJournal на GitHub.',
+    'Не удалось открыть страницу релиза: process failed',
+    'Некорректный идентификатор Upscale.',
+    'Неизвестный запрос Upscale.',
+    'Некорректный ответ Upscale.',
+    'Upscale вернул некорректный JSON.',
+    'Upscale вернул ошибку HTTP 502.',
+    'Некорректный формат API-ключа Upscale.',
+    'Не удалось запустить запрос к Upscale: curl missing',
+    'Не удалось передать параметры запроса к Upscale.',
+    'Не удалось завершить запрос к Upscale: broken pipe',
+    'Ответ Upscale слишком большой.',
+    'Не удалось подключиться к Upscale.',
+    'Не удалось подключиться к Upscale: Could not resolve host',
+    'Ответ Upscale не является UTF-8.',
+    'Не удалось сохранить ключ Upscale: disk full',
+    'Ключ Upscale повреждён.',
+    'Не удалось удалить ключ Upscale: locked',
+    'Ключ слишком длинный.',
+    'Ключ повреждён.',
+    'Не удалось расшифровать ключ Upscale.',
+    'Некорректный идентификатор счёта.',
+    'Сбой фоновой операции: panic'
+  ];
+
+  rustMessages.forEach(function (msg) {
+    const out = sandbox.tradeJournalDesktop.translateMessage(msg);
+    assert.notEqual(out, msg, 'expected desktop translation for: ' + msg);
+    assert.doesNotMatch(out, /[А-Яа-яЁё]/, 'Cyrillic remained in desktop translation: ' + msg + ' -> ' + out);
+  });
+
+  await assert.rejects(
+    function () { return sandbox.tradeJournalDesktop.upscaleRequest('acc-1', { kind: 'accounts' }); },
+    function (err) {
+      assert.equal(err.message, 'Upscale returned HTTP error 502.');
+      return true;
+    }
+  );
+
+  nextInvokeError = 'Ключ Upscale не подключён для этого счёта.';
+  await assert.rejects(
+    function () { return sandbox.tradeJournalDesktop.upscaleRequest('acc-1', { kind: 'accounts' }); },
+    function (err) {
+      assert.doesNotMatch(err.message, /[А-Яа-яЁё]/);
+      return true;
+    }
+  );
 });

@@ -90,10 +90,6 @@
     'Двойное дно / вершина'
   ];
 
-  const WEEKDAY_LABELS = isEnglish()
-    ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-    : ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
-
   function weekdayLabels() {
     return isEnglish()
       ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -139,8 +135,13 @@
     return valid;
   }
 
+  function normalizeTimeZone(timeZone) {
+    const trimmed = typeof timeZone === 'string' ? timeZone.trim() : '';
+    return validTimeZone(trimmed) ? trimmed : systemTimeZone();
+  }
+
   function zoneFormatter(timeZone) {
-    const zone = validTimeZone(timeZone) ? timeZone : systemTimeZone();
+    const zone = normalizeTimeZone(timeZone);
     if (!zoneFormatters.has(zone)) {
       zoneFormatters.set(zone, new Intl.DateTimeFormat('en-CA', {
         timeZone: zone,
@@ -363,7 +364,7 @@
   }
 
   function timeZoneOffsetLabel(timeZone, date) {
-    const zone = validTimeZone(timeZone) ? timeZone : systemTimeZone();
+    const zone = normalizeTimeZone(timeZone);
     const moment = date && typeof date.getTime === 'function' && Number.isFinite(date.getTime()) ? date : new Date();
     const parts = zonedParts(moment.getTime(), zone);
     const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second || 0);
@@ -767,7 +768,11 @@
   NS.MOODS = MOODS;
   NS.EMOTIONS = EMOTIONS;
   NS.SETUPS = SETUPS;
-  NS.WEEKDAY_LABELS = WEEKDAY_LABELS;
+  Object.defineProperty(NS, 'WEEKDAY_LABELS', {
+    enumerable: true,
+    configurable: true,
+    get: weekdayLabels
+  });
   NS.DEFAULT_SESSIONS = DEFAULT_SESSIONS;
   NS.config = { currency: '$' };
 })();

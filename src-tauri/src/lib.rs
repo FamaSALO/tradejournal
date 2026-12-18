@@ -807,15 +807,15 @@ fn scan_referenced_screenshots(paths: &StorePaths) -> ReferencedScan {
     match fs::read_dir(&paths.backups) {
         Ok(entries) => {
             for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if name.starts_with("journal-")
                     && name.ends_with(".json")
-                    && entry
-                        .metadata()
-                        .map(|metadata| metadata.is_file())
+                    && fs::symlink_metadata(&path)
+                        .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
                         .unwrap_or(false)
                 {
-                    sources.push(entry.path());
+                    sources.push(path);
                 }
             }
         }
@@ -874,10 +874,10 @@ fn list_screenshot_files(dir: &Path) -> Result<Vec<ScreenshotFile>, String> {
         if !valid_screenshot_file_name(&name) {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             continue;
         }
         files.push(ScreenshotFile {
@@ -891,7 +891,9 @@ fn list_screenshot_files(dir: &Path) -> Result<Vec<ScreenshotFile>, String> {
 }
 
 fn file_size(path: &Path) -> u64 {
-    fs::metadata(path)
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
         .map(|metadata| metadata.len())
         .unwrap_or(0)
 }
@@ -907,8 +909,8 @@ fn backups_stats(dir: &Path) -> (u64, usize) {
         if !name.starts_with("journal-") || !name.ends_with(".json") {
             continue;
         }
-        if let Ok(metadata) = entry.metadata() {
-            if metadata.is_file() {
+        if let Ok(metadata) = fs::symlink_metadata(entry.path()) {
+            if !metadata.file_type().is_symlink() && metadata.is_file() {
                 size += metadata.len();
                 count += 1;
             }
@@ -1014,10 +1016,10 @@ fn cleanup_unused_screenshots(
             continue;
         }
         let path = state.paths.screenshots.join(&name);
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !metadata.is_file() {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
             continue;
         }
         if now.saturating_sub(mtime_millis(&metadata)) < UNUSED_SCREENSHOT_GRACE_MS {
@@ -1298,9 +1300,11 @@ fn open_data_folder(state: State<'_, AppState>) -> Result<OkResult, String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let result = Command::new("xdg-open").arg(&state.paths.data_dir).spawn();
 
-    result
-        .map(|_| OkResult { ok: true })
-        .map_err(|error| format!("Не удалось открыть папку данных: {error}"))
+    let mut child = result.map_err(|error| format!("Не удалось открыть папку данных: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(OkResult { ok: true })
 }
 
 fn sanitize_download_filename(filename: &str) -> (String, Option<&'static str>) {
@@ -2660,5 +2664,239 @@ mod tests {
             sanitize_download_filename("CON.json"),
             ("tradejournal-download.json".to_string(), Some("json"))
         );
+    }
+
+    fn try_symlink_file(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link).is_ok()
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = (original, link);
+            false
+        }
+    }
+
+    #[test]
+    fn load_journal_handles_missing_valid_and_invalid_files() {
+        let store = TempStore::new("load-journal");
+        assert_eq!(load_journal(&store.state).unwrap(), None);
+
+        let sample = sample_journal("load");
+        save_journal(&store.state, sample.clone()).unwrap();
+        assert_eq!(load_journal(&store.state).unwrap(), Some(sample));
+
+        fs::write(&store.state.paths.journal, [0xFF, 0xFE, 0x00]).unwrap();
+        let utf8_err = load_journal(&store.state).unwrap_err();
+        assert!(utf8_err.contains("Не удалось прочитать файл журнала"));
+
+        let small_path = store.dir.join("small.bin");
+        fs::write(&small_path, b"123456789").unwrap();
+        assert!(read_regular_file_bytes(&small_path, 8).is_err());
+    }
+
+    #[test]
+    fn prune_backups_enforces_manual_and_auto_limits_separately() {
+        let store = TempStore::new("prune-backups");
+        let now = SystemTime::now();
+        let payload = sample_journal("prune");
+
+        for i in 0..(MAX_MANUAL_BACKUPS + 3) {
+            let reason = if i % 3 == 0 {
+                "manual"
+            } else if i % 3 == 1 {
+                "before-restore"
+            } else {
+                "removed"
+            };
+            let path = store
+                .state
+                .paths
+                .backups
+                .join(format!("journal-1700000000{i:03}-{reason}.json"));
+            fs::write(&path, &payload).unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(now - Duration::from_secs(((MAX_MANUAL_BACKUPS + 5 - i) * 5) as u64))
+                .unwrap();
+        }
+
+        for i in 0..(MAX_AUTO_BACKUPS + 3) {
+            let path = store
+                .state
+                .paths
+                .backups
+                .join(format!("journal-1700000001{i:03}-auto.json"));
+            fs::write(&path, &payload).unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(now - Duration::from_secs(((MAX_AUTO_BACKUPS + 5 - i) * 5) as u64))
+                .unwrap();
+        }
+
+        let unrelated = store.state.paths.backups.join("keep-me.json");
+        fs::write(&unrelated, "{}").unwrap();
+
+        prune_backups(&store.state.paths.backups);
+
+        let mut manual_kept = Vec::new();
+        let mut auto_kept = Vec::new();
+        for entry in fs::read_dir(&store.state.paths.backups)
+            .unwrap()
+            .filter_map(Result::ok)
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "keep-me.json" {
+                continue;
+            }
+            if is_manual_backup_reason(&backup_reason(&name)) {
+                manual_kept.push(name);
+            } else {
+                auto_kept.push(name);
+            }
+        }
+        assert_eq!(manual_kept.len(), MAX_MANUAL_BACKUPS);
+        assert_eq!(auto_kept.len(), MAX_AUTO_BACKUPS);
+        assert!(unrelated.exists());
+        assert!(!store
+            .state
+            .paths
+            .backups
+            .join("journal-1700000000000-manual.json")
+            .exists());
+        assert!(!store
+            .state
+            .paths
+            .backups
+            .join("journal-1700000001000-auto.json")
+            .exists());
+    }
+
+    #[test]
+    fn restore_previous_validates_previous_and_preserves_valid_current() {
+        let store = TempStore::new("restore-previous");
+        let missing_err = restore_previous(&store.state).unwrap_err();
+        assert!(missing_err.contains("Предыдущая версия журнала не найдена"));
+
+        let first = sample_journal("prev-1");
+        let second = sample_journal("prev-2");
+        save_journal(&store.state, first.clone()).unwrap();
+        save_journal(&store.state, second.clone()).unwrap();
+
+        let restored = restore_previous(&store.state).unwrap();
+        assert_eq!(restored, first);
+        assert_eq!(
+            fs::read_to_string(&store.state.paths.journal).unwrap(),
+            first
+        );
+        assert!(list_backups(&store.state)
+            .unwrap()
+            .iter()
+            .any(|backup| backup.reason == "before-restore"));
+
+        fs::write(&store.state.paths.previous, "{not-valid").unwrap();
+        let corrupt_prev_err = restore_previous(&store.state).unwrap_err();
+        assert!(corrupt_prev_err.contains("JSON"));
+        assert_eq!(
+            fs::read_to_string(&store.state.paths.journal).unwrap(),
+            first
+        );
+
+        fs::write(&store.state.paths.previous, &second).unwrap();
+        fs::write(&store.state.paths.journal, "{corrupt-current").unwrap();
+        let before_count = list_backups(&store.state).unwrap().len();
+        let recovered = restore_previous(&store.state).unwrap();
+        assert_eq!(recovered, second);
+        assert_eq!(list_backups(&store.state).unwrap().len(), before_count);
+    }
+
+    #[test]
+    fn save_and_load_screenshot_roundtrip_and_reject_invalid_inputs() {
+        let store = TempStore::new("screenshots-io");
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+        let png_url = format!(
+            "data:image/png;base64,{}",
+            b64(b"\x89PNG\r\n\x1a\npng-data")
+        );
+        let saved_png = save_screenshot(&store.state, "shot-png_1", &png_url).unwrap();
+        assert_eq!(saved_png.reference, "file:screenshots/shot-png_1.png");
+        assert_eq!(
+            load_screenshot(&store.state, &saved_png.reference).unwrap(),
+            png_url
+        );
+
+        let jpg_url = format!(
+            "data:image/jpeg;base64,{}",
+            b64(b"\xFF\xD8\xFF\xE0jpg-data")
+        );
+        let saved_jpg = save_screenshot(&store.state, "shot-jpg_2", &jpg_url).unwrap();
+        assert_eq!(saved_jpg.reference, "file:screenshots/shot-jpg_2.jpg");
+        assert_eq!(
+            load_screenshot(&store.state, "shot-jpg_2.jpg").unwrap(),
+            jpg_url
+        );
+
+        assert!(save_screenshot(&store.state, "../escape", &png_url).is_err());
+        assert!(save_screenshot(&store.state, "CON", &png_url).is_err());
+        assert!(load_screenshot(&store.state, "file:screenshots/missing.png").is_err());
+        assert!(load_screenshot(&store.state, "../escape.png").is_err());
+    }
+
+    #[test]
+    fn symlink_entries_are_ignored_across_backups_and_screenshots() {
+        let store = TempStore::new("symlink-skip");
+        save_journal(&store.state, sample_journal("base")).unwrap();
+
+        assert_eq!(
+            file_size(&store.state.paths.journal),
+            fs::read(&store.state.paths.journal).unwrap().len() as u64
+        );
+        assert_eq!(file_size(&store.state.paths.screenshots), 0);
+
+        let outside_dir = store.dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_backup = outside_dir.join("outside-backup.json");
+        let outside_shot = outside_dir.join("outside-shot.png");
+        fs::write(&outside_backup, "{not-valid-json").unwrap();
+        fs::write(&outside_shot, b"\x89PNG\r\n\x1a\noutside").unwrap();
+
+        let past = SystemTime::now() - Duration::from_millis(UNUSED_SCREENSHOT_GRACE_MS + 60_000);
+        let outside_shot_file = OpenOptions::new().write(true).open(&outside_shot).unwrap();
+        outside_shot_file.set_modified(past).unwrap();
+        drop(outside_shot_file);
+
+        let backup_link = store.state.paths.backups.join("journal-link.json");
+        let shot_link = store.state.paths.screenshots.join("link-shot.png");
+        let prev_link = store.state.paths.previous.clone();
+
+        if !try_symlink_file(&outside_backup, &backup_link)
+            || !try_symlink_file(&outside_shot, &shot_link)
+            || !try_symlink_file(&outside_backup, &prev_link)
+        {
+            return;
+        }
+
+        let scan = scan_referenced_screenshots(&store.state.paths);
+        assert!(
+            scan.warnings.is_empty(),
+            "symlinked backup/previous must be ignored without warnings: {:?}",
+            scan.warnings
+        );
+        assert_eq!(backups_stats(&store.state.paths.backups), (0, 0));
+        assert!(list_screenshot_files(&store.state.paths.screenshots)
+            .unwrap()
+            .is_empty());
+        assert_eq!(file_size(&prev_link), 0);
+
+        let cleanup =
+            cleanup_unused_screenshots(&store.state, vec!["link-shot.png".to_string()], &[])
+                .unwrap();
+        assert_eq!(cleanup.deleted_count, 0);
+        assert!(shot_link.symlink_metadata().is_ok());
+        assert!(outside_shot.exists());
     }
 }

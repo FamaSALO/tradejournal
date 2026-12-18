@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { deflateRawSync } from 'node:zlib';
 import { loadTradeJournal } from './helpers/load-tj.mjs';
 
@@ -423,4 +424,43 @@ test('zip.packJournal externalizes screenshots so >50 MB backups round-trip clea
   assert.equal(restored.accounts[0].trades.length, 11);
   assert.equal(restored.accounts[0].trades[0].screenshot, bigPng);
   assert.equal(restored.accounts[0].trades[10].screenshots[0].src, bigPng);
+});
+
+test('L-01: zip.create accepts cross-realm ArrayBufferView and readJournal caps oversized screenshots at 5.5 MiB', async function () {
+  const crossRealmBytes = vm.runInNewContext('new Uint8Array([123, 34, 111, 107, 34, 58, 49, 125])');
+  const crossRealmInt16 = new Int16Array([0x4241]);
+  const archive = zip.create([
+    { name: 'journal.json', data: crossRealmBytes },
+    { name: 'extra.bin', data: crossRealmInt16 }
+  ]);
+  const entries = await zip.read(archiveBuffer(archive));
+  assert.equal(new TextDecoder().decode(entries[0].data), '{"ok":1}');
+  assert.deepEqual(Array.from(entries[1].data), [0x41, 0x42]);
+
+  assert.equal(zip.MAX_ZIP_SHOT_BYTES, 5.5 * 1024 * 1024);
+  const oversized = new Uint8Array(Math.floor(5.6 * 1024 * 1024));
+  const payload = {
+    version: 4,
+    activeAccountId: 'acc-1',
+    accounts: [{
+      id: 'acc-1',
+      name: 'Main',
+      trades: [{
+        id: 't1',
+        date: '2026-04-01',
+        symbol: 'BTCUSD',
+        side: 'long',
+        entry: 100,
+        qty: 1,
+        screenshot: 'zip:screenshots/shot-0001.png'
+      }],
+      notes: []
+    }]
+  };
+  const oversizeZip = buildZip([
+    { name: 'journal.json', data: JSON.stringify(payload) },
+    { name: 'screenshots/shot-0001.png', data: oversized }
+  ]);
+  const restored = await zip.readJournal(archiveBuffer(oversizeZip));
+  assert.equal(restored.accounts[0].trades[0].screenshot, '');
 });

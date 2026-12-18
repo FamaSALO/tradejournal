@@ -23,9 +23,27 @@ let html = rawHtml.replace(cspMetaPattern, '\n');
 if (html === rawHtml || cspMetaPattern.test(html)) {
   throw new Error('Failed to remove web <meta http-equiv="Content-Security-Policy"> from dist/index.html.');
 }
-html = html
-  .replace(/\s*<link rel="manifest" href="manifest\.webmanifest">\s*/i, '\n')
-  .replace(/\s*<script src="js\/pwa\.js"><\/script>\s*/i, '\n');
+
+const manifestLinkPattern = /\s*<link\b(?=[^>]*\brel=(?:"manifest"|'manifest'))[^>]*>\s*/i;
+if (!manifestLinkPattern.test(html)) {
+  throw new Error('Expected <link rel="manifest"> in index.html for desktop build stripping.');
+}
+const beforeManifest = html;
+html = html.replace(manifestLinkPattern, '\n');
+if (html === beforeManifest || manifestLinkPattern.test(html)) {
+  throw new Error('Failed to remove web <link rel="manifest"> from dist/index.html.');
+}
+
+const pwaScriptPattern = /\s*<script\b(?=[^>]*\bsrc=(?:"js\/pwa\.js"|'js\/pwa\.js'))[^>]*>\s*<\/script>\s*/i;
+if (!pwaScriptPattern.test(html)) {
+  throw new Error('Expected <script src="js/pwa.js"></script> in index.html for desktop build stripping.');
+}
+const beforePwa = html;
+html = html.replace(pwaScriptPattern, '\n');
+if (html === beforePwa || pwaScriptPattern.test(html)) {
+  throw new Error('Failed to remove web <script src="js/pwa.js"></script> from dist/index.html.');
+}
+
 await writeFile(path.join(dist, 'index.html'), html, 'utf8');
 
 console.log('TradeJournal web assets copied to dist/');

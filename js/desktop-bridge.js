@@ -20,6 +20,65 @@
     return i18n && typeof i18n.t === 'function' ? i18n.t(text) : text;
   }
 
+  function translateDesktopCore(core) {
+    const dict = window.TJ_I18N_EN;
+    if (dict && Object.prototype.hasOwnProperty.call(dict, core)) {
+      return dict[core];
+    }
+
+    const corruptFile = /^Файл (.+) повреждён\.$/.exec(core);
+    if (corruptFile) {
+      return tr('Файл {name} повреждён.').replace('{name}', corruptFile[1]);
+    }
+
+    const sizeLimit = /^Файл превышает допустимый размер \((\d+) байт\)\.$/.exec(core);
+    if (sizeLimit) {
+      return tr('Файл превышает допустимый размер ({max} байт).').replace('{max}', sizeLimit[1]);
+    }
+
+    const manifestLimit = /^Ответ сервера обновлений слишком большой \(лимит (\d+) байт\)\.$/.exec(core);
+    if (manifestLimit) {
+      return tr('Ответ сервера обновлений слишком большой (лимит {max} байт).').replace('{max}', manifestLimit[1]);
+    }
+
+    const updateStatus = /^Сервер обновлений вернул код ([\s\S]+)$/.exec(core);
+    if (updateStatus) {
+      return tr('Сервер обновлений вернул код {status}').replace('{status}', updateStatus[1]);
+    }
+
+    const upscaleHttp = /^Upscale вернул ошибку HTTP (\d+)\.$/.exec(core);
+    if (upscaleHttp) {
+      return tr('Upscale вернул ошибку HTTP {code}.').replace('{code}', upscaleHttp[1]);
+    }
+
+    const readNamed = /^Не удалось прочитать ([^:]+): ([\s\S]+)$/.exec(core);
+    if (readNamed) {
+      const target = readNamed[1];
+      const exactPrefix = 'Не удалось прочитать ' + target + ':';
+      const hasDictPrefix = dict && Object.prototype.hasOwnProperty.call(dict, exactPrefix);
+      if (!hasDictPrefix && !/^(список копий|папку резервных копий|папку скриншотов|файл журнала|ключ Upscale|ответ Upscale|ответ сервера обновлений)$/.test(target)) {
+        let errText = readNamed[2];
+        if (/[А-Яа-яЁё]/.test(errText)) {
+          const normalizedErr = errText.endsWith('..') ? errText.slice(0, -1) : errText;
+          errText = translateDesktopCore(normalizedErr);
+        }
+        return tr('Не удалось прочитать {name}: {error}').replace('{name}', target).replace('{error}', errText);
+      }
+    }
+
+    const colonIndex = core.indexOf(': ');
+    if (colonIndex > 0) {
+      const prefix = core.slice(0, colonIndex + 1);
+      const rest = core.slice(colonIndex + 2);
+      const translatedPrefix = tr(prefix);
+      if (translatedPrefix !== prefix && !/[А-Яа-яЁё]/.test(translatedPrefix)) {
+        const translatedRest = /[А-Яа-яЁё]/.test(rest) ? translateDesktopCore(rest) : rest;
+        return translatedPrefix + ' ' + translatedRest;
+      }
+    }
+    return tr(core);
+  }
+
   function translateDesktopMessage(message) {
     const text = String(message || tr('Ошибка Tauri'));
     const i18n = window.TJ && window.TJ.i18n;
@@ -33,27 +92,7 @@
       core = core.slice(0, -cleanupSuffix.length).trim();
     }
 
-    const corruptFile = /^Файл (.+) повреждён\.$/.exec(core);
-    if (corruptFile) {
-      return tr('Файл {name} повреждён.').replace('{name}', corruptFile[1]) + suffix;
-    }
-
-    const readNamed = /^Не удалось прочитать ([^:]+): ([\s\S]+)$/.exec(core);
-    if (readNamed) {
-      const target = readNamed[1];
-      if (!/^(список копий|папку резервных копий|папку скриншотов|файл журнала)$/.test(target)) {
-        return tr('Не удалось прочитать {name}: {error}').replace('{name}', target).replace('{error}', readNamed[2]) + suffix;
-      }
-    }
-
-    const colonIndex = core.indexOf(': ');
-    if (colonIndex > 0) {
-      const prefix = core.slice(0, colonIndex + 1);
-      const rest = core.slice(colonIndex + 2);
-      const translatedPrefix = tr(prefix);
-      if (translatedPrefix !== prefix) return translatedPrefix + ' ' + rest + suffix;
-    }
-    return tr(core) + suffix;
+    return translateDesktopCore(core) + suffix;
   }
 
   function call(command, args) {
@@ -183,7 +222,14 @@
     },
 
     saveDownloadBytesStream: async function (filename, bytes) {
-      const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+      let data;
+      if (bytes instanceof Uint8Array) {
+        data = bytes;
+      } else if (ArrayBuffer.isView(bytes)) {
+        data = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      } else {
+        data = new Uint8Array(bytes || 0);
+      }
       const began = await call('save_download_begin', { filename: filename });
       if (!began || began.canceled || !began.token) {
         return { ok: true, canceled: true, path: null };

@@ -279,3 +279,54 @@ test('switching theme from any preset clears previous preset surfaces and preser
   assert.equal(resetWeakAccent.accent, '');
   assert.equal(doc.properties['--accent'], '#0b7a5c');
 });
+
+test('L-07: semantic card colors follow lightPanel rather than lightBg', function () {
+  const { prefs, doc } = loadPreferences();
+
+  // Light bg + dark panel in dark mode must NOT apply dark-ink semantic colors on dark cards.
+  prefs.save({ theme: 'dark', bg: '#f4f7fb', panel: '#101822' });
+  assert.equal(doc.properties['--green'], undefined);
+  assert.equal(doc.properties['--red'], undefined);
+  assert.equal(doc.properties['--amber'], undefined);
+  assert.equal(doc.properties['--violet'], undefined);
+
+  // Light bg + dark panel in light mode applies bright semantic colors readable on dark panels.
+  prefs.save({ theme: 'light', bg: '#f4f7fb', panel: '#101822' });
+  assert.equal(doc.properties['--green'], '#31e3aa');
+  assert.equal(doc.properties['--red'], '#ff6b81');
+  assert.equal(doc.properties['--amber'], '#f5b544');
+  assert.equal(doc.properties['--violet'], '#9d7bff');
+
+  // Dark bg + light panel in dark mode applies dark-ink semantic colors readable on light cards.
+  prefs.save({ theme: 'dark', bg: '#070a0f', panel: '#ffffff' });
+  assert.equal(doc.properties['--green'], '#067a57');
+  assert.equal(doc.properties['--red'], '#c22a41');
+  assert.equal(doc.properties['--amber'], '#8a5a04');
+  assert.equal(doc.properties['--violet'], '#6d48e5');
+});
+
+test('L-07: prefs.get() returns cached applied state when localStorage.setItem throws', function () {
+  const doc = fakeDocument();
+  const stale = JSON.stringify({ theme: 'dark', lang: 'ru', accent: '', bg: '', panel: '', preset: '' });
+  const failingStorage = {
+    getItem: function () { return stale; },
+    setItem: function () { throw new Error('QuotaExceededError'); },
+    removeItem: function () {}
+  };
+  const loaded = loadTradeJournal(['js/preferences.js'], {
+    globals: { document: doc },
+    storage: failingStorage
+  });
+  const prefs = loaded.TJ.prefs;
+
+  const saved = prefs.save({ theme: 'light', lang: 'en' });
+  assertPrefs(saved, { theme: 'light', lang: 'en', accent: '', bg: '', panel: '' });
+  assertPrefs(prefs.get(), { theme: 'light', lang: 'en', accent: '', bg: '', panel: '' });
+
+  prefs.save({ accent: '#4d9fff' });
+  assertPrefs(prefs.get(), { theme: 'light', lang: 'en', accent: '#4d9fff', bg: '', panel: '' });
+
+  const afterReset = prefs.reset({ keepLanguage: true });
+  assertPrefs(afterReset, { theme: 'dark', lang: 'en', accent: '', bg: '', panel: '' });
+  assertPrefs(prefs.get(), { theme: 'dark', lang: 'en', accent: '', bg: '', panel: '' });
+});

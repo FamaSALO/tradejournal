@@ -7,6 +7,10 @@
   const HISTORY_PAGE_SIZE = 50;
   const MAX_EVENT_FETCHES = 40;
 
+  function tr(text) {
+    return NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t(text) : text;
+  }
+
   function num(value) {
     if (value === null || value === undefined || value === '') return null;
     const parsed = U.parseNum(value);
@@ -25,7 +29,13 @@
 
   function roundPrice(value) {
     if (!Number.isFinite(value)) return null;
-    return Math.round(value * 1e8) / 1e8;
+    const abs = Math.abs(value);
+    if (abs >= 1e15) return Math.round(value);
+    const scale = abs < 1e6
+      ? 1e9
+      : Math.pow(10, Math.max(0, 14 - Math.floor(Math.log10(abs))));
+    const rounded = Math.round(value * scale) / scale;
+    return rounded === 0 ? 0 : rounded;
   }
 
   function normalizeTicker(raw) {
@@ -84,7 +94,7 @@
     });
   }
 
-  function positionToTradeDraft(position, events, marketMap, timeZone) {
+  function positionToTradeDraft(position, events, marketMap, timeZone, existingTrade) {
     if (!position || typeof position !== 'object') return null;
     const externalId = U.asString(position.idx || position.id).trim().slice(0, 80);
     if (!externalId) return null;
@@ -165,6 +175,20 @@
 
     let entryPrice = summaryEntry;
     let qty = summarySize;
+    if (!entries.length && existingTrade && Array.isArray(existingTrade.entries) && existingTrade.entries.length) {
+      existingTrade.entries.forEach(function (leg, idx) {
+        const legQty = positiveNum(leg && leg.qty);
+        const legPrice = positiveNum(leg && leg.price);
+        if (legQty !== null && legPrice !== null) {
+          entries.push({
+            id: U.asString(leg.id).trim() || ('up-in-' + externalId.slice(0, 24) + '-' + idx),
+            qty: roundPrice(legQty),
+            price: roundPrice(legPrice),
+            date: U.validDateISO(leg.date) || openDate
+          });
+        }
+      });
+    }
     if (entries.length) {
       let totalQty = 0;
       let weighted = 0;
@@ -175,6 +199,16 @@
       if (totalQty > 0) {
         qty = roundPrice(totalQty);
         entryPrice = roundPrice(weighted / totalQty);
+      }
+    }
+    if ((entryPrice === null || qty === null || qty <= 0) && existingTrade) {
+      if (entryPrice === null) {
+        const prevEntry = positiveNum(existingTrade.entry);
+        if (prevEntry !== null) entryPrice = roundPrice(prevEntry);
+      }
+      if (qty === null || qty <= 0) {
+        const prevQty = positiveNum(existingTrade.qty);
+        if (prevQty !== null) qty = roundPrice(prevQty);
       }
     }
 
@@ -355,16 +389,73 @@
     return { changed: true, apiBalance: apiBalance, startBalance: desiredStart };
   }
 
+  function isClosedPositionStatus(status) {
+    return status === 'closed' || status === 'liquidated';
+  }
+
+  function isUnchangedClosedPosition(pos, existingTrade, storeApi, timeZone) {
+    if (!pos || !existingTrade) return false;
+    if (!isClosedPositionStatus(pos.status)) return false;
+    const tradeStatus = typeof storeApi.tradeStatus === 'function'
+      ? storeApi.tradeStatus(existingTrade)
+      : ((Array.isArray(existingTrade.exits) && existingTrade.exits.length) ? 'closed' : 'open');
+    if (tradeStatus !== 'closed') return false;
+
+    const posFees = absNum(pos.fee);
+    const existingFees = num(existingTrade.fees) || 0;
+    if (posFees !== null && Math.abs(roundPrice(posFees) - existingFees) > 1e-6) {
+      return false;
+    }
+
+    const tz = U.validTimeZone(timeZone) ? timeZone : U.systemTimeZone();
+    const posCloseIso = pos.closedAt || pos.lastUpdatedAt;
+    if (posCloseIso) {
+      const posCloseDate = dateInZone(posCloseIso, tz, existingTrade.date);
+      const exits = Array.isArray(existingTrade.exits) ? existingTrade.exits : [];
+      const lastExitDate = exits.length && exits[exits.length - 1].date
+        ? exits[exits.length - 1].date
+        : existingTrade.date;
+      if (posCloseDate && lastExitDate && posCloseDate !== lastExitDate) {
+        return false;
+      }
+    }
+
+    const posPnl = num(pos.pnl);
+    if (posPnl !== null && typeof storeApi.tradePnl === 'function') {
+      const existingNetPnl = storeApi.tradePnl(existingTrade);
+      if (existingNetPnl !== null) {
+        const existingGrossPnl = existingNetPnl + existingFees;
+        if (Math.abs(posPnl - existingNetPnl) > 0.02 && Math.abs(posPnl - existingGrossPnl) > 0.02) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  function positionSortTime(pos) {
+    const raw = pos && (pos.closedAt || pos.lastUpdatedAt || pos.openedAt);
+    const ts = raw ? Date.parse(raw) : 0;
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
   async function syncAccount(desktop, storeApi, tjAccountId, upscaleAccountId, options) {
     options = options || {};
     if (!desktop || typeof desktop.upscaleRequest !== 'function') {
-      throw new Error('Интеграция Upscale доступна только в настольном приложении.');
+      throw new Error(tr('Интеграция Upscale доступна только в настольном приложении.'));
     }
     const account = storeApi.accountById(tjAccountId);
     if (!account) {
-      throw new Error('Счёт TradeJournal не найден.');
+      throw new Error(tr('Счёт TradeJournal не найден.'));
     }
     const timeZone = (account.settings && account.settings.timezone) || U.systemTimeZone();
+    const existingByExternalId = new Map();
+    (Array.isArray(account.trades) ? account.trades : []).forEach(function (trade) {
+      if (trade && trade.externalSource === 'upscale' && trade.externalId) {
+        existingByExternalId.set(trade.externalId, trade);
+      }
+    });
 
     let matchedAccount = options.upscaleAccount || null;
     if (!matchedAccount && options.syncBalance) {
@@ -422,12 +513,42 @@
     }
 
     const positions = Array.from(positionsById.values());
+    const highPriority = [];
+    const normalPriority = [];
+    let unchangedSkipped = 0;
+
+    positions.forEach(function (pos, index) {
+      const posId = U.asString(pos.idx || pos.id).trim();
+      const existingTrade = posId ? existingByExternalId.get(posId) : null;
+      if (isUnchangedClosedPosition(pos, existingTrade, storeApi, timeZone)) {
+        unchangedSkipped++;
+        return;
+      }
+      const existingClosed = existingTrade
+        && (typeof storeApi.tradeStatus === 'function'
+          ? storeApi.tradeStatus(existingTrade) === 'closed'
+          : (Array.isArray(existingTrade.exits) && existingTrade.exits.length > 0));
+      const isHigh = !isClosedPositionStatus(pos.status) || (existingTrade && !existingClosed);
+      const item = { pos: pos, posId: posId, existingTrade: existingTrade, index: index };
+      if (isHigh) highPriority.push(item);
+      else normalPriority.push(item);
+    });
+
+    normalPriority.sort(function (a, b) {
+      const diff = positionSortTime(b.pos) - positionSortTime(a.pos);
+      return diff !== 0 ? diff : a.index - b.index;
+    });
+
+    const orderedPositions = highPriority.concat(normalPriority);
     const drafts = [];
     let eventFetches = 0;
-    for (let i = 0; i < positions.length; i++) {
-      const pos = positions[i];
-      const posId = U.asString(pos.idx || pos.id).trim();
+    for (let i = 0; i < orderedPositions.length; i++) {
+      const item = orderedPositions[i];
+      const pos = item.pos;
+      const posId = item.posId;
+      const existingTrade = item.existingTrade;
       let events = [];
+      let eventFetchFailed = false;
       if (posId && eventFetches < MAX_EVENT_FETCHES) {
         eventFetches++;
         try {
@@ -438,9 +559,14 @@
           if (Array.isArray(rawEvents)) events = rawEvents;
         } catch (err) {
           events = [];
+          eventFetchFailed = true;
         }
       }
-      const draft = positionToTradeDraft(pos, events, marketMap, timeZone);
+      if (eventFetchFailed && !isClosedPositionStatus(pos.status) && existingTrade) {
+        unchangedSkipped++;
+        continue;
+      }
+      const draft = positionToTradeDraft(pos, events, marketMap, timeZone, existingTrade);
       if (draft) drafts.push(draft);
     }
 
@@ -472,7 +598,7 @@
     return {
       added: merged.added,
       updated: merged.updated,
-      unchanged: merged.unchanged,
+      unchanged: merged.unchanged + unchangedSkipped,
       total: positions.length,
       balanceChanged: balanceRes.changed,
       apiBalance: balanceRes.apiBalance,

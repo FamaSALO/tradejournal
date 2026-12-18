@@ -190,3 +190,56 @@ test('parses thousands separators, YYYY/MM/DD dates, snake_case headers, and rej
   ]);
   assert.equal(csv.decodeBytes(cp1251.buffer), 'Дата;Инструмент');
 });
+
+test('M-06: CSV parseLegs and analyze match store.normalizeTrade validation rules', function () {
+  // Entry legs require price > 0
+  const zeroEntryLeg = csv.parseEntries('1@0', '2026-01-05');
+  assert.equal(zeroEntryLeg.entries.length, 0);
+  assert.equal(zeroEntryLeg.errors.length, 1);
+  const negEntryLeg = csv.parseEntries('1@-10', '2026-01-05');
+  assert.equal(negEntryLeg.entries.length, 0);
+  assert.equal(negEntryLeg.errors.length, 1);
+
+  // Invalid non-empty leg date reports an error instead of falling back to fallbackDate
+  const badLegDate = csv.parseExits('1@100@not-a-date|1@110@2026-02-31', '2026-01-05');
+  assert.equal(badLegDate.exits.length, 0);
+  assert.equal(badLegDate.errors.length, 2);
+  assert.match(badLegDate.errors[0], /некорректная дата/);
+
+  // > 50 entry or exit legs reports an error
+  const fiftyOneExits = Array.from({ length: 51 }, function () { return '1@100'; }).join('|');
+  const tooManyExits = csv.parseExits(fiftyOneExits, '2026-01-05');
+  assert.equal(tooManyExits.errors.length, 1);
+  assert.match(tooManyExits.errors[0], /максимум 50/);
+
+  const fiftyOneEntries = Array.from({ length: 51 }, function () { return '1@100'; }).join('|');
+  const tooManyEntries = csv.parseEntries(fiftyOneEntries, '2026-01-05');
+  assert.equal(tooManyEntries.errors.length, 1);
+  assert.match(tooManyEntries.errors[0], /максимум 50/);
+
+  // Out-of-range numbers (> 1e15) and negative entry in analyze
+  const invalidRows = [
+    'Date,Symbol,Side,Entry,Qty,Exit,Entries,Exits',
+    '2026-01-05,BTCUSD,Long,-5,1,,,,',
+    '2026-01-05,BTCUSD,Long,1e20,1,,,,',
+    '2026-01-05,BTCUSD,Long,100,1e20,,,,',
+    '2026-01-05,BTCUSD,Long,100,1,1e20,,,',
+    '2026-01-05,BTCUSD,Long,,,1@0,',
+    '2026-01-05,BTCUSD,Long,100,1,,,1@120@2026-02-31'
+  ].join('\n');
+  const res = csv.analyze(invalidRows, [], { timeZone: 'UTC' });
+  assert.equal(res.trades.length, 0);
+  assert.equal(res.errors.length, 6);
+
+  // Out-of-range stop/target/fees are sanitized like store.normalizeTrade
+  const sanitized = csv.analyze(
+    'Date,Symbol,Side,Entry,Qty,Stop,Target,Fees\n2026-01-05,BTCUSD,Long,100,1,1e20,1e20,1e20',
+    [],
+    { timeZone: 'UTC' }
+  );
+  assert.equal(sanitized.errors.length, 0);
+  assert.equal(sanitized.trades.length, 1);
+  assert.equal(sanitized.trades[0].stop, null);
+  assert.equal(sanitized.trades[0].target, null);
+  assert.equal(sanitized.trades[0].fees, 0);
+});

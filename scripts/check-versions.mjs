@@ -44,8 +44,11 @@ const tauri = JSON.parse(await text('src-tauri/tauri.conf.json'));
 compare('src-tauri/tauri.conf.json', 'version', String(tauri.version || ''));
 
 const cargo = await text('src-tauri/Cargo.toml');
+const cargoPackage = capture('src-tauri/Cargo.toml', cargo, /(?:^|\r?\n)\[package\]\r?\n([\s\S]*?)(?=\r?\n\[[^\]]+\]|$)/, '[package] section');
 compare('src-tauri/Cargo.toml', 'package version',
-  capture('src-tauri/Cargo.toml', cargo, /^version\s*=\s*"([^"]+)"/m, 'version'));
+  cargoPackage === null
+    ? null
+    : capture('src-tauri/Cargo.toml', cargoPackage, /^version\s*=\s*"([^"]+)"/m, 'version'));
 
 const cargoLock = await text('src-tauri/Cargo.lock');
 const cargoLockMatch = cargoLock.match(/\[\[package\]\]\r?\nname = "tradejournal"\r?\nversion = "([^"]+)"/);
@@ -65,6 +68,8 @@ compare('sw.js', 'CACHE_NAME',
   capture('sw.js', sw, /const CACHE_NAME = 'tradejournal-v([^']+)'/, 'CACHE_NAME'));
 
 const readme = await text('README.md');
+const readmeChangelog = capture('README.md', readme, /\*\*What's new in v([0-9]+\.[0-9]+\.[0-9]+)\*\*/, 'changelog heading');
+compare('README.md', 'заголовок списка изменений', readmeChangelog);
 const setupNames = Array.from(readme.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_x64-setup\.exe/g));
 const portableNames = Array.from(readme.matchAll(/TradeJournal-portable-([0-9]+\.[0-9]+\.[0-9]+)-x64\.zip/g));
 const dmgNames = Array.from(readme.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_universal\.dmg/g));
@@ -76,6 +81,8 @@ portableNames.forEach(function (match) { compare('README.md', 'имя порта
 dmgNames.forEach(function (match) { compare('README.md', 'имя macOS DMG', match[1]); });
 
 const readmeRu = await text('README.ru.md');
+const readmeRuChangelog = capture('README.ru.md', readmeRu, /\*\*Что нового в v([0-9]+\.[0-9]+\.[0-9]+)\*\*/, 'changelog heading');
+compare('README.ru.md', 'заголовок списка изменений', readmeRuChangelog);
 const setupNamesRu = Array.from(readmeRu.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_x64-setup\.exe/g));
 const portableNamesRu = Array.from(readmeRu.matchAll(/TradeJournal-portable-([0-9]+\.[0-9]+\.[0-9]+)-x64\.zip/g));
 const dmgNamesRu = Array.from(readmeRu.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_universal\.dmg/g));

@@ -46,7 +46,19 @@ export function loadTradeJournal(extraFiles, options) {
   if (options.desktop) sandbox.tradeJournalDesktop = options.desktop;
   vm.createContext(sandbox);
 
-  const files = ['js/utils.js', 'js/blobstore.js', 'js/store.js', 'js/symbols.js', 'js/csv.js', 'js/crypto.js', 'js/zip.js', 'js/upscale.js', 'js/pdf.js'].concat(extraFiles || []);
+  const baseFiles = ['js/utils.js', 'js/blobstore.js', 'js/store.js', 'js/symbols.js', 'js/csv.js', 'js/crypto.js', 'js/zip.js', 'js/upscale.js', 'js/pdf.js'];
+  const extra = Array.isArray(extraFiles) ? extraFiles : [];
+  const needsDesktopBridge = Boolean(
+    options.desktop ||
+    (options.globals && options.globals.__TAURI__) ||
+    extra.indexOf('js/desktop-bridge.js') !== -1
+  );
+  const seen = new Set();
+  const files = (needsDesktopBridge ? ['js/desktop-bridge.js'] : []).concat(baseFiles, extra).filter(function (file) {
+    if (!file || seen.has(file)) return false;
+    seen.add(file);
+    return true;
+  });
   files.forEach(function (file) {
     const full = path.join(ROOT, file);
     vm.runInContext(readFileSync(full, 'utf8'), sandbox, { filename: full });

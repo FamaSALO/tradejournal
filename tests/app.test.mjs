@@ -1526,32 +1526,43 @@ test('FIX-11: preset bars update DOM in place without eating clicks, single-entr
         writes += 1;
         html = String(val);
         children = [];
-        const riskRe = /<button[^>]*class="([^"]*)"[^>]*data-risk-pct="([^"]*)"([^>]*)title="([^"]*)"[^>]*>([^<]*)<\/button>/g;
+        const attrVal = function (attrs, name) {
+          const re = new RegExp('\\b' + name + '="([^"]*)"');
+          const mAttr = re.exec(attrs);
+          return mAttr ? mAttr[1] : '';
+        };
+        const riskRe = /<button\b([^>]*)>([^<]*)<\/button>/g;
         let m;
         while ((m = riskRe.exec(html)) !== null) {
+          const attrs = m[1];
+          const riskPct = attrVal(attrs, 'data-risk-pct');
+          if (!riskPct) continue;
           children.push({
             tagName: 'BUTTON',
-            classList: makeClassList(m[1]),
-            dataset: { riskPct: m[2] },
-            disabled: /\bdisabled\b/.test(m[3]),
-            title: m[4],
-            textContent: m[5]
+            classList: makeClassList(attrVal(attrs, 'class')),
+            dataset: { riskPct: riskPct },
+            disabled: /\bdisabled\b/.test(attrs),
+            title: attrVal(attrs, 'title'),
+            textContent: m[2]
           });
         }
-        const feeRe = /<span[^>]*class="([^"]*)"[^>]*data-fee-value="([^"]*)"([^>]*)>(.*?)<\/span>\s*(?=<span class="fee-chip|$)/g;
-        while ((m = feeRe.exec(html)) !== null) {
-          const labelAttr = /data-fee-label="([^"]*)"/.exec(m[3]);
-          const hasRemove = /data-remove-fee-preset=/.test(m[4]);
+        html.split(/(?=<span\b[^>]*\bdata-fee-value=)/).forEach(function (chunk) {
+          const fm = /^<span\b([^>]*)>([\s\S]*)<\/span>\s*$/.exec(chunk);
+          if (!fm) return;
+          const attrs = fm[1];
+          const feeValue = attrVal(attrs, 'data-fee-value');
+          if (!feeValue) return;
+          const hasRemove = /data-remove-fee-preset=/.test(fm[2]);
           children.push({
             tagName: 'SPAN',
-            classList: makeClassList(m[1]),
-            dataset: { feeValue: m[2], feeLabel: labelAttr ? labelAttr[1] : '' },
+            classList: makeClassList(attrVal(attrs, 'class')),
+            dataset: { feeValue: feeValue, feeLabel: attrVal(attrs, 'data-fee-label') },
             querySelector: function (sel) {
               if (sel === '[data-remove-fee-preset]') return hasRemove ? {} : null;
               return null;
             }
           });
-        }
+        });
       },
       querySelectorAll: function (sel) {
         if (sel === 'button[data-risk-pct]') return children.filter(function (c) { return c.tagName === 'BUTTON'; });
@@ -2214,4 +2225,672 @@ test('buildPeriodReportData respects reportPeriod and custom report dates', func
   assert.equal(report.range.from, '2026-02-01');
   assert.equal(report.range.to, '2026-02-28');
   assert.equal(report.kpis[0].value.includes('50'), true);
+});
+
+test('H-02 & M-13 & M-14 & M-15: TJ.ui widgets handle focus trap, Escape focus restore, label fallback, disabled skip, calendar focus, combobox ARIA, and data-i18n-skip', function () {
+  function createRichDom() {
+    const docListeners = new Map();
+    function makeClassList() {
+      const set = new Set();
+      return {
+        add: function () {
+          for (let i = 0; i < arguments.length; i++) set.add(arguments[i]);
+        },
+        remove: function () {
+          for (let i = 0; i < arguments.length; i++) set.delete(arguments[i]);
+        },
+        toggle: function (c, force) {
+          if (force === undefined) {
+            if (set.has(c)) { set.delete(c); return false; }
+            set.add(c); return true;
+          }
+          if (force) set.add(c); else set.delete(c);
+          return Boolean(force);
+        },
+        contains: function (c) { return set.has(c); }
+      };
+    }
+    function matchesSelector(el, sel) {
+      if (!el || el.nodeType !== 1) return false;
+      const parts = sel.split(',').map(function (s) { return s.trim(); });
+      return parts.some(function (part) {
+        if (part === 'button:not([disabled])') return el.tagName === 'BUTTON' && !el.disabled;
+        if (part === 'input:not([disabled]):not([type="hidden"])') return el.tagName === 'INPUT' && !el.disabled && el.type !== 'hidden';
+        if (part.indexOf('button:not([disabled])') !== -1) return el.tagName === 'BUTTON' && !el.disabled;
+        if (part.startsWith('.')) {
+          const tokens = part.slice(1).split('.');
+          return tokens.every(function (t) { return el.classList.contains(t); });
+        }
+        return el.tagName.toLowerCase() === part.toLowerCase();
+      });
+    }
+    function makeNode(tag, text) {
+      const listeners = new Map();
+      const attrs = Object.create(null);
+      const children = [];
+      let textVal = text || '';
+      const node = {
+        nodeType: 1,
+        tagName: String(tag || 'DIV').toUpperCase(),
+        parentNode: null,
+        childNodes: children,
+        children: children,
+        dataset: {},
+        style: {},
+        hidden: false,
+        disabled: false,
+        required: false,
+        tabIndex: 0,
+        value: '',
+        type: '',
+        selectedIndex: 0,
+        options: [],
+        attributes: attrs,
+        listeners: listeners,
+        get className() { return attrs.class || ''; },
+        set className(v) {
+          attrs.class = String(v);
+          String(v).split(/\s+/).filter(Boolean).forEach(function (c) { node.classList.add(c); });
+        },
+        get textContent() {
+          if (children.length) return children.map(function (c) { return c.textContent; }).join('');
+          return textVal;
+        },
+        set textContent(v) {
+          children.length = 0;
+          textVal = String(v == null ? '' : v);
+        },
+        set innerHTML(v) {
+          if (String(v) === '') {
+            children.length = 0;
+            textVal = '';
+          } else {
+            textVal = String(v);
+          }
+        },
+        get innerHTML() { return textVal; },
+        get nextSibling() {
+          if (!this.parentNode) return null;
+          const idx = this.parentNode.children.indexOf(this);
+          return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+        },
+        appendChild: function (child) {
+          child.parentNode = this;
+          children.push(child);
+          return child;
+        },
+        removeChild: function (child) {
+          const idx = children.indexOf(child);
+          if (idx >= 0) children.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        },
+        insertBefore: function (child, ref) {
+          child.parentNode = this;
+          const idx = ref ? children.indexOf(ref) : -1;
+          if (idx >= 0) children.splice(idx, 0, child);
+          else children.push(child);
+          return child;
+        },
+        setAttribute: function (k, v) { attrs[k] = String(v); if (k === 'id') node.id = String(v); },
+        getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+        hasAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+        removeAttribute: function (k) { delete attrs[k]; },
+        addEventListener: function (type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        dispatchEvent: function (ev) {
+          const list = listeners.get(ev.type) || [];
+          list.forEach(function (fn) { fn.call(node, ev); });
+          return true;
+        },
+        click: function () {
+          node.dispatchEvent({ type: 'click', target: node, preventDefault: function () {} });
+        },
+        focus: function () { doc.activeElement = node; },
+        select: function () {},
+        closest: function (sel) {
+          let cur = node;
+          while (cur) {
+            if (sel === 'label' && cur.tagName === 'LABEL') return cur;
+            if (sel.startsWith('.') && cur.classList && cur.classList.contains(sel.slice(1))) return cur;
+            if ((sel === '[hidden]' || sel === '.hidden') && (cur.hidden || (cur.classList && cur.classList.contains('hidden')))) return cur;
+            cur = cur.parentNode;
+          }
+          return null;
+        },
+        contains: function (target) {
+          let cur = target;
+          while (cur) {
+            if (cur === node) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        },
+        getBoundingClientRect: function () { return { left: 10, top: 10, right: 160, bottom: 40, width: 150, height: 30 }; },
+        querySelectorAll: function (sel) {
+          const out = [];
+          (function walk(el) {
+            el.children.forEach(function (ch) {
+              if (matchesSelector(ch, sel)) out.push(ch);
+              walk(ch);
+            });
+          })(node);
+          return out;
+        },
+        querySelector: function (sel) {
+          return node.querySelectorAll(sel)[0] || null;
+        }
+      };
+      node.classList = makeClassList(node);
+      return node;
+    }
+    const body = makeNode('BODY');
+    const doc = {
+      readyState: 'loading',
+      documentElement: makeNode('HTML'),
+      body: body,
+      activeElement: null,
+      createElement: function (tag) { return makeNode(tag); },
+      createTreeWalker: function () { return { nextNode: function () { return null; } }; },
+      addEventListener: function (type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      dispatchDocEvent: function (type, ev) {
+        const list = docListeners.get(type) || [];
+        list.forEach(function (fn) { fn(ev); });
+      },
+      getElementById: function (id) {
+        return body.querySelectorAll('*').find(function (el) { return el.id === id; }) || null;
+      },
+      querySelector: function (sel, root) {
+        const scope = root || body;
+        if (sel === '.modal-panel') return scope.querySelector('.modal-panel');
+        if (sel === '#shotLightbox') return null;
+        return scope.querySelector(sel);
+      },
+      querySelectorAll: function (sel, root) {
+        const scope = root || body;
+        if (sel === '.modal') return body.children.filter(function (el) { return el.classList.contains('modal'); });
+        return scope.querySelectorAll(sel);
+      },
+      contains: function (el) { return body.contains(el); }
+    };
+    return { doc: doc, makeNode: makeNode };
+  }
+
+  const { doc, makeNode } = createRichDom();
+  const modal = makeNode('DIV');
+  modal.id = 'tradeModal';
+  modal.classList.add('modal');
+  modal.hidden = false;
+  const modalPanel = makeNode('DIV');
+  modalPanel.classList.add('modal-panel');
+  const modalOutsideBtn = makeNode('BUTTON', 'Cancel');
+  modalPanel.appendChild(modalOutsideBtn);
+  modal.appendChild(modalPanel);
+  doc.body.appendChild(modal);
+
+  // Select wrapped in <label class="field"> with disabled option and mixed data-i18n-skip options
+  const selLabel = makeNode('LABEL');
+  selLabel.classList.add('field');
+  const selSpan = makeNode('SPAN', 'Сетап');
+  const sel = makeNode('SELECT');
+  const optAll = makeNode('OPTION', 'Все сетапы');
+  optAll.value = 'all';
+  const optDisabled = makeNode('OPTION', 'Отключено');
+  optDisabled.value = 'dis';
+  optDisabled.disabled = true;
+  const optUser = makeNode('OPTION', 'Разворот');
+  optUser.value = 'Разворот';
+  optUser.setAttribute('data-i18n-skip', '');
+  sel.options = [optAll, optDisabled, optUser];
+  sel.appendChild(optAll);
+  sel.appendChild(optDisabled);
+  sel.appendChild(optUser);
+  sel.value = 'all';
+  sel.selectedIndex = 0;
+  selLabel.appendChild(selSpan);
+  selLabel.appendChild(sel);
+  modalPanel.appendChild(selLabel);
+
+  // Date wrapped in <label class="field">
+  const dateLabel = makeNode('LABEL');
+  dateLabel.classList.add('field');
+  dateLabel.appendChild(makeNode('SPAN', 'Дата входа'));
+  const dateInput = makeNode('INPUT');
+  dateInput.type = 'date';
+  dateInput.value = '2026-04-10';
+  dateLabel.appendChild(dateInput);
+  modalPanel.appendChild(dateLabel);
+
+  // Combo input
+  const comboInput = makeNode('INPUT');
+  comboInput.type = 'text';
+  comboInput.value = '';
+  modalPanel.appendChild(comboInput);
+
+  const { TJ, sandbox } = loadTradeJournal(['js/ui-widgets.js', 'js/app.js'], {
+    globals: {
+      document: doc,
+      addEventListener: function () {},
+      Event: function (type) { this.type = type; }
+    }
+  });
+  sandbox.window.innerWidth = 1280;
+  sandbox.window.innerHeight = 800;
+
+  const selApi = TJ.ui.enhanceSelect(sel);
+  assert.match(selApi.btn.getAttribute('aria-label'), /^Сетап/);
+  assert.equal(selApi.labelEl.hasAttribute('data-i18n-skip'), false);
+
+  // Switch to user option with data-i18n-skip, then back to "Все сетапы"
+  sel.value = 'Разворот';
+  sel.selectedIndex = 2;
+  TJ.ui.syncSelect(sel);
+  assert.equal(selApi.labelEl.hasAttribute('data-i18n-skip'), true);
+
+  sel.value = 'all';
+  sel.selectedIndex = 0;
+  TJ.ui.syncSelect(sel);
+  assert.equal(selApi.labelEl.hasAttribute('data-i18n-skip'), false);
+
+  // Open select menu -> activePopover() returns menu; Tab is trapped inside menu, not ejected to modalPanel
+  assert.equal(TJ.ui.activePopover(), null);
+  selApi.btn.click();
+  const pop = TJ.ui.activePopover();
+  assert.ok(pop);
+  const optBtns = pop.querySelectorAll('.tj-select-option');
+  assert.equal(optBtns[2].querySelector('.tj-select-option-text').hasAttribute('data-i18n-skip'), true);
+
+  // ArrowDown from optBtns[0] skips disabled optBtns[1] and lands on optBtns[2]
+  optBtns[0].focus();
+  pop.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: optBtns[0], preventDefault: function () {} });
+  assert.equal(doc.activeElement, optBtns[2]);
+
+  // Tab on last focusable item inside popover wraps back to first item inside popover
+  let tabPrevented = false;
+  TJ.app.handleKeydown({
+    key: 'Tab', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+    target: optBtns[2],
+    preventDefault: function () { tabPrevented = true; }
+  });
+  assert.equal(tabPrevented, true);
+  assert.equal(doc.activeElement, optBtns[0]);
+  assert.equal(modalPanel.contains(doc.activeElement), false);
+
+  // Escape closes popover and restores focus to trigger button (selApi.btn)
+  TJ.app.handleKeydown({
+    key: 'Escape', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false,
+    target: optBtns[0],
+    preventDefault: function () {}
+  });
+  assert.equal(TJ.ui.activePopover(), null);
+  assert.equal(doc.activeElement, selApi.btn);
+
+  // Date picker fallback aria-label & calendar rebuild focus preservation
+  const dateApi = TJ.ui.enhanceDateInput(dateInput);
+  assert.match(dateApi.btn.getAttribute('aria-label'), /^Дата входа: /);
+  dateApi.btn.click();
+  const calPop = TJ.ui.activePopover();
+  assert.ok(calPop);
+  const navBtns = calPop.querySelectorAll('.tj-cal-nav');
+  navBtns[1].click(); // next month
+  assert.ok(doc.activeElement && doc.activeElement.classList.contains('tj-cal-nav'));
+  assert.equal(doc.activeElement.getAttribute('aria-label'), 'Следующий месяц');
+  TJ.ui.closeAll({ restoreFocus: true });
+  assert.equal(doc.activeElement, dateApi.btn);
+
+  // Combo ARIA attributes & data-i18n-skip on .tj-combo-symbol
+  TJ.ui.enhanceComboInput(comboInput, function () {
+    return [{ symbol: 'MyCustomSetup', group: '' }];
+  });
+  assert.equal(comboInput.getAttribute('role'), 'combobox');
+  assert.equal(comboInput.getAttribute('aria-expanded'), 'false');
+  comboInput.click();
+  assert.equal(comboInput.getAttribute('aria-expanded'), 'true');
+  const comboMenu = TJ.ui.activePopover();
+  const comboOpt = comboMenu.querySelector('.tj-combo-option');
+  assert.equal(comboOpt.getAttribute('role'), 'option');
+  assert.ok(comboOpt.id);
+  assert.equal(comboOpt.querySelector('.tj-combo-symbol').hasAttribute('data-i18n-skip'), true);
+  comboInput.dispatchEvent({ type: 'keydown', key: 'ArrowDown', target: comboInput, preventDefault: function () {} });
+  assert.equal(comboInput.getAttribute('aria-activedescendant'), comboOpt.id);
+  TJ.ui.closeAll({ restoreFocus: true });
+  assert.equal(comboInput.getAttribute('aria-expanded'), 'false');
+  assert.equal(comboInput.hasAttribute('aria-activedescendant'), false);
+});
+
+test('H-04 & M-07: DOMContentLoaded boots app and hasActiveEditor covers csvModal, confirmModal, backupPasswordModal', async function () {
+  const doc = fakeDocument();
+  doc.readyState = 'loading';
+  const listeners = new Map();
+  doc.addEventListener = function (type, fn) {
+    listeners.set(type, fn);
+  };
+  const modals = {
+    '#tradeModal': { hidden: true },
+    '#noteModal': { hidden: true },
+    '#csvModal': { hidden: true },
+    '#accountModal': { hidden: true },
+    '#confirmModal': { hidden: true },
+    '#backupPasswordModal': { hidden: true },
+    '#syncConflictBanner': { hidden: true }
+  };
+  const noop = function () {
+    return {
+      value: '', textContent: '', innerHTML: '', hidden: true, disabled: false,
+      style: {}, dataset: {},
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      setAttribute: function () {},
+      removeAttribute: function () {},
+      remove: function () {}
+    };
+  };
+  doc.createElement = function () { return noop(); };
+  const origQuery = doc.querySelector;
+  doc.querySelector = function (sel) {
+    return Object.prototype.hasOwnProperty.call(modals, sel) ? modals[sel] : (origQuery.call(doc, sel) || noop());
+  };
+  let booted = false;
+  const { TJ, sandbox } = loadTradeJournal(['js/app.js'], {
+    globals: { document: doc },
+    desktop: {
+      isDesktop: true,
+      load: async function () {
+        booted = true;
+        return '{}';
+      }
+    }
+  });
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  assert.equal(listeners.has('DOMContentLoaded'), true);
+  assert.equal(booted, false);
+  listeners.get('DOMContentLoaded')();
+  await new Promise(function (r) { setTimeout(r, 15); });
+  assert.equal(booted, true);
+
+  assert.equal(TJ.app.hasActiveEditor(), false);
+  for (const sel of ['#csvModal', '#confirmModal', '#backupPasswordModal']) {
+    modals[sel].hidden = false;
+    assert.equal(TJ.app.hasActiveEditor(), true, sel + ' must count as active editor');
+    modals[sel].hidden = true;
+  }
+});
+
+test('M-10: saveAccount guards against double-submit and reports 50-account limit cleanly', async function () {
+  let releaseSave;
+  const noop = function () {
+    return {
+      value: '', textContent: '', innerHTML: '', hidden: true, disabled: false,
+      style: {}, dataset: {},
+      classList: { add: function () {}, remove: function () {}, toggle: function () {}, contains: function () { return false; } },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      setAttribute: function () {},
+      removeAttribute: function () {},
+      focus: function () {},
+      remove: function () {}
+    };
+  };
+  const els = {
+    '#accountName': { value: 'Second Account' },
+    '#accountError': { hidden: true, textContent: '' },
+    '#saveAccountBtn': { disabled: false },
+    '#accountModal': { hidden: false, querySelector: function () { return null; } },
+    '#sidebarBalance': { textContent: '' },
+    '#sidebarDelta': { textContent: '', classList: { toggle: function () {} } },
+    '#sidebarToday': { innerHTML: '' },
+    '#navTradesCount': { textContent: '' },
+    '#sidebarAccountSelect': { innerHTML: '', value: '' },
+    '#toasts': { appendChild: function () {} }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  const origQuery = sandbox.document.querySelector;
+  sandbox.document.querySelector = function (sel) { return origQuery(sel) || noop(); };
+  sandbox.document.body = { classList: { toggle: function () {} } };
+  sandbox.document.getElementById = function (id) { return els['#' + id] || noop(); };
+  sandbox.document.querySelectorAll = function () { return []; };
+  sandbox.document.createElement = function () { return noop(); };
+  TJ.app.state.view = 'trades';
+  TJ.store.save = function () {
+    return new Promise(function (resolve) {
+      releaseSave = function () { resolve(true); };
+    });
+  };
+
+  TJ.app.state.accountModalMode = 'create';
+  const p1 = TJ.app.saveAccount({ preventDefault: function () {} });
+  assert.equal(TJ.app.state.accountSaving, true);
+  assert.equal(els['#saveAccountBtn'].disabled, true);
+
+  // Concurrent second submit must be ignored
+  const p2 = TJ.app.saveAccount({ preventDefault: function () {} });
+  releaseSave();
+  await Promise.all([p1, p2]);
+  assert.equal(TJ.store.state.accounts.length, 2);
+  assert.equal(TJ.app.state.accountSaving, false);
+  assert.equal(els['#saveAccountBtn'].disabled, false);
+
+  // Fill up to 50 accounts and verify limit error when store.addAccount returns null
+  const origAdd = TJ.store.addAccount;
+  TJ.store.addAccount = function (name) {
+    if (TJ.store.state.accounts.length >= 50) return null;
+    return origAdd.call(TJ.store, name);
+  };
+  while (TJ.store.state.accounts.length < 50) {
+    TJ.store.addAccount('Acc ' + (TJ.store.state.accounts.length + 1));
+  }
+  assert.equal(TJ.store.state.accounts.length, 50);
+  els['#accountName'].value = 'Account 51';
+  await TJ.app.saveAccount({ preventDefault: function () {} });
+  assert.equal(els['#accountError'].hidden, false);
+  assert.equal(els['#accountError'].textContent, 'Достигнут лимит счетов (50).');
+});
+
+test('M-08: switchAccount aborts when tradeSaving is true and saveTrade mutates/rolls back target account', async function () {
+  const toastMsgs = [];
+  const noop = function () {
+    return {
+      value: '', textContent: '', innerHTML: '', hidden: true, disabled: false,
+      style: {}, dataset: {},
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      setAttribute: function () {},
+      removeAttribute: function () {},
+      remove: function () {}
+    };
+  };
+  const els = {
+    '#sidebarAccountSelect': { innerHTML: '', value: '' },
+    '#accountSelect': { innerHTML: '', value: '' },
+    '#tradeModal': { hidden: false },
+    '#tradeDate': { value: '2026-04-10' },
+    '#tradeTime': { value: '10:00' },
+    '#tradeSymbol': { value: 'BTCUSDT' },
+    '#tradeSide': { value: 'long' },
+    '#tradeEntry': { value: '100' },
+    '#tradeQty': { value: '1' },
+    '#tradeMultiplier': { value: '1' },
+    '#tradeStop': { value: '95' },
+    '#tradeCurrentStop': { value: '' },
+    '#tradeTarget': { value: '110' },
+    '#tradeFees': { value: '0' },
+    '#tradeSetup': { value: '' },
+    '#tradeEmotion': { value: '' },
+    '#tradeDiscipline': { value: '0' },
+    '#tradeTags': { value: '' },
+    '#tradeNotes': { value: '' },
+    '#tradeError': { hidden: true, textContent: '' },
+    '#saveTradeBtn': { disabled: false, textContent: '' },
+    '#toasts': { appendChild: function (node) { toastMsgs.push(node.innerHTML); } }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  const origQuery = sandbox.document.querySelector;
+  sandbox.document.querySelector = function (sel) { return origQuery(sel) || noop(); };
+  sandbox.document.querySelectorAll = function () { return []; };
+  sandbox.document.createElement = function () {
+    return {
+      className: '', innerHTML: '', textContent: '',
+      classList: { add: function () {} }, remove: function () {}
+    };
+  };
+  const acc1 = TJ.store.activeAccount();
+  const acc2 = TJ.store.addAccount('Account 2');
+  TJ.store.setActiveAccount(acc1.id);
+
+  TJ.app.state.tradeSaving = true;
+  await TJ.app.switchAccount(acc2.id);
+  assert.equal(TJ.store.state.activeAccountId, acc1.id);
+  assert.match(toastMsgs[0] || '', /Сделка ещё сохраняется/);
+  assert.equal(els['#sidebarAccountSelect'].value, acc1.id);
+
+  // saveTrade targets acc1 even if activeAccountId changes mid-flight, and rolls back on acc1
+  TJ.app.state.tradeSaving = false;
+  TJ.app.state.tradeAccountId = acc1.id;
+  TJ.store.save = async function () {
+    TJ.store.setActiveAccount(acc2.id);
+    return false;
+  };
+  await TJ.app.saveTrade({ preventDefault: function () {} });
+  assert.equal(acc1.trades.length, 0);
+  assert.equal(acc2.trades.length, 0);
+});
+
+test('M-09: async Upscale handlers update target account and do not clobber switched account UI', async function () {
+  let resolveAccounts;
+  let resolveDelete;
+  let resolveHistory;
+  let accountsCallCount = 0;
+  const els = {
+    '#upscaleCard': { hidden: false },
+    '#upscaleKeyStatus': { textContent: '', innerHTML: '', classList: { toggle: function () {} } },
+    '#upscaleAccountSelect': { innerHTML: '', value: '' },
+    '#upscaleAutoSyncToggle': { checked: false, disabled: false },
+    '#upscaleIntervalSelect': { value: '20' },
+    '#upscaleDisconnectBtn': { disabled: false },
+    '#upscaleCheckBtn': { disabled: false },
+    '#upscaleSyncNowBtn': { disabled: false },
+    '#upscaleSyncStatus': { textContent: '', className: '' },
+    '#upscaleApiKey': { value: '' },
+    '#toasts': { appendChild: function () {} }
+  };
+  const doc = fakeDocument();
+  doc.readyState = 'loading';
+  doc.querySelectorAll = function () { return []; };
+  doc.createElement = function () {
+    return { className: '', innerHTML: '', classList: { add: function () {} }, remove: function () {} };
+  };
+  const origQuery = doc.querySelector;
+  doc.querySelector = function (sel) {
+    return Object.prototype.hasOwnProperty.call(els, sel) ? els[sel] : origQuery.call(doc, sel);
+  };
+
+  const { TJ, sandbox } = loadTradeJournal(
+    ['js/desktop-bridge.js', 'js/utils.js', 'js/blobstore.js', 'js/store.js', 'js/upscale.js', 'js/charts.js', 'js/app.js'],
+    {
+      globals: { document: doc },
+      desktop: {
+        isDesktop: true,
+        load: async function () { return '{}'; },
+        save: async function () { return true; },
+        upscaleStatus: async function () { return { connected: true, maskedKey: 'usk_B' }; },
+        upscaleSaveKey: async function () { return { connected: true, maskedKey: 'usk_A' }; },
+        upscaleDeleteKey: function () {
+          return new Promise(function (resolve) { resolveDelete = resolve; });
+        },
+        upscaleRequest: function (_id, req) {
+          if (req && req.kind === 'accounts') {
+            accountsCallCount += 1;
+            if (accountsCallCount === 1) {
+              return new Promise(function (resolve) { resolveAccounts = resolve; });
+            }
+            return Promise.resolve([{ accountId: 'up-A', status: 'active', apiTrading: true }]);
+          }
+          if (req && req.kind === 'markets') return Promise.resolve([]);
+          if (req && req.kind === 'active') return Promise.resolve([]);
+          if (req && req.kind === 'history') {
+            return new Promise(function (resolve) { resolveHistory = resolve; });
+          }
+          return Promise.resolve([]);
+        }
+      }
+    }
+  );
+  const realSetTimeout = sandbox.setTimeout;
+  sandbox.setTimeout = function (fn, ms) {
+    const t = realSetTimeout(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+
+  const accA = TJ.store.activeAccount();
+  const accB = TJ.store.addAccount('Prop B');
+  accB.settings.upscale = { accountId: 'up-B', autoSync: true, intervalSec: 20, lastSyncAt: '' };
+  TJ.store.setActiveAccount(accA.id);
+
+  // 1) checkUpscaleAccounts switches to B mid-flight -> updates accA settings, leaves B status intact
+  const checkPromise = TJ.app.checkUpscaleAccounts(true);
+  TJ.store.setActiveAccount(accB.id);
+  els['#upscaleSyncStatus'].textContent = 'Status B';
+  resolveAccounts([{ accountId: 'up-A', status: 'active', apiTrading: true }]);
+  await checkPromise;
+  assert.equal(accA.settings.upscale.accountId, 'up-A');
+  assert.equal(accB.settings.upscale.accountId, 'up-B');
+  assert.equal(els['#upscaleSyncStatus'].textContent, 'Status B');
+
+  // 2) syncUpscaleNow starts on A, switches to B mid-flight -> updates accA lastSyncAt, preserves B status
+  TJ.store.setActiveAccount(accA.id);
+  els['#upscaleApiKey'].value = 'usk_secret_123';
+  await TJ.app.saveUpscaleKey();
+
+  const syncP = TJ.app.syncUpscaleNow({ manual: true });
+  await new Promise(function (r) { setTimeout(r, 10); });
+  assert.equal(typeof resolveHistory, 'function');
+  TJ.store.setActiveAccount(accB.id);
+  els['#upscaleSyncStatus'].textContent = 'Status B';
+  resolveHistory({ items: [], nextCursor: null });
+  await syncP;
+  assert.ok(accA.settings.upscale.lastSyncAt);
+  assert.equal(accB.settings.upscale.lastSyncAt, '');
+  assert.equal(els['#upscaleSyncStatus'].textContent, 'Status B');
+
+  // 3) disconnectUpscale starts on A, switches to B mid-flight -> deletes accA config, preserves accB config & UI
+  TJ.store.setActiveAccount(accA.id);
+  const discP = TJ.app.disconnectUpscale();
+  TJ.store.setActiveAccount(accB.id);
+  els['#upscaleSyncStatus'].textContent = 'Status B';
+  resolveDelete({ ok: true });
+  await discP;
+  assert.equal(accA.settings.upscale, undefined);
+  assert.equal(accB.settings.upscale.accountId, 'up-B');
+  assert.equal(els['#upscaleSyncStatus'].textContent, 'Status B');
 });

@@ -56,6 +56,15 @@
 
   const MAX_ROWS = 50000;
   const MAX_CELL_LENGTH = 50000;
+  const MAX_ENTRIES = 50;
+  const MAX_EXITS = 50;
+  const MAX_ABS_NUM = 1e15;
+
+  function boundedNum(value) {
+    const parsed = number(value);
+    if (parsed === null || Math.abs(parsed) > MAX_ABS_NUM) return null;
+    return parsed;
+  }
 
   function todayISO(timeZone) {
     if (U && typeof U.todayISO === 'function') return U.todayISO(timeZone);
@@ -354,9 +363,18 @@
     const text = String(value === null || value === undefined ? '' : value).trim();
     if (!text) return { legs: [], errors: [] };
     const isEntry = kind === 'entry';
+    const maxLegs = isEntry ? MAX_ENTRIES : MAX_EXITS;
+    const parts = text.split(/\s*[|;]\s*/).filter(Boolean);
     const legs = [];
     const errors = [];
-    text.split(/\s*[|;]\s*/).filter(Boolean).forEach(function (part, index) {
+    if (parts.length > maxLegs) {
+      errors.push(
+        tr(isEntry ? 'Слишком много входов: максимум {max}.' : 'Слишком много выходов: максимум {max}.')
+          .replace('{max}', maxLegs)
+      );
+      return { legs: legs, errors: errors };
+    }
+    parts.forEach(function (part, index) {
       const match = part.match(/^([^@]+)@([^@]+)(?:@(.+))?$/);
       if (!match) {
         errors.push(tr(isEntry ? 'вход {index}: ожидается формат «количество@цена»' : 'выход {index}: ожидается формат «количество@цена»').replace('{index}', index + 1));
@@ -364,15 +382,23 @@
       }
       const qty = number(match[1]);
       const price = number(match[2]);
-      if (qty === null || qty <= 0) {
+      if (qty === null || qty <= 0 || Math.abs(qty) > MAX_ABS_NUM) {
         errors.push(tr(isEntry ? 'вход {index}: некорректное количество' : 'выход {index}: некорректное количество').replace('{index}', index + 1));
         return;
       }
-      if (price === null) {
+      if (price === null || Math.abs(price) > MAX_ABS_NUM || (isEntry && price <= 0)) {
         errors.push(tr(isEntry ? 'вход {index}: некорректная цена' : 'выход {index}: некорректная цена').replace('{index}', index + 1));
         return;
       }
-      const legDate = date(match[3]) || fallbackDate;
+      let legDate = fallbackDate;
+      if (match[3] !== undefined && match[3] !== '') {
+        const parsedDate = date(match[3]);
+        if (!parsedDate) {
+          errors.push(tr(isEntry ? 'вход {index}: некорректная дата' : 'выход {index}: некорректная дата').replace('{index}', index + 1));
+          return;
+        }
+        legDate = parsedDate;
+      }
       legs.push({ qty: qty, price: price, date: legDate });
     });
     return { legs: legs, errors: errors };
@@ -531,8 +557,8 @@
         return;
       }
       const entries = parsedEntries.entries;
-      let entry = number(cell(row, result.mapping, 'entry'));
-      let qty = number(cell(row, result.mapping, 'qty'));
+      let entry = boundedNum(cell(row, result.mapping, 'entry'));
+      let qty = boundedNum(cell(row, result.mapping, 'qty'));
       if (entries.length) {
         const eQty = entries.reduce(function (sum, leg) { return sum + leg.qty; }, 0);
         const eVal = entries.reduce(function (sum, leg) { return sum + leg.qty * leg.price; }, 0);
@@ -541,11 +567,11 @@
           entry = eVal / eQty;
         }
       }
-      if (entry === null) {
+      if (entry === null || entry < 0 || !Number.isFinite(entry) || Math.abs(entry) > MAX_ABS_NUM) {
         result.errors.push(tr('Строка {line}: некорректная цена входа.').replace('{line}', line));
         return;
       }
-      if (qty === null || qty <= 0) {
+      if (qty === null || qty <= 0 || !Number.isFinite(qty) || Math.abs(qty) > MAX_ABS_NUM) {
         result.errors.push(tr('Строка {line}: количество должно быть больше нуля.').replace('{line}', line));
         return;
       }
@@ -556,17 +582,20 @@
         return;
       }
 
-      const stop = number(cell(row, result.mapping, 'stop'));
-      const currentStop = number(cell(row, result.mapping, 'currentStop'));
-      const target = number(cell(row, result.mapping, 'target'));
+      const stopRaw = boundedNum(cell(row, result.mapping, 'stop'));
+      const stop = stopRaw !== null && stopRaw >= 0 ? stopRaw : null;
+      const currentStopRaw = boundedNum(cell(row, result.mapping, 'currentStop'));
+      const currentStop = currentStopRaw !== null && currentStopRaw >= 0 ? currentStopRaw : null;
+      const targetRaw = boundedNum(cell(row, result.mapping, 'target'));
+      const target = targetRaw !== null && targetRaw >= 0 ? targetRaw : null;
       const multiplierRaw = number(cell(row, result.mapping, 'multiplier'));
       const multiplier = multiplierRaw !== null && multiplierRaw > 0 ? multiplierRaw : 1;
       if (multiplierRaw !== null && multiplierRaw <= 0) {
         result.warnings.push(tr('Строка {line}: множитель должен быть больше нуля, использован 1.').replace('{line}', line));
       }
       let fees = number(cell(row, result.mapping, 'fees'));
-      if (fees === null || fees < 0) {
-        if (fees !== null) result.warnings.push(tr('Строка {line}: комиссия не может быть отрицательной, использован 0.').replace('{line}', line));
+      if (fees === null || fees < 0 || Math.abs(fees) > MAX_ABS_NUM) {
+        if (fees !== null && fees < 0) result.warnings.push(tr('Строка {line}: комиссия не может быть отрицательной, использован 0.').replace('{line}', line));
         fees = 0;
       }
 
@@ -582,7 +611,17 @@
       let exits = parsedExits.exits;
       if (!exits.length) {
         const exitPrice = number(cell(row, result.mapping, 'exit'));
-        if (exitPrice !== null) exits = [{ qty: qty, price: exitPrice, date: tradeDate }];
+        if (exitPrice !== null) {
+          if (Math.abs(exitPrice) > MAX_ABS_NUM) {
+            result.errors.push(
+              tr('Строка {line}: {details}.')
+                .replace('{line}', line)
+                .replace('{details}', tr('выход {index}: некорректная цена').replace('{index}', 1))
+            );
+            return;
+          }
+          exits = [{ qty: qty, price: exitPrice, date: tradeDate }];
+        }
       }
       const exitQty = exits.reduce(function (sum, exit) { return sum + exit.qty; }, 0);
       if (exitQty > qty + 1e-9) {
@@ -643,7 +682,10 @@
     date: date,
     time: time,
     side: side,
+    parseEntries: parseEntries,
     parseExits: parseExits,
+    MAX_ENTRIES: MAX_ENTRIES,
+    MAX_EXITS: MAX_EXITS,
     fingerprint: fingerprint,
     analyze: analyze
   };

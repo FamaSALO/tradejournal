@@ -274,6 +274,42 @@ jobs:
             exit 1
           fi
 
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const latest = JSON.parse(fs.readFileSync("artifacts/latest.json", "utf8"));
+            const win = latest && latest.platforms && latest.platforms["windows-x86_64"];
+            if (!win || typeof win !== "object") {
+              console.error("::error::latest.json is missing platforms[windows-x86_64].");
+              process.exit(1);
+            }
+            const sig = typeof win.signature === "string" ? win.signature.trim() : "";
+            if (!sig) {
+              console.error("::error::latest.json platforms[windows-x86_64].signature is empty.");
+              process.exit(1);
+            }
+            const sigFiles = fs.readdirSync("artifacts").filter((name) => name.endsWith(".sig"));
+            if (sigFiles.length !== 1) {
+              console.error(`::error::Expected exactly 1 .sig file in artifacts/, found ${sigFiles.length}.`);
+              process.exit(1);
+            }
+            const expectedSig = fs.readFileSync(path.join("artifacts", sigFiles[0]), "utf8").trim();
+            if (sig !== expectedSig) {
+              console.error("::error::latest.json windows-x86_64 signature does not match artifacts/*.sig.");
+              process.exit(1);
+            }
+            if (typeof win.url !== "string" || !win.url) {
+              console.error("::error::latest.json platforms[windows-x86_64].url is empty.");
+              process.exit(1);
+            }
+            const assetName = path.posix.basename(new URL(win.url).pathname);
+            const assetPath = path.join("artifacts", assetName);
+            if (!assetName || !fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile()) {
+              console.error(`::error::latest.json windows-x86_64 asset ${assetName} was not found in artifacts/.`);
+              process.exit(1);
+            }
+          '
+
       - name: Check that no release exists for the tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { loadTradeJournal } from './helpers/load-tj.mjs';
 import { fakeDocument } from './helpers/fake-dom.mjs';
 
@@ -358,4 +359,468 @@ test('Upscale balance reconciliation adjusts startBalance so current balance mat
   assert.equal(syncRes.changed, true);
   assert.equal(syncRes.apiBalance, 52000);
   assert.equal(s.riskCapital('current'), 52000);
+});
+
+test('H-03: >40 positions skip unchanged closed trades, prioritize open/changed, and synthesize close on 429/budget overflow', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const account = s.activeAccount();
+  const marketId = 'mkt-1';
+  const fetchedEventIds = [];
+
+  // Seed 42 already-closed trades + 1 open trade (at the end) + 1 partial trade
+  const seededTrades = [];
+  for (let i = 0; i < 42; i++) {
+    seededTrades.push(s.normalizeTrade({
+      id: 't-closed-' + i,
+      externalSource: 'upscale',
+      externalId: 'pos-closed-' + i,
+      date: '2026-04-01',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      entry: 60000,
+      qty: 1,
+      fees: 10,
+      exits: [{ id: 'ex-' + i, qty: 1, price: 60110, date: '2026-04-01', fees: 10 }]
+    }));
+  }
+  seededTrades.push(s.normalizeTrade({
+    id: 't-just-closed',
+    externalSource: 'upscale',
+    externalId: 'pos-just-closed',
+    date: '2026-05-01',
+    symbol: 'ETHUSDT',
+    side: 'long',
+    entry: 2000,
+    qty: 2,
+    fees: 4,
+    exits: []
+  }));
+  account.trades = seededTrades;
+
+  const historyPositions = [];
+  for (let i = 0; i < 42; i++) {
+    historyPositions.push({
+      idx: 'pos-closed-' + i,
+      version: 2,
+      openedAt: '2026-04-01T10:00:00.000Z',
+      lastUpdatedAt: '2026-04-01T12:00:00.000Z',
+      closedAt: '2026-04-01T12:00:00.000Z',
+      status: 'closed',
+      market: marketId,
+      direction: 'long',
+      size: '0',
+      notional: '0',
+      fee: '10',
+      pnl: '100'
+    });
+  }
+  // New closed positions beyond index 40 if unchanged ones weren't skipped
+  historyPositions.push({
+    idx: 'pos-new-closed',
+    version: 2,
+    openedAt: '2026-05-02T10:00:00.000Z',
+    lastUpdatedAt: '2026-05-02T11:00:00.000Z',
+    closedAt: '2026-05-02T11:00:00.000Z',
+    status: 'closed',
+    market: marketId,
+    direction: 'short',
+    size: '1',
+    notional: '65000',
+    fee: '10',
+    pnl: '490'
+  });
+  // Existing open trade that just closed, hit by 429 error on positionEvents
+  historyPositions.push({
+    idx: 'pos-just-closed',
+    version: 3,
+    openedAt: '2026-05-01T10:00:00.000Z',
+    lastUpdatedAt: '2026-05-03T12:00:00.000Z',
+    closedAt: '2026-05-03T12:00:00.000Z',
+    status: 'closed',
+    market: 'mkt-eth',
+    direction: 'long',
+    size: '0',
+    notional: '0',
+    fee: '10',
+    pnl: '390'
+  });
+
+  const desktop = {
+    isDesktop: true,
+    upscaleRequest: async function (tjAccId, req) {
+      if (req.kind === 'markets') {
+        return [
+          { id: marketId, config: { ticker: 'BTC-USDT' } },
+          { id: 'mkt-eth', config: { ticker: 'ETH-USDT' } }
+        ];
+      }
+      if (req.kind === 'active') {
+        return [{
+          idx: 'pos-active-open',
+          version: 1,
+          openedAt: '2026-05-04T09:00:00.000Z',
+          lastUpdatedAt: '2026-05-04T09:00:00.000Z',
+          status: 'opened',
+          market: marketId,
+          direction: 'long',
+          size: '0.5',
+          notional: '32500',
+          fee: '5'
+        }];
+      }
+      if (req.kind === 'history') {
+        return { data: historyPositions, totalCount: historyPositions.length };
+      }
+      if (req.kind === 'positionEvents') {
+        fetchedEventIds.push(req.id);
+        if (req.id === 'pos-just-closed') {
+          throw new Error('HTTP 429 rate limit');
+        }
+        if (req.id === 'pos-active-open') {
+          return [{
+            version: 1,
+            lastUpdatedAt: '2026-05-04T09:00:00.000Z',
+            eventName: 'increasePosition',
+            exchangedBase: '0.5',
+            exchangedQuote: '32500',
+            feeInEvent: '5'
+          }];
+        }
+        if (req.id === 'pos-new-closed') {
+          return [
+            {
+              version: 1,
+              lastUpdatedAt: '2026-05-02T10:00:00.000Z',
+              eventName: 'increasePosition',
+              exchangedBase: '1',
+              exchangedQuote: '65000',
+              feeInEvent: '5'
+            },
+            {
+              version: 2,
+              lastUpdatedAt: '2026-05-02T11:00:00.000Z',
+              eventName: 'closePosition',
+              exchangedBase: '1',
+              exchangedQuote: '64500',
+              feeInEvent: '5'
+            }
+          ];
+        }
+      }
+      return [];
+    }
+  };
+
+  const res = await TJ.upscale.syncAccount(desktop, s, account.id, 'up-acc-h03');
+  assert.equal(res.unchanged, 42, 'all 42 unchanged closed trades must be skipped');
+  assert.equal(res.added, 2);
+  assert.equal(res.updated, 1);
+  assert.deepEqual(
+    fetchedEventIds.slice(0, 2),
+    ['pos-active-open', 'pos-just-closed'],
+    'open and just-closed positions must be prioritized before closed history'
+  );
+  assert.equal(fetchedEventIds.length, 3, 'unchanged closed positions must not consume event fetches');
+
+  const closedTarget = account.trades.find(function (t) { return t.externalId === 'pos-just-closed'; });
+  assert.ok(closedTarget);
+  assert.equal(s.tradeStatus(closedTarget), 'closed', 'just-closed trade must close even when events fail with 429');
+  assert.equal(closedTarget.qty, 2);
+  assert.equal(closedTarget.entry, 2000);
+  assert.equal(s.tradePnl(closedTarget), 390);
+});
+
+test('H-03: >40 brand-new/changed positions cap event fetches at 40 and reuse existingTrade beyond budget', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const account = s.activeAccount();
+  const fetchedEventIds = [];
+
+  const initialMultiTrade = s.normalizeTrade({
+    id: 't-multi-open',
+    externalSource: 'upscale',
+    externalId: 'pos-existing-open',
+    date: '2026-05-01',
+    symbol: 'ETHUSDT',
+    side: 'long',
+    entry: 2000,
+    qty: 2,
+    entries: [
+      { id: 'in-1', qty: 1, price: 1900, date: '2026-05-01' },
+      { id: 'in-2', qty: 1, price: 2100, date: '2026-05-01' }
+    ],
+    fees: 4,
+    exits: []
+  });
+  const beyondBudgetOpen = s.normalizeTrade({
+    id: 't-beyond-budget',
+    externalSource: 'upscale',
+    externalId: 'pos-beyond-budget',
+    date: '2026-05-01',
+    symbol: 'SOLUSDT',
+    side: 'long',
+    entry: 150,
+    qty: 4,
+    fees: 2,
+    exits: []
+  });
+  account.trades = [initialMultiTrade, beyondBudgetOpen];
+
+  // 45 brand-new closed positions (with summary size/notional) + existing open positions closing
+  const activePositions = [];
+  for (let a = 0; a < 40; a++) {
+    activePositions.push({
+      idx: 'pos-act-' + a,
+      version: 1,
+      openedAt: '2026-05-04T08:00:00.000Z',
+      lastUpdatedAt: '2026-05-04T08:00:00.000Z',
+      status: 'opened',
+      market: 'mkt-btc',
+      direction: 'long',
+      size: '0.1',
+      notional: '5000',
+      fee: '1'
+    });
+  }
+  const history = [];
+  for (let i = 0; i < 5; i++) {
+    history.push({
+      idx: 'pos-brand-new-' + i,
+      version: 2,
+      openedAt: '2026-05-01T10:00:00.000Z',
+      lastUpdatedAt: new Date(Date.UTC(2026, 4, 2, 0, i)).toISOString(),
+      closedAt: new Date(Date.UTC(2026, 4, 2, 0, i)).toISOString(),
+      status: 'closed',
+      market: 'mkt-btc',
+      direction: 'long',
+      size: '1',
+      notional: '50000',
+      fee: '10',
+      pnl: '100'
+    });
+  }
+  history.push({
+    idx: 'pos-beyond-budget',
+    version: 3,
+    openedAt: '2026-05-01T10:00:00.000Z',
+    lastUpdatedAt: '2026-05-03T12:00:00.000Z',
+    closedAt: '2026-05-03T12:00:00.000Z',
+    status: 'closed',
+    market: 'mkt-sol',
+    direction: 'long',
+    size: '0',
+    notional: '0',
+    fee: '6',
+    pnl: '194'
+  });
+
+  const desktop = {
+    isDesktop: true,
+    upscaleRequest: async function (tjAccId, req) {
+      if (req.kind === 'markets') {
+        return [
+          { id: 'mkt-btc', config: { ticker: 'BTC-USDT' } },
+          { id: 'mkt-eth', config: { ticker: 'ETH-USDT' } },
+          { id: 'mkt-sol', config: { ticker: 'SOL-USDT' } }
+        ];
+      }
+      if (req.kind === 'active') return activePositions;
+      if (req.kind === 'history') return { data: history, totalCount: history.length };
+      if (req.kind === 'positionEvents') {
+        fetchedEventIds.push(req.id);
+        return [
+          { version: 1, lastUpdatedAt: '2026-05-04T08:00:00.000Z', eventName: 'increasePosition', exchangedBase: '0.1', exchangedQuote: '5000', feeInEvent: '1' }
+        ];
+      }
+      return [];
+    }
+  };
+
+  const res = await TJ.upscale.syncAccount(desktop, s, account.id, 'up-acc-budget');
+  assert.equal(fetchedEventIds.length, 40);
+  assert.ok(fetchedEventIds.every(function (id) { return id.startsWith('pos-act-'); }), '40 active open positions must consume budget before closed history');
+  assert.equal(res.added, 45);
+  assert.equal(res.updated, 1);
+
+  const closedBeyondBudget = account.trades.find(function (t) { return t.externalId === 'pos-beyond-budget'; });
+  assert.ok(closedBeyondBudget);
+  assert.equal(s.tradeStatus(closedBeyondBudget), 'closed', 'existing trade closing past MAX_EVENT_FETCHES must still close via existingTrade fallback');
+  assert.equal(closedBeyondBudget.qty, 4);
+  assert.equal(closedBeyondBudget.entry, 150);
+  assert.equal(s.tradePnl(closedBeyondBudget), 194);
+
+  // Direct test of positionToTradeDraft reusing existingTrade entries when events=[] and size/notional=0
+  const liquidatedDraft = TJ.upscale.positionToTradeDraft(
+    {
+      idx: 'pos-existing-open',
+      openedAt: '2026-05-01T10:00:00.000Z',
+      closedAt: '2026-05-03T12:00:00.000Z',
+      status: 'liquidated',
+      market: 'mkt-eth',
+      direction: 'long',
+      size: '0',
+      notional: '0',
+      fee: '10',
+      pnl: '-210'
+    },
+    [],
+    { 'mkt-eth': { ticker: 'ETHUSDT' } },
+    'UTC',
+    initialMultiTrade
+  );
+  assert.ok(liquidatedDraft);
+  assert.equal(liquidatedDraft.entries.length, 2);
+  assert.equal(liquidatedDraft.qty, 2);
+  assert.equal(liquidatedDraft.entry, 2000);
+  assert.equal(liquidatedDraft.exits.length, 1);
+  assert.equal(liquidatedDraft.exits[0].qty, 2);
+  assert.equal(liquidatedDraft.exits[0].price, 1900);
+});
+
+test('L-05: roundPrice preserves 1e-9 fp9 precision and avoids safe-integer overflow for large values', function () {
+  const { TJ } = loadTradeJournal();
+  const marketMap = { m1: { ticker: 'PEPEUSDT' } };
+  const draftSmall = TJ.upscale.positionToTradeDraft(
+    {
+      idx: 'pos-micro',
+      openedAt: '2026-05-01T10:00:00.000Z',
+      status: 'opened',
+      market: 'm1',
+      direction: 'long',
+      size: '0.000000001',
+      notional: '0.000000002',
+      fee: '0.000000003'
+    },
+    [],
+    marketMap,
+    'UTC'
+  );
+  assert.ok(draftSmall);
+  assert.equal(draftSmall.qty, 1e-9);
+  assert.equal(draftSmall.entry, 2);
+  assert.equal(draftSmall.fees, 3e-9);
+
+  const draftLarge = TJ.upscale.positionToTradeDraft(
+    {
+      idx: 'pos-large',
+      openedAt: '2026-05-01T10:00:00.000Z',
+      status: 'opened',
+      market: 'm1',
+      direction: 'long',
+      size: '1000000',
+      notional: '1000000123456.789',
+      fee: '0.000000001'
+    },
+    [],
+    marketMap,
+    'UTC'
+  );
+  assert.ok(draftLarge);
+  assert.equal(draftLarge.qty, 1000000);
+  assert.ok(Math.abs(draftLarge.entry - 1000000.123456789) < 1e-7);
+  assert.equal(draftLarge.fees, 1e-9);
+});
+
+test('M-16 & L-09: Upscale syncAccount localizes errors and desktop-bridge handles parameterized IPC & cross-realm TypedArrays', async function () {
+  const dictOverrides = {
+    'Интеграция Upscale доступна только в настольном приложении.': 'Upscale integration is only available in the desktop app.',
+    'Счёт TradeJournal не найден.': 'TradeJournal account was not found.',
+    'Файл превышает допустимый размер ({max} байт).': 'File exceeds the allowed size ({max} bytes).',
+    'Ответ сервера обновлений слишком большой (лимит {max} байт).': 'Update server response is too large (limit {max} bytes).',
+    'Сервер обновлений вернул код {status}': 'Update server returned code {status}',
+    'Upscale вернул ошибку HTTP {code}.': 'Upscale returned HTTP error {code}.',
+    'Не удалось прочитать ключ Upscale:': 'Failed to read Upscale key:',
+    'Не удалось прочитать ответ Upscale:': 'Failed to read Upscale response:',
+    'Файл не является корректным UTF-8.': 'File is not valid UTF-8.'
+  };
+
+  const doc = fakeDocument();
+  doc.readyState = 'complete';
+  const invokeCalls = [];
+  const { TJ, sandbox } = loadTradeJournal(['js/i18n-en.js', 'js/i18n.js', 'js/desktop-bridge.js'], {
+    globals: {
+      document: doc,
+      NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1 },
+      __TAURI__: {
+        core: {
+          invoke: async function (cmd, args) {
+            invokeCalls.push({ cmd: cmd, args: args });
+            if (cmd === 'save_download_begin') return { ok: true, canceled: false, token: 'tok-1', path: '/tmp/out.bin' };
+            if (cmd === 'save_download_chunk') return { ok: true };
+            if (cmd === 'save_download_finish') return { ok: true, canceled: false, path: '/tmp/out.bin' };
+            return null;
+          }
+        }
+      }
+    }
+  });
+
+  Object.assign(sandbox.TJ_I18N_EN, dictOverrides);
+  const realT = TJ.i18n.t;
+  TJ.i18n.setLanguage('en');
+  // Patch TJ.i18n.t fallback for newly added keys in test sandbox while keeping real dictionary for existing keys
+  TJ.i18n.t = function (input) {
+    if (Object.prototype.hasOwnProperty.call(dictOverrides, input)) return dictOverrides[input];
+    return realT(input);
+  };
+
+  await assert.rejects(
+    TJ.upscale.syncAccount(null, TJ.store, TJ.store.state.activeAccountId, 'up-1'),
+    function (err) {
+      assert.equal(err.message, 'Upscale integration is only available in the desktop app.');
+      return true;
+    }
+  );
+  await assert.rejects(
+    TJ.upscale.syncAccount({ upscaleRequest: async function () { return []; } }, TJ.store, 'missing-acc', 'up-1'),
+    function (err) {
+      assert.equal(err.message, 'TradeJournal account was not found.');
+      return true;
+    }
+  );
+
+  const bridge = sandbox.tradeJournalDesktop;
+  assert.equal(
+    bridge.translateMessage('Файл превышает допустимый размер (1048576 байт).'),
+    'File exceeds the allowed size (1048576 bytes).'
+  );
+  assert.equal(
+    bridge.translateMessage('Ответ сервера обновлений слишком большой (лимит 65536 байт).'),
+    'Update server response is too large (limit 65536 bytes).'
+  );
+  assert.equal(
+    bridge.translateMessage('Сервер обновлений вернул код exit status: 22'),
+    'Update server returned code exit status: 22'
+  );
+  assert.equal(
+    bridge.translateMessage('Upscale вернул ошибку HTTP 502.'),
+    'Upscale returned HTTP error 502.'
+  );
+  assert.equal(
+    bridge.translateMessage('Не удалось прочитать ключ Upscale: permission denied'),
+    'Failed to read Upscale key: permission denied'
+  );
+  assert.equal(
+    bridge.translateMessage('Не удалось прочитать ответ Upscale: timeout'),
+    'Failed to read Upscale response: timeout'
+  );
+  assert.equal(
+    bridge.translateMessage('Не удалось прочитать journal.json: Файл не является корректным UTF-8.. Очистка отменена, чтобы не удалить нужные скриншоты.'),
+    'Failed to read journal.json: File is not valid UTF-8. Cleanup canceled to avoid deleting needed screenshots.'
+  );
+  assert.equal(
+    bridge.translateMessage('Некорректный формат API-ключа Upscale: ключ должен начинаться с usk_.'),
+    'Invalid Upscale API key format: the key must start with usk_.'
+  );
+
+  // L-09: cross-realm Uint8Array view in saveDownloadBytesStream
+  const foreignBytes = vm.runInNewContext('new Uint8Array([72, 105, 33])');
+  assert.equal(foreignBytes instanceof Uint8Array, false);
+  assert.equal(vm.runInContext('(function (b) { return b instanceof Uint8Array; })', sandbox)(foreignBytes), false);
+  const dlRes = await bridge.saveDownloadBytesStream('test.bin', foreignBytes);
+  assert.equal(dlRes.ok, true);
+  const chunkCall = invokeCalls.find(function (c) { return c.cmd === 'save_download_chunk'; });
+  assert.ok(chunkCall);
+  assert.equal(chunkCall.args.chunk, Buffer.from([72, 105, 33]).toString('base64'));
 });

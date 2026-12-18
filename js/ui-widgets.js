@@ -42,10 +42,62 @@
 
   let activeMenu = null;
   let globalListenersBound = false;
+  let comboIdSeq = 0;
 
-  function closeAll() {
+  function focusEl(el) {
+    if (el && typeof el.focus === 'function') {
+      try { el.focus(); } catch (err) { /* ignore */ }
+    }
+  }
+
+  function getWrappingLabelText(el) {
+    if (!el) return '';
+    let label = typeof el.closest === 'function' ? el.closest('label') : null;
+    if (!label) {
+      let cur = el.parentNode;
+      while (cur) {
+        if (String(cur.tagName || '').toUpperCase() === 'LABEL') {
+          label = cur;
+          break;
+        }
+        cur = cur.parentNode;
+      }
+    }
+    if (!label) return '';
+    const parts = [];
+    function collect(node) {
+      if (!node || node === el) return;
+      if (node.nodeType === 3) {
+        const text = String(node.nodeValue !== undefined ? node.nodeValue : (node.textContent || '')).trim();
+        if (text) parts.push(text);
+        return;
+      }
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+      if (node.classList && typeof node.classList.contains === 'function' && (
+        node.classList.contains('tj-select-btn') ||
+        node.classList.contains('tj-date-btn') ||
+        node.classList.contains('tj-time-btn') ||
+        node.classList.contains('tj-combo-wrap')
+      )) return;
+      const children = node.childNodes && node.childNodes.length
+        ? Array.from(node.childNodes)
+        : (node.children && node.children.length ? Array.from(node.children) : []);
+      if (children.length) {
+        children.forEach(collect);
+      } else if (node.textContent) {
+        const text = String(node.textContent).trim();
+        if (text) parts.push(text);
+      }
+    }
+    collect(label);
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function closeAll(options) {
     if (!activeMenu) return;
     const closing = activeMenu;
+    const trigger = options && options.restoreFocus ? closing.focusOnEscape : null;
     activeMenu = null;
     if (typeof closing.onClose === 'function') {
       closing.onClose();
@@ -53,6 +105,7 @@
     if (closing.el && closing.el.parentNode) {
       closing.el.parentNode.removeChild(closing.el);
     }
+    if (trigger) focusEl(trigger);
   }
 
   function bindGlobalListeners() {
@@ -67,11 +120,7 @@
     });
     document.addEventListener('keydown', function (event) {
       if (event.key === 'Escape' && activeMenu) {
-        const trigger = activeMenu.focusOnEscape;
-        closeAll();
-        if (trigger && typeof trigger.focus === 'function') {
-          try { trigger.focus(); } catch (err) { /* ignore */ }
-        }
+        closeAll({ restoreFocus: true });
       }
     });
     window.addEventListener('resize', function () {
@@ -145,9 +194,18 @@
     const selected = selectEl.options && selectEl.selectedIndex >= 0
       ? selectEl.options[selectEl.selectedIndex]
       : null;
-    api.labelEl.textContent = selected ? selected.textContent : '';
+    const valueText = selected ? selected.textContent : '';
+    api.labelEl.textContent = valueText;
+    const shouldSkip = (typeof selectEl.hasAttribute === 'function' && selectEl.hasAttribute('data-i18n-skip')) ||
+      Boolean(selected && typeof selected.hasAttribute === 'function' && selected.hasAttribute('data-i18n-skip'));
+    if (shouldSkip) api.labelEl.setAttribute('data-i18n-skip', '');
+    else api.labelEl.removeAttribute('data-i18n-skip');
     api.btn.disabled = Boolean(selectEl.disabled);
-    api.btn.setAttribute('aria-label', selectEl.getAttribute('aria-label') || api.labelEl.textContent || '');
+    const baseLabel = selectEl.getAttribute('aria-label') || getWrappingLabelText(selectEl);
+    const ariaLabel = baseLabel
+      ? (valueText && baseLabel !== valueText ? baseLabel + ': ' + valueText : baseLabel)
+      : valueText;
+    api.btn.setAttribute('aria-label', ariaLabel);
   }
 
   function applySelectClasses(selectEl, btn) {
@@ -245,6 +303,9 @@
         const textSpan = document.createElement('span');
         textSpan.className = 'tj-select-option-text';
         textSpan.textContent = opt.textContent;
+        const skipOpt = (typeof selectEl.hasAttribute === 'function' && selectEl.hasAttribute('data-i18n-skip')) ||
+          (opt && typeof opt.hasAttribute === 'function' && opt.hasAttribute('data-i18n-skip'));
+        if (skipOpt) textSpan.setAttribute('data-i18n-skip', '');
         const checkSpan = document.createElement('span');
         checkSpan.className = 'tj-select-check';
         checkSpan.innerHTML = CHECK_SVG;
@@ -299,7 +360,7 @@
       listEl.appendChild(emptyEl);
 
       function visibleButtons() {
-        return optionEntries.filter(function (e) { return !e.btn.hidden; }).map(function (e) { return e.btn; });
+        return optionEntries.filter(function (e) { return !e.btn.hidden && !e.btn.disabled; }).map(function (e) { return e.btn; });
       }
 
       function applyFilter() {
@@ -387,15 +448,16 @@
       };
 
       const selectedBtn = menu.querySelector('.tj-select-option.is-selected');
-      if (selectedBtn && typeof selectedBtn.scrollIntoView === 'function') {
+      if (selectedBtn && !selectedBtn.disabled && typeof selectedBtn.scrollIntoView === 'function') {
         selectedBtn.scrollIntoView({ block: 'nearest' });
       }
+      const initialVis = visibleButtons();
       if (searchInput) {
         searchInput.focus();
-      } else if (selectedBtn) {
+      } else if (selectedBtn && !selectedBtn.disabled) {
         selectedBtn.focus();
-      } else if (optionEntries[0]) {
-        optionEntries[0].btn.focus();
+      } else if (initialVis[0]) {
+        initialVis[0].focus();
       }
     }
 
@@ -478,7 +540,7 @@
     api.textEl.textContent = formatted || tr('дд.мм.гггг');
     api.btn.classList.toggle('is-empty', !formatted);
     api.btn.disabled = Boolean(inputEl.disabled);
-    const ariaLabel = inputEl.getAttribute('aria-label') || tr('Выбрать дату');
+    const ariaLabel = inputEl.getAttribute('aria-label') || getWrappingLabelText(inputEl) || tr('Выбрать дату');
     api.btn.setAttribute('aria-label', ariaLabel + (formatted ? ': ' + formatted : ''));
   }
 
@@ -533,7 +595,7 @@
       const pop = document.createElement('div');
       pop.className = 'tj-date-popover';
       pop.setAttribute('role', 'dialog');
-      pop.setAttribute('aria-label', inputEl.getAttribute('aria-label') || tr('Выбор даты'));
+      pop.setAttribute('aria-label', inputEl.getAttribute('aria-label') || getWrappingLabelText(inputEl) || tr('Выбор даты'));
 
       function selectIso(iso) {
         const changed = inputEl.value !== iso;
@@ -544,7 +606,7 @@
         if (changed) dispatchValueChange(inputEl);
       }
 
-      function renderCalendar() {
+      function renderCalendar(focusHint) {
         const en = isEnglish();
         const months = en ? EN_MONTHS : RU_MONTHS;
         const shortMonths = en ? EN_SHORT_MONTHS : RU_SHORT_MONTHS;
@@ -568,7 +630,7 @@
             viewMonth--;
             if (viewMonth < 0) { viewMonth = 11; viewYear--; }
           }
-          renderCalendar();
+          renderCalendar('prev');
         });
 
         const titleBtn = document.createElement('button');
@@ -577,7 +639,7 @@
         titleBtn.textContent = pickingMonths ? String(viewYear) : (months[viewMonth] + ' ' + viewYear);
         titleBtn.addEventListener('click', function () {
           pickingMonths = !pickingMonths;
-          renderCalendar();
+          renderCalendar('title');
         });
 
         const nextBtn = document.createElement('button');
@@ -592,7 +654,7 @@
             viewMonth++;
             if (viewMonth > 11) { viewMonth = 0; viewYear++; }
           }
-          renderCalendar();
+          renderCalendar('next');
         });
 
         header.appendChild(prevBtn);
@@ -612,7 +674,7 @@
             mBtn.addEventListener('click', function () {
               viewMonth = mIdx;
               pickingMonths = false;
-              renderCalendar();
+              renderCalendar('day');
             });
             monthGrid.appendChild(mBtn);
           });
@@ -692,6 +754,20 @@
         }
 
         pop.appendChild(foot);
+        if (focusHint === 'prev') {
+          focusEl(prevBtn);
+        } else if (focusHint === 'next') {
+          focusEl(nextBtn);
+        } else if (focusHint === 'title') {
+          focusEl(titleBtn);
+        } else if (focusHint === 'day') {
+          focusEl(
+            pop.querySelector('.tj-cal-day.is-selected') ||
+            pop.querySelector('.tj-cal-day.is-today') ||
+            pop.querySelector('.tj-cal-day:not(.is-muted)') ||
+            titleBtn
+          );
+        }
       }
 
       document.body.appendChild(pop);
@@ -783,7 +859,7 @@
     api.textEl.textContent = display || tr('чч:мм');
     api.btn.classList.toggle('is-empty', !display);
     api.btn.disabled = Boolean(inputEl.disabled);
-    const ariaLabel = inputEl.getAttribute('aria-label') || tr('Выбрать время');
+    const ariaLabel = inputEl.getAttribute('aria-label') || getWrappingLabelText(inputEl) || tr('Выбрать время');
     api.btn.setAttribute('aria-label', ariaLabel + (display ? ': ' + display : ''));
   }
 
@@ -829,7 +905,7 @@
       const pop = document.createElement('div');
       pop.className = 'tj-time-popover';
       pop.setAttribute('role', 'dialog');
-      pop.setAttribute('aria-label', inputEl.getAttribute('aria-label') || tr('Выбор времени'));
+      pop.setAttribute('aria-label', inputEl.getAttribute('aria-label') || getWrappingLabelText(inputEl) || tr('Выбор времени'));
 
       const parsedInit = parseTimeStr(inputEl.value);
       let selHour = parsedInit ? parsedInit.hh : '09';
@@ -1135,6 +1211,12 @@
     const limit = options.limit === 0 ? 0 : (options.limit || 100);
     bindGlobalListeners();
     inputEl.removeAttribute('list');
+    const comboUid = 'tj-combo-' + (++comboIdSeq);
+    const listboxId = comboUid + '-list';
+    inputEl.setAttribute('role', 'combobox');
+    inputEl.setAttribute('aria-autocomplete', 'list');
+    inputEl.setAttribute('aria-expanded', 'false');
+    inputEl.setAttribute('aria-controls', listboxId);
 
     const wrap = document.createElement('div');
     wrap.className = 'tj-combo-wrap';
@@ -1177,21 +1259,32 @@
         empty.textContent = options.emptyText || tr('Нажмите Enter, чтобы использовать введённое значение');
         listEl.appendChild(empty);
         highlightIdx = -1;
+        inputEl.removeAttribute('aria-activedescendant');
         return;
       }
 
       if (highlightIdx >= currentMatches.length) highlightIdx = 0;
+      if (highlightIdx < 0) inputEl.removeAttribute('aria-activedescendant');
 
       const currentNorm = String(inputEl.value || '').trim().toUpperCase();
       currentMatches.forEach(function (item, idx) {
         const opt = document.createElement('button');
+        const optId = comboUid + '-opt-' + idx;
         opt.type = 'button';
+        opt.id = optId;
         opt.className = 'tj-combo-option';
-        if (idx === highlightIdx) opt.classList.add('is-active');
-        if (item.symbol.toUpperCase() === currentNorm) opt.classList.add('is-selected');
+        opt.setAttribute('role', 'option');
+        const isSelected = item.symbol.toUpperCase() === currentNorm;
+        opt.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        if (idx === highlightIdx) {
+          opt.classList.add('is-active');
+          inputEl.setAttribute('aria-activedescendant', optId);
+        }
+        if (isSelected) opt.classList.add('is-selected');
 
         const symSpan = document.createElement('span');
         symSpan.className = 'tj-combo-symbol';
+        symSpan.setAttribute('data-i18n-skip', '');
         symSpan.textContent = item.symbol;
         opt.appendChild(symSpan);
 
@@ -1229,9 +1322,11 @@
       closeAll();
 
       menuEl = document.createElement('div');
+      menuEl.id = listboxId;
       menuEl.className = 'tj-combo-menu';
       if (useTabs) menuEl.classList.add('has-tabs');
       menuEl.setAttribute('role', 'listbox');
+      inputEl.setAttribute('aria-expanded', 'true');
       highlightIdx = -1;
       activeTab = 'all';
       tabButtons = [];
@@ -1293,6 +1388,8 @@
           listEl = null;
           tabButtons = [];
           wrap.classList.remove('is-open');
+          inputEl.setAttribute('aria-expanded', 'false');
+          inputEl.removeAttribute('aria-activedescendant');
         }
       };
     }
@@ -1411,6 +1508,7 @@
     refresh: refresh,
     syncAll: syncAll,
     closeAll: closeAll,
-    hasOpen: function () { return Boolean(activeMenu); }
+    hasOpen: function () { return Boolean(activeMenu); },
+    activePopover: function () { return activeMenu ? activeMenu.el : null; }
   };
 })();
