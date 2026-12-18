@@ -31,10 +31,10 @@
 | All trades, notes, and screenshots stay on your device—no servers, no telemetry, optional `AES-256-GCM` encrypted backups. | Pure HTML5, CSS3, Canvas 2D, and vanilla JS with zero runtime npm dependencies or heavy bundlers. | One codebase powers the **Web / PWA**, **Windows x64** (WebView2), and **macOS universal** (`arm64` + `x86_64`) editions. | Track P&L, `R`-multiples from initial stop, breakeven win rate, open portfolio risk, scale-ins, and partial exits. |
 
 > [!NOTE]
-> **What's new in v2.6.7**
-> - **Full theme-styled controls across the UI** — every `<select>`, date picker, time picker (`#tradeTime` and trading session starts), setup combobox, checkbox, and analytics toolbar control (Period selector, Period comparison toggle, Period report button) uses dark/light theme styling.
-> - **Searchable timezone & long select menus** — selects with 12+ items include live search and `<optgroup>` grouping.
-> - **Expanded, deduplicated multi-asset ticker catalog with category tabs** — 336+ unique instruments across **Crypto** (210+ liquid Binance, Bybit & OKX USDT pairs), **Forex**, **Indices**, **Commodities** (including `XAUUSD`, `XAGUSD`, `SILVER`, `USOIL`, `UKOIL`), and **Stocks/ETFs**, with pinned category tabs and zero exchange labels or duplicate coins.
+> **What's new in v2.6.8**
+> - **Offline PWA & widget reliability** — Service Worker navigation now serves versioned cache-first HTML to prevent cross-release asset mixing, `applyUpdate()` handles `redundant` workers cleanly, modal focus traps stay inside open custom select/date/time/combobox popovers with `Escape` focus restoration, and `data-i18n-skip` preserves user-entered account, setup, and tag names in English mode.
+> - **Upscale sync & data integrity fixes** — Upscale sync prioritizes active/changed trades and synthesizes closed exits beyond the 40-event fetch cap or on transient errors; fixed `timeZone` trimming, `analyzeImport` drop counts, 50-account enforcement, `tradeRisk`/`tradePnl` edge cases, multi-page PDF journal note pagination, CSV leg validation, and cross-tab/async account-switching races.
+> - **Hardened desktop backend, localization & CI** — Added symlink-safe Rust scans, Unix child reaping, 100% EN coverage for Upscale/Rust IPC errors, `--max-warnings=0` ESLint enforcement, and expanded JS/Rust automated tests (`237` JS tests + `34` Rust unit tests).
 
 ---
 
@@ -93,15 +93,15 @@
 Get the latest binaries from [GitHub Releases](https://github.com/FamaSALO/tradejournal/releases/latest) or open the [Web / PWA version](https://famasalo.github.io/tradejournal/).
 
 ### Windows (x64)
-- **`TradeJournal_2.6.7_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
-- **`TradeJournal_2.6.7_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
-- **`TradeJournal-portable-2.6.7-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
+- **`TradeJournal_2.6.8_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
+- **`TradeJournal_2.6.8_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
+- **`TradeJournal-portable-2.6.8-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
 
 > [!TIP]
 > The Windows installer is not signed with a commercial EV certificate, so SmartScreen may show a prompt on first launch: choose **More info → Run anyway**. Data is stored locally in `%APPDATA%\TradeJournal\`.
 
 ### macOS (Universal: Apple Silicon & Intel)
-- **`TradeJournal_2.6.7_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
+- **`TradeJournal_2.6.8_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
 
 1. Open the DMG and drag `TradeJournal.app` into **Applications**.
 2. Because the build is not Apple-notarized, open **System Settings → Privacy & Security → Open Anyway** on first launch (or run `xattr -cr /Applications/TradeJournal.app` in Terminal).
@@ -195,7 +195,7 @@ npm ci
 npm run build
 ```
 
-Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.6.7_x64-setup.exe`.
+Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.6.8_x64-setup.exe`.
 
 #### macOS (Universal DMG)
 Via GitHub Actions (`.github/workflows/macos.yml`):
@@ -215,14 +215,15 @@ npm run tauri build -- --target universal-apple-darwin --bundles dmg
 #### Release workflow
 1. Update changelog in `README.md` / `README.ru.md` and `docs/RELEASE-CHECKLIST.md`.
 2. Bump version across all 11 files checked by `npm run check:versions`.
-3. Tag and push (`git tag v2.6.7 && git push origin v2.6.7`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
+3. Tag and push (`git tag v2.6.8 && git push origin v2.6.8`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
 4. Always publish GitHub Release notes **in English first, then in Russian** (see [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md)).
 
 </details>
 
 <details>
-<summary><strong>Previous releases (2.6.0 – 2.6.6)</strong></summary>
+<summary><strong>Previous releases (2.6.0 – 2.6.7)</strong></summary>
 
+- **v2.6.7** — Full theme-styled controls across selects, date/time pickers (`#tradeTime` and session starts), setup combobox, and analytics controls; live search in long selects; and deduplicated 336+ multi-asset ticker catalog with pinned category tabs.
 - **v2.6.6** — Custom period comparison dates, Upscale API account balance reconciliation, Period Report timeframe selector + direct multi-page `.pdf` export, custom select/date widgets, and initial Binance coin catalog.
 
 - **v2.6.5** — Read-only Upscale prop-firm auto-sync with OS credential storage, `AES-256-GCM` password-encrypted JSON/ZIP backups, period-over-period comparison, printable Period report, Calendar unreviewed-day markers & prefilled day review notes, and 18 audit/security/performance fixes.
