@@ -2871,11 +2871,9 @@ mod tests {
 
         let backup_link = store.state.paths.backups.join("journal-link.json");
         let shot_link = store.state.paths.screenshots.join("link-shot.png");
-        let prev_link = store.state.paths.previous.clone();
 
         if !try_symlink_file(&outside_backup, &backup_link)
             || !try_symlink_file(&outside_shot, &shot_link)
-            || !try_symlink_file(&outside_backup, &prev_link)
         {
             return;
         }
@@ -2883,14 +2881,15 @@ mod tests {
         let scan = scan_referenced_screenshots(&store.state.paths);
         assert!(
             scan.warnings.is_empty(),
-            "symlinked backup/previous must be ignored without warnings: {:?}",
+            "symlinked backup/screenshot must be ignored without warnings: {:?}",
             scan.warnings
         );
         assert_eq!(backups_stats(&store.state.paths.backups), (0, 0));
         assert!(list_screenshot_files(&store.state.paths.screenshots)
             .unwrap()
             .is_empty());
-        assert_eq!(file_size(&prev_link), 0);
+        assert_eq!(file_size(&backup_link), 0);
+        assert_eq!(file_size(&shot_link), 0);
 
         let cleanup =
             cleanup_unused_screenshots(&store.state, vec!["link-shot.png".to_string()], &[])
@@ -2898,5 +2897,15 @@ mod tests {
         assert_eq!(cleanup.deleted_count, 0);
         assert!(shot_link.symlink_metadata().is_ok());
         assert!(outside_shot.exists());
+
+        let prev_link = store.state.paths.previous.clone();
+        if try_symlink_file(&outside_backup, &prev_link) {
+            assert_eq!(file_size(&prev_link), 0);
+            let prev_scan = scan_referenced_screenshots(&store.state.paths);
+            assert!(
+                !prev_scan.warnings.is_empty(),
+                "symlinked journal.previous.json must emit a warning and block cleanup"
+            );
+        }
     }
 }
