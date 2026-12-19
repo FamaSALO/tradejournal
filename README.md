@@ -31,10 +31,10 @@
 | All trades, notes, and screenshots stay on your device—no servers, no telemetry, optional `AES-256-GCM` encrypted backups. | Pure HTML5, CSS3, Canvas 2D, and vanilla JS with zero runtime npm dependencies or heavy bundlers. | One codebase powers the **Web / PWA**, **Windows x64** (WebView2), and **macOS universal** (`arm64` + `x86_64`) editions. | Track P&L, `R`-multiples from initial stop, breakeven win rate, open portfolio risk, scale-ins, and partial exits. |
 
 > [!NOTE]
-> **What's new in v2.6.8**
-> - **Offline PWA & widget reliability** — Service Worker navigation now serves versioned cache-first HTML to prevent cross-release asset mixing, `applyUpdate()` handles `redundant` workers cleanly, modal focus traps stay inside open custom select/date/time/combobox popovers with `Escape` focus restoration, and `data-i18n-skip` preserves user-entered account, setup, and tag names in English mode.
-> - **Upscale sync & data integrity fixes** — Upscale sync prioritizes active/changed trades and synthesizes closed exits beyond the 40-event fetch cap or on transient errors; fixed `timeZone` trimming, `analyzeImport` drop counts, 50-account enforcement, `tradeRisk`/`tradePnl` edge cases, multi-page PDF journal note pagination, CSV leg validation, and cross-tab/async account-switching races.
-> - **Hardened desktop backend, localization & CI** — Added symlink-safe Rust scans, Unix child reaping, 100% EN coverage for Upscale/Rust IPC errors, `--max-warnings=0` ESLint enforcement, and expanded JS/Rust automated tests (`237` JS tests + `34` Rust unit tests).
+> **What's new in v2.6.9**
+> - **Major JS, rendering & UI performance wave** — Faster startup, trade normalization, metrics, drawdown, timezone/DST conversion, and ZIP/CRC32 throughput (`PERF-01` ~3.4x faster, `i18n` startup ~15x faster, `U.price`/`U.qty` ~20x faster, `zip.crc32` ~4.8x faster), plus offscreen Canvas 2D base layers with 1:1 device-pixel blitting, rAF-throttled hover tooltips, deferred script loading, and 4 MB desktop streaming export chunks.
+> - **Streaming desktop Rust backend & secret caching** — Zero-DOM streaming JSON validation and screenshot reference scans, single-pass backup health stats, single-allocation screenshot base64 encoding, async `storage_has`, `matches!`-based `fp9` field lookup, stack-buffered `parse_fp9`, and an in-memory per-account Upscale secret cache with conditional invalidation on HTTP 401/save/delete.
+> - **Review & browser-verified stability fixes** — Fixed chart tooltip clearing on redraw/`pointerleave` and viewport-rect refresh on scroll, `storageSizeCache` races, case-insensitive `IDB:`/`DATA:` checks, deep-cloned export snapshots, color-picker rAF flushing, timezone-change search invalidation, browser `NodeFilter` detection in `i18n.js`, sequential IndexedDB GC, and `0000`–`0099` date validation (`237` JS + `35` Rust unit tests).
 
 ---
 
@@ -93,15 +93,15 @@
 Get the latest binaries from [GitHub Releases](https://github.com/FamaSALO/tradejournal/releases/latest) or open the [Web / PWA version](https://famasalo.github.io/tradejournal/).
 
 ### Windows (x64)
-- **`TradeJournal_2.6.8_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
-- **`TradeJournal_2.6.8_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
-- **`TradeJournal-portable-2.6.8-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
+- **`TradeJournal_2.6.9_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
+- **`TradeJournal_2.6.9_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
+- **`TradeJournal-portable-2.6.9-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
 
 > [!TIP]
 > The Windows installer is not signed with a commercial EV certificate, so SmartScreen may show a prompt on first launch: choose **More info → Run anyway**. Data is stored locally in `%APPDATA%\TradeJournal\`.
 
 ### macOS (Universal: Apple Silicon & Intel)
-- **`TradeJournal_2.6.8_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
+- **`TradeJournal_2.6.9_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
 
 1. Open the DMG and drag `TradeJournal.app` into **Applications**.
 2. Because the build is not Apple-notarized, open **System Settings → Privacy & Security → Open Anyway** on first launch (or run `xattr -cr /Applications/TradeJournal.app` in Terminal).
@@ -195,7 +195,7 @@ npm ci
 npm run build
 ```
 
-Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.6.8_x64-setup.exe`.
+Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.6.9_x64-setup.exe`.
 
 #### macOS (Universal DMG)
 Via GitHub Actions (`.github/workflows/macos.yml`):
@@ -215,7 +215,7 @@ npm run tauri build -- --target universal-apple-darwin --bundles dmg
 #### Release workflow
 1. Update changelog in `README.md` / `README.ru.md` and `docs/RELEASE-CHECKLIST.md`.
 2. Bump version across all 11 files checked by `npm run check:versions`.
-3. Tag and push (`git tag v2.6.8 && git push origin v2.6.8`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
+3. Tag and push (`git tag v2.6.9 && git push origin v2.6.9`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
 4. Always publish GitHub Release notes **in English first, then in Russian** (see [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md)).
 
 </details>
