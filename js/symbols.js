@@ -70,11 +70,15 @@
   }
 
   const BUILTIN_GROUPS = Object.create(null);
+  const BUILTIN_CATALOG = [];
   function registerGroup(list, group) {
-    list.forEach(function (sym) {
-      const clean = normalize(sym);
-      if (clean && !BUILTIN_GROUPS[clean]) BUILTIN_GROUPS[clean] = group;
-    });
+    for (let i = 0; i < list.length; i++) {
+      const clean = normalize(list[i]);
+      if (clean && !BUILTIN_GROUPS[clean]) {
+        BUILTIN_GROUPS[clean] = group;
+        BUILTIN_CATALOG.push({ symbol: clean, group: group });
+      }
+    }
   }
   registerGroup(CRYPTO_PAIRS, 'crypto');
   registerGroup(FOREX_PAIRS, 'forex');
@@ -86,40 +90,44 @@
     const seen = new Set();
     const out = [];
 
-    function push(symbol, group) {
-      const clean = normalize(symbol);
-      if (!clean || seen.has(clean)) return;
-      seen.add(clean);
-      out.push({ symbol: clean, group: group });
+    if (Array.isArray(userSymbols) && userSymbols.length) {
+      for (let i = 0; i < userSymbols.length; i++) {
+        const clean = normalize(userSymbols[i]);
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push({ symbol: clean, group: BUILTIN_GROUPS[clean] || '' });
+      }
     }
-
-    (Array.isArray(userSymbols) ? userSymbols : []).forEach(function (sym) {
-      const clean = normalize(sym);
-      push(clean, BUILTIN_GROUPS[clean] || '');
-    });
-    CRYPTO_PAIRS.forEach(function (sym) {
-      push(sym, 'crypto');
-    });
-    FOREX_PAIRS.forEach(function (sym) {
-      push(sym, 'forex');
-    });
-    INDEX_PAIRS.forEach(function (sym) {
-      push(sym, 'indices');
-    });
-    COMMODITY_PAIRS.forEach(function (sym) {
-      push(sym, 'commodities');
-    });
-    STOCK_PAIRS.forEach(function (sym) {
-      push(sym, 'stocks');
-    });
+    for (let i = 0; i < BUILTIN_CATALOG.length; i++) {
+      const item = BUILTIN_CATALOG[i];
+      if (seen.has(item.symbol)) continue;
+      seen.add(item.symbol);
+      out.push(item);
+    }
 
     return out;
   }
 
   function allSymbols(userSymbols) {
-    return getCatalog(userSymbols).map(function (item) {
-      return item.symbol;
-    });
+    const seen = new Set();
+    const out = [];
+
+    if (Array.isArray(userSymbols) && userSymbols.length) {
+      for (let i = 0; i < userSymbols.length; i++) {
+        const clean = normalize(userSymbols[i]);
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    for (let i = 0; i < BUILTIN_CATALOG.length; i++) {
+      const symbol = BUILTIN_CATALOG[i].symbol;
+      if (seen.has(symbol)) continue;
+      seen.add(symbol);
+      out.push(symbol);
+    }
+
+    return out;
   }
 
   NS.symbols = {

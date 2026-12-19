@@ -183,17 +183,23 @@
         if (ctx.measureText(word).width <= maxWidth) {
           line = word;
         } else {
-          let chunk = '';
-          for (let i = 0; i < word.length; i++) {
-            const next = chunk + word.charAt(i);
-            if (ctx.measureText(next).width > maxWidth && chunk) {
-              lines.push(chunk);
-              chunk = word.charAt(i);
-            } else {
-              chunk = next;
+          let pos = 0;
+          const wLen = word.length;
+          while (pos < wLen) {
+            if (ctx.measureText(word.slice(pos)).width <= maxWidth) {
+              line = word.slice(pos);
+              break;
             }
+            let lo = 1;
+            let hi = wLen - pos;
+            while (lo < hi) {
+              const mid = (lo + hi + 1) >> 1;
+              if (ctx.measureText(word.slice(pos, pos + mid)).width <= maxWidth) lo = mid;
+              else hi = mid - 1;
+            }
+            lines.push(word.slice(pos, pos + lo));
+            pos += lo;
           }
-          line = chunk;
         }
       });
       if (line) lines.push(line);
@@ -204,11 +210,14 @@
   function truncateText(ctx, text, maxWidth) {
     const raw = String(text || '');
     if (ctx.measureText(raw).width <= maxWidth) return raw;
-    let out = raw;
-    while (out.length > 1 && ctx.measureText(out + '…').width > maxWidth) {
-      out = out.slice(0, -1);
+    let lo = 1;
+    let hi = raw.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(raw.slice(0, mid) + '…').width <= maxWidth) lo = mid;
+      else hi = mid - 1;
     }
-    return out + '…';
+    return raw.slice(0, lo) + '…';
   }
 
   function toneColor(tone) {

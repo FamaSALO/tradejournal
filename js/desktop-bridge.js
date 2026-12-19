@@ -235,7 +235,7 @@
         return { ok: true, canceled: true, path: null };
       }
       const token = began.token;
-      const chunkSize = 512 * 1024;
+      const chunkSize = 4 * 1024 * 1024;
       const encode = (window.TJ && window.TJ.utils && window.TJ.utils.bytesToBase64)
         ? window.TJ.utils.bytesToBase64
         : function (slice) {

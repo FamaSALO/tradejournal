@@ -11,6 +11,7 @@
 
 use super::{rename_with_retry, unique_temp_path, AppState, OkResult, StorePaths};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,44 +25,52 @@ const UPSCALE_TIMEOUT_SECS: &str = "20";
 #[cfg(any(target_os = "macos", test))]
 const UPSCALE_KEYCHAIN_SERVICE: &str = "com.famasalo.tradejournal.upscale";
 const FP9_SCALE: i128 = 1_000_000_000;
+const ERR_UNAUTHORIZED: &str =
+    "Upscale отклонил API-ключ (401). Проверьте ключ или создайте новый.";
+
+type SecretCache = HashMap<(PathBuf, String), String>;
 
 static UPSCALE_SECRET_LOCK: Mutex<()> = Mutex::new(());
+static UPSCALE_SECRET_CACHE: Mutex<Option<SecretCache>> = Mutex::new(None);
 
-/// Every field the Upscale API documents as an fp9 raw integer string.
-const FP9_FIELDS: &[&str] = &[
-    "size",
-    "notional",
-    "margin",
-    "pnl",
-    "funding",
-    "fee",
-    "feeRate",
-    "exchangedQuote",
-    "exchangedBase",
-    "pnlInEvent",
-    "rawPnlInEvent",
-    "feeInEvent",
-    "fundingInEvent",
-    "roe",
-    "scalpingCoefficient",
-    "triggerPrice",
-    "requestedTriggerPrice",
-    "stopPrice",
-    "limitPrice",
-    "stopTriggerPrice",
-    "takeTriggerPrice",
-    "trailingStopActivationPrice",
-    "trailingStopOffset",
-    "indexPrice",
-    "amount",
-    "baseSize",
-    "realizedPnl",
-    "accountBalance",
-    "initialAccountBalance",
-    "currentEquity",
-    "maxEquity",
-    "dayStartEquity",
-];
+/// Returns true for every field the Upscale API documents as an fp9 raw integer string.
+fn is_fp9_field(key: &str) -> bool {
+    matches!(
+        key,
+        "size"
+            | "notional"
+            | "margin"
+            | "pnl"
+            | "funding"
+            | "fee"
+            | "feeRate"
+            | "exchangedQuote"
+            | "exchangedBase"
+            | "pnlInEvent"
+            | "rawPnlInEvent"
+            | "feeInEvent"
+            | "fundingInEvent"
+            | "roe"
+            | "scalpingCoefficient"
+            | "triggerPrice"
+            | "requestedTriggerPrice"
+            | "stopPrice"
+            | "limitPrice"
+            | "stopTriggerPrice"
+            | "takeTriggerPrice"
+            | "trailingStopActivationPrice"
+            | "trailingStopOffset"
+            | "indexPrice"
+            | "amount"
+            | "baseSize"
+            | "realizedPnl"
+            | "accountBalance"
+            | "initialAccountBalance"
+            | "currentEquity"
+            | "maxEquity"
+            | "dayStartEquity"
+    )
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,8 +159,17 @@ fn parse_fp9(raw: &str) -> Option<String> {
     if frac == 0 {
         return Some(format!("{sign}{whole}"));
     }
-    let frac_text = format!("{frac:09}");
-    let trimmed = frac_text.trim_end_matches('0');
+    let mut frac_buf = [0u8; 9];
+    let mut rem = frac;
+    for slot in frac_buf.iter_mut().rev() {
+        *slot = b'0' + (rem % 10) as u8;
+        rem /= 10;
+    }
+    let mut end = frac_buf.len();
+    while end > 0 && frac_buf[end - 1] == b'0' {
+        end -= 1;
+    }
+    let trimmed = std::str::from_utf8(&frac_buf[..end]).ok()?;
     Some(format!("{sign}{whole}.{trimmed}"))
 }
 
@@ -160,7 +178,7 @@ fn convert_fp9_fields(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                if FP9_FIELDS.contains(&key.as_str()) {
+                if is_fp9_field(key) {
                     if let serde_json::Value::String(raw) = child {
                         if let Some(decimal) = parse_fp9(raw) {
                             *raw = decimal;
@@ -286,9 +304,7 @@ fn map_upscale_response(code: u16, body: &str) -> Result<serde_json::Value, Stri
             convert_fp9_fields(&mut value);
             Ok(value)
         }
-        401 => {
-            Err("Upscale отклонил API-ключ (401). Проверьте ключ или создайте новый.".to_string())
-        }
+        401 => Err(ERR_UNAUTHORIZED.to_string()),
         403 => {
             if body.contains("api_trading_not_enabled") {
                 Err("На счёте Upscale выключена опция api_trading. Включите её в терминале Upscale.".to_string())
@@ -896,8 +912,51 @@ fn ensure_tj_account(id: &str) -> Result<String, String> {
     }
 }
 
-fn status_for(paths: &StorePaths, tj_account_id: &str) -> Result<UpscaleStatus, String> {
+fn secret_cache_key(paths: &StorePaths, tj_account_id: &str) -> (PathBuf, String) {
+    (paths.data_dir.clone(), tj_account_id.to_string())
+}
+
+// Callers must hold `UPSCALE_SECRET_LOCK` to keep lock ordering consistent.
+fn cache_secret(paths: &StorePaths, tj_account_id: &str, key: &str) {
+    let mut cache = super::lock_or_recover(&UPSCALE_SECRET_CACHE);
+    cache
+        .get_or_insert_with(HashMap::new)
+        .insert(secret_cache_key(paths, tj_account_id), key.to_string());
+}
+
+fn invalidate_secret_cache(paths: &StorePaths, tj_account_id: &str, expected: Option<&str>) {
+    let mut cache = super::lock_or_recover(&UPSCALE_SECRET_CACHE);
+    if let Some(map) = cache.as_mut() {
+        let key = secret_cache_key(paths, tj_account_id);
+        let should_remove = match expected {
+            Some(target) => map.get(&key).is_some_and(|cached| cached == target),
+            None => true,
+        };
+        if should_remove {
+            map.remove(&key);
+        }
+    }
+}
+
+fn load_secret_cached(paths: &StorePaths, tj_account_id: &str) -> Result<Option<String>, String> {
+    {
+        let cache = super::lock_or_recover(&UPSCALE_SECRET_CACHE);
+        if let Some(key) = cache
+            .as_ref()
+            .and_then(|map| map.get(&secret_cache_key(paths, tj_account_id)))
+        {
+            return Ok(Some(key.clone()));
+        }
+    }
     let key = load_secret(paths, tj_account_id)?;
+    if let Some(ref value) = key {
+        cache_secret(paths, tj_account_id, value);
+    }
+    Ok(key)
+}
+
+fn status_for(paths: &StorePaths, tj_account_id: &str) -> Result<UpscaleStatus, String> {
+    let key = load_secret_cached(paths, tj_account_id)?;
     Ok(UpscaleStatus {
         connected: key.is_some(),
         masked_key: key.as_deref().map(mask_upscale_key),
@@ -936,7 +995,11 @@ pub(crate) async fn upscale_save_key(
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = super::lock_or_recover(&UPSCALE_SECRET_LOCK);
-        store_secret(&paths, &account, &key)?;
+        if let Err(err) = store_secret(&paths, &account, &key) {
+            invalidate_secret_cache(&paths, &account, None);
+            return Err(err);
+        }
+        cache_secret(&paths, &account, &key);
         Ok(UpscaleStatus {
             connected: true,
             masked_key: Some(mask_upscale_key(&key)),
@@ -955,6 +1018,7 @@ pub(crate) async fn upscale_delete_key(
     let paths = state.paths.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = super::lock_or_recover(&UPSCALE_SECRET_LOCK);
+        invalidate_secret_cache(&paths, &account, None);
         delete_secret(&paths, &account)?;
         Ok(OkResult { ok: true })
     })
@@ -974,12 +1038,17 @@ pub(crate) async fn upscale_request(
     tauri::async_runtime::spawn_blocking(move || {
         let key = {
             let _guard = super::lock_or_recover(&UPSCALE_SECRET_LOCK);
-            load_secret(&paths, &account)?
+            load_secret_cached(&paths, &account)?
         };
         let Some(key) = key else {
             return Err("Ключ Upscale не подключён для этого счёта.".to_string());
         };
-        upscale_get(&key, &path)
+        let result = upscale_get(&key, &path);
+        if matches!(&result, Err(err) if err == ERR_UNAUTHORIZED) {
+            let _guard = super::lock_or_recover(&UPSCALE_SECRET_LOCK);
+            invalidate_secret_cache(&paths, &account, Some(&key));
+        }
+        result
     })
     .await
     .map_err(|error| format!("Сбой фоновой операции: {error}"))?
@@ -1290,6 +1359,37 @@ mod tests {
         delete_fallback_secret(&paths, "acc-over").unwrap();
         delete_fallback_secret(&paths, "acc-over").unwrap();
         assert_eq!(load_fallback_secret(&paths, "acc-over").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_cache_serves_cached_key_and_invalidates_conditionally() {
+        let (dir, paths) = temp_paths("secret-cache");
+        let key = "usk_CacheTest_123456";
+        store_fallback_secret(&paths, "acc-cache", key).unwrap();
+
+        let _guard = super::super::lock_or_recover(&UPSCALE_SECRET_LOCK);
+        assert_eq!(
+            load_secret_cached(&paths, "acc-cache").unwrap().as_deref(),
+            Some(key)
+        );
+        // Remove the backing file; cache must still serve the verified key.
+        delete_fallback_secret(&paths, "acc-cache").unwrap();
+        assert_eq!(
+            load_secret_cached(&paths, "acc-cache").unwrap().as_deref(),
+            Some(key)
+        );
+        // Conditional invalidation with a different key must leave cache intact.
+        invalidate_secret_cache(&paths, "acc-cache", Some("usk_OtherKey_999999"));
+        assert_eq!(
+            load_secret_cached(&paths, "acc-cache").unwrap().as_deref(),
+            Some(key)
+        );
+        // Matching invalidation clears cache and falls back to disk (now empty).
+        invalidate_secret_cache(&paths, "acc-cache", Some(key));
+        assert_eq!(load_secret_cached(&paths, "acc-cache").unwrap(), None);
+        drop(_guard);
 
         let _ = fs::remove_dir_all(&dir);
     }

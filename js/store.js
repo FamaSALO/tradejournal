@@ -65,15 +65,24 @@
   let webSaveChain = Promise.resolve();
   let syncChannel = null;
   let cacheRevision = 0;
+  let storageSizeVersion = 0;
+  let cachedTextEncoder = null;
   let dayPnlCache = null;
+  let dayIndexCache = null;
   let pnlEventsCache = null;
   let balanceCache = null;
+  let storageSizeCache = null;
+  let activeAccountCache = null;
 
   function invalidateCache() {
     cacheRevision++;
+    storageSizeVersion++;
     dayPnlCache = null;
+    dayIndexCache = null;
     pnlEventsCache = null;
     balanceCache = null;
+    storageSizeCache = null;
+    activeAccountCache = null;
   }
 
   function sameTradeList(entry, trades) {
@@ -93,21 +102,21 @@
     profile: {
       enumerable: true,
       get: function () { return root.profile; },
-      set: function (value) { root.profile = normalizeProfile(value); }
+      set: function (value) { root.profile = normalizeProfile(value); storageSizeCache = null; storageSizeVersion++; }
     },
     accounts: {
       enumerable: true,
       get: function () { return root.accounts; },
-      set: function (value) { root.accounts = Array.isArray(value) ? value : []; }
+      set: function (value) { root.accounts = Array.isArray(value) ? value : []; invalidateCache(); }
     },
     activeAccountId: {
       enumerable: true,
       get: function () { return root.activeAccountId; },
-      set: function (value) { root.activeAccountId = String(value || ''); }
+      set: function (value) { root.activeAccountId = String(value || ''); invalidateCache(); }
     },
     demo: {
       get: function () { const account = activeAccount(); return !!(account && account.demo); },
-      set: function (value) { const account = activeAccount(); if (account) account.demo = !!value; }
+      set: function (value) { const account = activeAccount(); if (account) account.demo = !!value; storageSizeCache = null; storageSizeVersion++; }
     },
     settings: {
       get: function () { const account = activeAccount(); return account ? account.settings : DEFAULT_SETTINGS; },
@@ -121,21 +130,39 @@
     },
     trades: {
       get: function () { const account = activeAccount(); return account ? account.trades : []; },
-      set: function (value) { const account = activeAccount(); if (account) account.trades = Array.isArray(value) ? value : []; }
+      set: function (value) { const account = activeAccount(); if (account) { account.trades = Array.isArray(value) ? value : []; invalidateCache(); } }
     },
     notes: {
       get: function () { const account = activeAccount(); return account ? account.notes : []; },
-      set: function (value) { const account = activeAccount(); if (account) account.notes = Array.isArray(value) ? value : []; }
+      set: function (value) { const account = activeAccount(); if (account) { account.notes = Array.isArray(value) ? value : []; storageSizeCache = null; storageSizeVersion++; } }
     }
   });
 
   function activeAccount() {
     if (!root || !Array.isArray(root.accounts) || !root.accounts.length) return null;
-    let account = root.accounts.find(function (item) { return item.id === root.activeAccountId; });
+    if (activeAccountCache &&
+        activeAccountCache.accounts === root.accounts &&
+        activeAccountCache.id === root.activeAccountId &&
+        activeAccountCache.len === root.accounts.length) {
+      return activeAccountCache.account;
+    }
+    let account = null;
+    for (let i = 0; i < root.accounts.length; i++) {
+      if (root.accounts[i].id === root.activeAccountId) {
+        account = root.accounts[i];
+        break;
+      }
+    }
     if (!account) {
       account = root.accounts[0];
       root.activeAccountId = account.id;
     }
+    activeAccountCache = {
+      accounts: root.accounts,
+      id: root.activeAccountId,
+      len: root.accounts.length,
+      account: account
+    };
     return account;
   }
 
@@ -1104,13 +1131,37 @@
     });
   }
 
-  async function save() {
-    invalidateCache();
+  function utf8ByteLength(str) {
+    if (typeof TextEncoder === 'function') {
+      try {
+        if (!cachedTextEncoder) cachedTextEncoder = new TextEncoder();
+        return cachedTextEncoder.encode(str).byteLength;
+      } catch (err) { /* ignore */ }
+    }
+    if (typeof Blob === 'function') {
+      try { return new Blob([str]).size; } catch (err) { /* ignore */ }
+    }
+    return null;
+  }
+
+  async function save(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    if (!opts.keepCache) invalidateCache();
+    else {
+      storageSizeCache = null;
+      storageSizeVersion++;
+    }
+    const sizeVer = storageSizeVersion;
+    const sizeRev = cacheRevision;
     lastSaveConflict = false;
     if (desktop) {
       const raw = JSON.stringify(root);
       try {
         await desktop.save(raw);
+        if (storageSizeVersion === sizeVer) {
+          const savedSize = utf8ByteLength(raw);
+          if (savedSize !== null) storageSizeCache = { rev: sizeRev, size: savedSize };
+        }
         pendingMigration = false;
         return true;
       } catch (err) {
@@ -1118,7 +1169,13 @@
         return false;
       }
     }
-    const snapshot = JSON.parse(JSON.stringify(root));
+    // Serialize once synchronously without a JSON.parse(JSON.stringify(root)) deep clone,
+    // keeping revision/savedAt at the top level once the storage lock assigns nextRevision.
+    const bodyObj = Object.assign({}, root);
+    delete bodyObj.revision;
+    delete bodyObj.savedAt;
+    const bodyRaw = JSON.stringify(bodyObj);
+    const hasBodyFields = bodyRaw.length > 2;
     return enqueueWebWrite(function () {
       return withStorageLock(async function () {
         const storedRev = await readStoredRevision();
@@ -1128,9 +1185,9 @@
           return false;
         }
         const nextRevision = storageRevision + 1;
-        snapshot.revision = nextRevision;
-        snapshot.savedAt = new Date().toISOString();
-        const raw = JSON.stringify(snapshot);
+        const savedAt = new Date().toISOString();
+        const header = '{"revision":' + nextRevision + ',"savedAt":' + JSON.stringify(savedAt);
+        const raw = hasBodyFields ? header + ',' + bodyRaw.slice(1) : header + '}';
         const journalStore = getJournalStore();
         if (journalStore && typeof journalStore.put === 'function' && typeof journalStore.get === 'function') {
           try {
@@ -1141,9 +1198,15 @@
             storageRevision = nextRevision;
             idbJournalActive = true;
             pendingMigration = false;
+            if (storageSizeVersion === sizeVer) {
+              const savedSize = utf8ByteLength(bodyRaw);
+              if (savedSize !== null) storageSizeCache = { rev: sizeRev, size: savedSize };
+            }
             broadcastSync('saved', nextRevision);
             requestPersistentStorageOnce();
-            try { await gcScreenshots(); } catch (err) { /* ignore */ }
+            if (!opts.skipGc) {
+              try { await gcScreenshots(); } catch (err) { /* ignore */ }
+            }
             return true;
           } catch (err) {
             console.warn('TradeJournal: не удалось сохранить журнал в IndexedDB, пробуем localStorage', err);
@@ -1157,8 +1220,14 @@
           storageRevision = nextRevision;
           idbJournalActive = false;
           pendingMigration = false;
+          if (storageSizeVersion === sizeVer) {
+            const savedSize = utf8ByteLength(bodyRaw);
+            if (savedSize !== null) storageSizeCache = { rev: sizeRev, size: savedSize };
+          }
           broadcastSync('saved', nextRevision);
-          try { await gcScreenshots(); } catch (err) { /* ignore */ }
+          if (!opts.skipGc) {
+            try { await gcScreenshots(); } catch (err) { /* ignore */ }
+          }
           return true;
         } catch (err) {
           console.warn('TradeJournal: не удалось сохранить данные', err);
@@ -1238,6 +1307,8 @@
     const next = String(name || '').trim().slice(0, 40);
     if (!account || !next) return false;
     account.name = next;
+    storageSizeCache = null;
+    storageSizeVersion++;
     return true;
   }
 
@@ -1379,13 +1450,27 @@
 
   function screenshotRefs() {
     const refs = [];
-    root.accounts.forEach(function (account) {
-      account.trades.forEach(function (trade) {
-        tradeScreenshots(trade).forEach(function (item) {
-          if (IDB_SCREENSHOT_RE.test(item.src || '')) refs.push(item.src);
-        });
-      });
-    });
+    for (let a = 0; a < root.accounts.length; a++) {
+      const trades = root.accounts[a].trades;
+      for (let t = 0; t < trades.length; t++) {
+        const trade = trades[t];
+        if (Array.isArray(trade.screenshots) && trade.screenshots.length) {
+          for (let s = 0; s < trade.screenshots.length; s++) {
+            const item = trade.screenshots[s];
+            const src = typeof item === 'string' ? item : (item && item.src ? item.src : '');
+            if (src) {
+              const c0 = src.charCodeAt(0);
+              if ((c0 === 105 || c0 === 73) && IDB_SCREENSHOT_RE.test(src)) refs.push(src);
+            }
+          }
+        } else if (typeof trade.screenshot === 'string' && trade.screenshot) {
+          const c0 = trade.screenshot.charCodeAt(0);
+          if ((c0 === 105 || c0 === 73) && IDB_SCREENSHOT_RE.test(trade.screenshot)) {
+            refs.push(trade.screenshot);
+          }
+        }
+      }
+    }
     return refs;
   }
 
@@ -1489,8 +1574,33 @@
     return blobs ? blobs.estimate() : Promise.resolve(null);
   }
 
+  function cloneJsonValue(value) {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      const out = new Array(value.length);
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        out[i] = item === undefined ? null : cloneJsonValue(item);
+      }
+      return out;
+    }
+    const copy = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = value[k];
+      if (v !== undefined) copy[k] = cloneJsonValue(v);
+    }
+    return copy;
+  }
+
+  function cloneExportSnapshot(srcRoot) {
+    // Deep-clone containers without JSON-serializing multi-MB immutable screenshot strings.
+    return cloneJsonValue(srcRoot);
+  }
+
   async function exportSnapshot() {
-    const snapshot = JSON.parse(JSON.stringify(root));
+    const snapshot = cloneExportSnapshot(root);
     const listFor = function (trade) {
       if (Array.isArray(trade.screenshots) && trade.screenshots.length) return trade.screenshots;
       return trade.screenshot ? [{ src: trade.screenshot, label: '' }] : [];
@@ -1642,33 +1752,227 @@
     return events;
   }
 
+  function cmpStr(a, b) {
+    return a < b ? -1 : (a > b ? 1 : 0);
+  }
+
+  function summarizeTrade(trade) {
+    if (!trade) {
+      return {
+        entry: null,
+        qty: null,
+        exits: [],
+        exited: 0,
+        remaining: null,
+        pnl: null,
+        fees: 0,
+        isClosed: false,
+        isPartial: false,
+        risk: null,
+        r: null
+      };
+    }
+    const entry = U.parseNum(trade.entry);
+    const quantity = U.parseNum(trade.qty);
+    const exits = tradeExits(trade);
+    const exitCount = exits.length;
+    const dir = trade.side === 'short' ? -1 : 1;
+    const multiplier = normalizeMultiplier(trade.multiplier);
+    let exited = 0;
+    let fees = 0;
+    let pnlAcc = 0;
+    let validPnlCount = 0;
+    for (let i = 0; i < exitCount; i++) {
+      const exit = exits[i];
+      if (!exit) continue;
+      const exitQty = U.parseNum(exit.qty);
+      const exitFees = Math.max(0, U.parseNum(exit.fees) || 0);
+      fees += exitFees;
+      if (exitQty !== null && exitQty > 0) {
+        exited += exitQty;
+        if (entry !== null && quantity !== null) {
+          const exitPrice = U.parseNum(exit.price);
+          if (exitPrice !== null) {
+            validPnlCount++;
+            pnlAcc += (exitPrice - entry) * exitQty * multiplier * dir - exitFees;
+          }
+        }
+      }
+    }
+    const remaining = quantity === null ? null : (quantity <= 0 ? 0 : Math.max(0, quantity - exited));
+    const closed = exitCount > 0 && (quantity === null || quantity <= 0 || remaining <= QTY_EPSILON);
+    const partial = exitCount > 0 && quantity !== null && quantity > 0 && remaining > QTY_EPSILON;
+    const pnl = entry !== null && quantity !== null && validPnlCount > 0 ? pnlAcc : null;
+    let riskQty = quantity;
+    if (exitCount > 0 && (partial || (quantity !== null && exited > quantity))) {
+      riskQty = exited;
+    }
+    let risk = null;
+    if (entry !== null && riskQty !== null && riskQty > 0) {
+      const stop = U.parseNum(trade.stop);
+      if (stop !== null) {
+        const diff = (entry - stop) * dir;
+        if (diff > 0) {
+          const rv = diff * riskQty * multiplier;
+          if (rv > 0) risk = rv;
+        }
+      }
+    }
+    const r = pnl !== null && risk !== null ? pnl / risk : null;
+    return {
+      entry: entry,
+      qty: quantity,
+      exits: exits,
+      exited: exited,
+      remaining: remaining,
+      pnl: pnl,
+      fees: fees,
+      isClosed: closed,
+      isPartial: partial,
+      risk: risk,
+      r: r
+    };
+  }
+
+  function appendPnlEvents(target, trade, exits, entry, quantity, dir, multiplier) {
+    if (entry === null || quantity === null || !exits.length) return;
+    const tradeDate = trade.date || '';
+    const tradeTime = trade.time || '00:00';
+    const tradeId = trade.id || '';
+    for (let i = 0; i < exits.length; i++) {
+      const exit = exits[i];
+      if (!exit) continue;
+      const exitQty = U.parseNum(exit.qty);
+      const exitPrice = U.parseNum(exit.price);
+      if (exitQty === null || exitQty <= 0 || exitPrice === null) continue;
+      const fees = Math.max(0, U.parseNum(exit.fees) || 0);
+      target.push({
+        date: exit.date || tradeDate,
+        time: tradeTime,
+        tradeId: tradeId,
+        exitId: exit.id ? String(exit.id) : '',
+        index: i,
+        pnl: (exitPrice - entry) * exitQty * multiplier * dir - fees,
+        trade: trade
+      });
+    }
+  }
+
+  function sortPnlEvents(rows) {
+    rows.sort(function (a, b) {
+      return cmpStr(a.date || '', b.date || '') ||
+        cmpStr(a.time || '', b.time || '') ||
+        cmpStr(a.tradeId || '', b.tradeId || '') ||
+        (a.index - b.index) ||
+        cmpStr(a.exitId || '', b.exitId || '');
+    });
+    return rows;
+  }
+
+  function buildPnlEvents(trades) {
+    const rows = [];
+    const list = trades || [];
+    for (let i = 0; i < list.length; i++) {
+      const trade = list[i];
+      if (!trade) continue;
+      const exits = tradeExits(trade);
+      if (!exits.length) continue;
+      const entry = U.parseNum(trade.entry);
+      const quantity = U.parseNum(trade.qty);
+      const dir = trade.side === 'short' ? -1 : 1;
+      const multiplier = normalizeMultiplier(trade.multiplier);
+      appendPnlEvents(rows, trade, exits, entry, quantity, dir, multiplier);
+    }
+    return sortPnlEvents(rows);
+  }
+
   // Counts distinct trades that were opened or exited on each day.
   function dayPnlMap(trades) {
     if (sameTradeList(dayPnlCache, trades)) return dayPnlCache.map;
     const map = new Map();
-    (trades || []).forEach(function (trade) {
-      if (!trade) return;
-      const days = new Set();
-      const realizedDays = new Set();
-      if (trade.date) days.add(trade.date);
-      tradePnlEvents(trade).forEach(function (event) {
-        if (!event.date) return;
-        days.add(event.date);
-        realizedDays.add(event.date);
-        let item = map.get(event.date);
-        if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(event.date, item); }
-        item.pnl += event.pnl;
-      });
-      days.forEach(function (day) {
-        let item = map.get(day);
-        if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(day, item); }
-        item.count++;
-      });
-      realizedDays.forEach(function (day) {
-        const item = map.get(day);
-        if (item) item.realizedCount++;
-      });
-    });
+    let totalPnl = 0;
+    const list = trades || [];
+    for (let i = 0; i < list.length; i++) {
+      const trade = list[i];
+      if (!trade) continue;
+      const entryDate = trade.date || '';
+      const exits = tradeExits(trade);
+      const exitCount = exits.length;
+      if (!exitCount) {
+        if (entryDate) {
+          let item = map.get(entryDate);
+          if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(entryDate, item); }
+          item.count++;
+        }
+        continue;
+      }
+      const entry = U.parseNum(trade.entry);
+      const quantity = U.parseNum(trade.qty);
+      if (entry === null || quantity === null) {
+        if (entryDate) {
+          let item = map.get(entryDate);
+          if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(entryDate, item); }
+          item.count++;
+        }
+        continue;
+      }
+      const dir = trade.side === 'short' ? -1 : 1;
+      const multiplier = normalizeMultiplier(trade.multiplier);
+      let firstExitDate = '';
+      let secondDistinct = false;
+      let extraRealized = null;
+      for (let j = 0; j < exitCount; j++) {
+        const exit = exits[j];
+        if (!exit) continue;
+        const exitQty = U.parseNum(exit.qty);
+        const exitPrice = U.parseNum(exit.price);
+        if (exitQty === null || exitQty <= 0 || exitPrice === null) continue;
+        const fees = Math.max(0, U.parseNum(exit.fees) || 0);
+        const evPnl = (exitPrice - entry) * exitQty * multiplier * dir - fees;
+        totalPnl += evPnl;
+        const evDate = exit.date || entryDate;
+        if (!evDate) continue;
+        let item = map.get(evDate);
+        if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(evDate, item); }
+        item.pnl += evPnl;
+        if (!firstExitDate) {
+          firstExitDate = evDate;
+        } else if (evDate !== firstExitDate) {
+          if (!extraRealized) {
+            extraRealized = new Set();
+            extraRealized.add(firstExitDate);
+          }
+          extraRealized.add(evDate);
+          secondDistinct = true;
+        }
+      }
+      if (!secondDistinct) {
+        if (firstExitDate) {
+          const item = map.get(firstExitDate);
+          if (item) {
+            item.realizedCount++;
+            item.count++;
+          }
+        }
+        if (entryDate && entryDate !== firstExitDate) {
+          let item = map.get(entryDate);
+          if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(entryDate, item); }
+          item.count++;
+        }
+      } else {
+        const extraDays = new Set(extraRealized);
+        if (entryDate) extraDays.add(entryDate);
+        extraDays.forEach(function (day) {
+          let item = map.get(day);
+          if (!item) { item = { pnl: 0, count: 0, realizedCount: 0 }; map.set(day, item); }
+          item.count++;
+        });
+        extraRealized.forEach(function (day) {
+          const item = map.get(day);
+          if (item) item.realizedCount++;
+        });
+      }
+    }
     if (Array.isArray(trades)) {
       dayPnlCache = {
         rev: cacheRevision,
@@ -1676,54 +1980,143 @@
         len: trades.length,
         first: trades[0],
         last: trades[trades.length - 1],
-        map: map
+        map: map,
+        totalPnl: totalPnl
       };
     }
     return map;
+  }
+
+  function ensureDayIndex(trades) {
+    if (sameTradeList(dayIndexCache, trades)) return dayIndexCache;
+    const byDayEventPnl = new Map();
+    const byDayTrades = new Map();
+    const byMonthRealized = new Map();
+    const list = trades || [];
+    for (let i = 0; i < list.length; i++) {
+      const trade = list[i];
+      if (!trade) continue;
+      const entryDate = trade.date || '';
+      const exits = tradeExits(trade);
+      const entry = exits.length ? U.parseNum(trade.entry) : null;
+      const quantity = exits.length ? U.parseNum(trade.qty) : null;
+      const dir = trade.side === 'short' ? -1 : 1;
+      const multiplier = exits.length ? normalizeMultiplier(trade.multiplier) : 1;
+      let firstDay = '';
+      let extraDays = null;
+      let monthSingle = '';
+      let monthPnlSingle = 0;
+      let monthMap = null;
+
+      if (exits.length && entry !== null && quantity !== null) {
+        for (let j = 0; j < exits.length; j++) {
+          const exit = exits[j];
+          if (!exit) continue;
+          const exitQty = U.parseNum(exit.qty);
+          const exitPrice = U.parseNum(exit.price);
+          if (exitQty === null || exitQty <= 0 || exitPrice === null) continue;
+          const fees = Math.max(0, U.parseNum(exit.fees) || 0);
+          const evDate = exit.date || entryDate;
+          if (!evDate) continue;
+          const evPnl = (exitPrice - entry) * exitQty * multiplier * dir - fees;
+          let dayMap = byDayEventPnl.get(evDate);
+          if (!dayMap) { dayMap = new Map(); byDayEventPnl.set(evDate, dayMap); }
+          dayMap.set(trade.id, (dayMap.get(trade.id) || 0) + evPnl);
+          if (!firstDay) firstDay = evDate;
+          else if (evDate !== firstDay) {
+            if (!extraDays) { extraDays = new Set(); extraDays.add(firstDay); }
+            extraDays.add(evDate);
+          }
+          const m = evDate.slice(0, 7);
+          if (!monthMap) {
+            if (!monthSingle) {
+              monthSingle = m;
+              monthPnlSingle = evPnl;
+            } else if (m === monthSingle) {
+              monthPnlSingle += evPnl;
+            } else {
+              monthMap = new Map();
+              monthMap.set(monthSingle, monthPnlSingle);
+              monthMap.set(m, evPnl);
+            }
+          } else {
+            monthMap.set(m, (monthMap.get(m) || 0) + evPnl);
+          }
+        }
+      }
+
+      if (!monthMap && monthSingle) {
+        let ms = byMonthRealized.get(monthSingle);
+        if (!ms) { ms = { count: 0, wins: 0 }; byMonthRealized.set(monthSingle, ms); }
+        ms.count++;
+        if (monthPnlSingle > 0.004) ms.wins++;
+      } else if (monthMap) {
+        monthMap.forEach(function (mpnl, m) {
+          let ms = byMonthRealized.get(m);
+          if (!ms) { ms = { count: 0, wins: 0 }; byMonthRealized.set(m, ms); }
+          ms.count++;
+          if (mpnl > 0.004) ms.wins++;
+        });
+      }
+
+      if (!extraDays) {
+        if (firstDay) {
+          let arr = byDayTrades.get(firstDay);
+          if (!arr) { arr = []; byDayTrades.set(firstDay, arr); }
+          arr.push(trade);
+        }
+        if (entryDate && entryDate !== firstDay) {
+          let arr = byDayTrades.get(entryDate);
+          if (!arr) { arr = []; byDayTrades.set(entryDate, arr); }
+          arr.push(trade);
+        }
+      } else {
+        if (entryDate) extraDays.add(entryDate);
+        extraDays.forEach(function (day) {
+          let arr = byDayTrades.get(day);
+          if (!arr) { arr = []; byDayTrades.set(day, arr); }
+          arr.push(trade);
+        });
+      }
+    }
+    const entry = {
+      rev: cacheRevision,
+      trades: trades,
+      len: list.length,
+      first: list[0],
+      last: list[list.length - 1],
+      byDayEventPnl: byDayEventPnl,
+      byDayTrades: byDayTrades,
+      byMonthRealized: byMonthRealized
+    };
+    if (Array.isArray(trades)) dayIndexCache = entry;
+    return entry;
   }
 
   // Returns the P&L realized on a specific day for each trade, including
   // trades that were both opened and exited on that day. The day panel uses
   // this map both to build its trade list and to show per-trade results.
   function dayEventPnlMap(trades, day) {
-    const map = new Map();
-    (trades || []).forEach(function (trade) {
-      if (!trade) return;
-      const events = tradePnlEvents(trade).filter(function (event) {
-        return event.date === day;
-      });
-      if (!events.length) return;
-      map.set(trade.id, events.reduce(function (sum, event) {
-        return sum + event.pnl;
-      }, 0));
-    });
-    return map;
+    if (!day) return new Map();
+    const index = ensureDayIndex(trades);
+    return index.byDayEventPnl.get(day) || new Map();
+  }
+
+  function dayTrades(trades, day) {
+    if (!day) return [];
+    const index = ensureDayIndex(trades);
+    return index.byDayTrades.get(day) || [];
+  }
+
+  function monthRealizedSummary(trades, monthPrefix) {
+    const index = ensureDayIndex(trades);
+    return index.byMonthRealized.get(monthPrefix) || { count: 0, wins: 0 };
   }
 
   // Stable exit-event order used by the equity curve and drawdown.
   function pnlEventRows(trades) {
     if (sameTradeList(pnlEventsCache, trades)) return pnlEventsCache.rows;
-    const rows = [];
-    (trades || []).forEach(function (trade) {
-      tradePnlEvents(trade).forEach(function (event, index) {
-        rows.push({
-          date: event.date || trade.date || '',
-          time: trade.time || '00:00',
-          tradeId: trade.id || '',
-          exitId: event.exitId || '',
-          index: index,
-          pnl: event.pnl,
-          trade: trade
-        });
-      });
-    });
-    rows.sort(function (a, b) {
-      return (a.date || '').localeCompare(b.date || '') ||
-        (a.time || '').localeCompare(b.time || '') ||
-        (a.tradeId || '').localeCompare(b.tradeId || '') ||
-        a.index - b.index ||
-        (a.exitId || '').localeCompare(b.exitId || '');
-    });
+    const rows = buildPnlEvents(trades);
     if (Array.isArray(trades)) {
       pnlEventsCache = {
         rev: cacheRevision,
@@ -1813,9 +2206,9 @@
     };
   }
 
-  function openRisk(trade) {
+  function openRisk(trade, knownRemaining) {
     if (!trade) return null;
-    const remaining = remainingQty(trade);
+    const remaining = knownRemaining !== undefined ? knownRemaining : remainingQty(trade);
     if (remaining === null) return null;
     if (remaining <= QTY_EPSILON) return 0;
     const entry = U.parseNum(trade.entry);
@@ -1835,19 +2228,21 @@
     let protectedCount = 0;
     let unprotectedCount = 0;
     let totalRisk = 0;
-    (trades || []).forEach(function (trade) {
-      if (!trade) return;
+    const list = trades || [];
+    for (let i = 0; i < list.length; i++) {
+      const trade = list[i];
+      if (!trade) continue;
       const rem = remainingQty(trade);
-      if (rem === null || rem <= QTY_EPSILON) return;
+      if (rem === null || rem <= QTY_EPSILON) continue;
       openCount++;
-      const risk = openRisk(trade);
+      const risk = openRisk(trade, rem);
       if (risk === null) {
         unprotectedCount++;
-        return;
+        continue;
       }
       protectedCount++;
       totalRisk += risk;
-    });
+    }
     const balance = U.parseNum(currentBalance) || 0;
     return {
       openCount: openCount,
@@ -1889,38 +2284,32 @@
   }
 
   function sortTrades(list, dir) {
+    const src = list || [];
+    const len = src.length;
+    if (len <= 1) return src.slice();
     const factor = dir === 'asc' ? 1 : -1;
-    return (list || []).slice().sort(function (a, b) {
-      const ka = sortKey(a);
-      const kb = sortKey(b);
-      if (ka === kb) return 0;
-      return (ka < kb ? -1 : 1) * factor;
+    const decorated = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = src[i];
+      decorated[i] = { trade: t, key: sortKey(t) };
+    }
+    decorated.sort(function (a, b) {
+      if (a.key === b.key) return 0;
+      return (a.key < b.key ? -1 : 1) * factor;
     });
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) out[i] = decorated[i].trade;
+    return out;
   }
 
-  function metrics(trades, startBalance) {
-    const realized = [];
-    const pnlByTrade = new Map();
-    (trades || []).forEach(function (trade) {
-      const pnl = tradePnl(trade);
-      if (pnl !== null) {
-        realized.push(trade);
-        pnlByTrade.set(trade, pnl);
-      }
-    });
-    const realizedAsc = sortTrades(realized, 'asc');
+  function metrics(trades, startBalance, options) {
+    const opts = options && typeof options === 'object' ? options : null;
+    const src = trades || [];
+    const ordered = opts && opts.sortedAsc ? src : sortTrades(src, 'asc');
     const closed = [];
     const rows = [];
+    const inlineEvents = (opts && Array.isArray(opts.events)) ? null : (sameTradeList(pnlEventsCache, src) ? null : []);
     let partials = 0;
-    realizedAsc.forEach(function (trade) {
-      const pnl = pnlByTrade.get(trade);
-      if (isClosed(trade)) closed.push(trade);
-      else if (isPartial(trade)) partials++;
-      const riskAmt = tradeRisk(trade);
-      const r = riskAmt !== null && riskAmt > 0 ? pnl / riskAmt : null;
-      rows.push({ trade: trade, pnl: pnl, r: r, _risk: riskAmt });
-    });
-
     let wins = 0, losses = 0, be = 0;
     let net = 0, grossProfit = 0, grossLoss = 0, fees = 0;
     let rSum = 0, rCount = 0;
@@ -1928,30 +2317,61 @@
     let closedRisk = 0, closedRiskNet = 0;
     let discSum = 0, discCount = 0;
     let best = null, worst = null;
+    let maxWinStreak = 0, maxLossStreak = 0;
+    let currentType = null, currentLen = 0;
 
-    rows.forEach(function (row) {
-      const pnl = row.pnl;
+    for (let i = 0; i < ordered.length; i++) {
+      const trade = ordered[i];
+      const info = summarizeTrade(trade);
+      if (info.pnl === null) continue;
+      if (info.isClosed) closed.push(trade);
+      else if (info.isPartial) partials++;
+      const pnl = info.pnl;
+      const riskAmt = info.risk;
+      const r = info.r;
+      const row = { trade: trade, pnl: pnl, r: r, _risk: riskAmt };
+      rows.push(row);
+
       net += pnl;
-      if (pnl > 0.004) { wins++; grossProfit += pnl; }
-      else if (pnl < -0.004) { losses++; grossLoss += pnl; }
-      else { be++; }
-      fees += tradeFees(row.trade);
-      const riskAmt = row._risk;
+      if (pnl > 0.004) {
+        wins++;
+        grossProfit += pnl;
+        if (currentType === 'win') currentLen++;
+        else { currentType = 'win'; currentLen = 1; }
+        if (currentLen > maxWinStreak) maxWinStreak = currentLen;
+      } else if (pnl < -0.004) {
+        losses++;
+        grossLoss += pnl;
+        if (currentType === 'loss') currentLen++;
+        else { currentType = 'loss'; currentLen = 1; }
+        if (currentLen > maxLossStreak) maxLossStreak = currentLen;
+      } else {
+        be++;
+        currentType = null;
+        currentLen = 0;
+      }
+      fees += info.fees;
       if (riskAmt !== null && riskAmt > 0) {
         closedRisk += riskAmt;
         closedRiskNet += pnl;
       }
-      if (row.r !== null) {
-        rSum += row.r;
+      if (r !== null) {
+        rSum += r;
         rCount++;
-        if (pnl > 0.004 && row.r > 0) { winRSum += row.r; winRCount++; }
-        else if (pnl < -0.004 && row.r < 0) { lossRSum += Math.abs(row.r); lossRCount++; }
+        if (pnl > 0.004 && r > 0) { winRSum += r; winRCount++; }
+        else if (pnl < -0.004 && r < 0) { lossRSum += Math.abs(r); lossRCount++; }
       }
-      const disc = U.parseNum(row.trade.discipline);
+      const disc = U.parseNum(trade.discipline);
       if (disc !== null && disc > 0) { discSum += disc; discCount++; }
       if (!best || pnl > best.pnl) best = row;
       if (!worst || pnl < worst.pnl) worst = row;
-    });
+
+      if (inlineEvents) {
+        const dir = trade.side === 'short' ? -1 : 1;
+        const multiplier = normalizeMultiplier(trade.multiplier);
+        appendPnlEvents(inlineEvents, trade, info.exits, info.entry, info.qty, dir, multiplier);
+      }
+    }
 
     const count = rows.length;
     const base = U.parseNum(startBalance) || 0;
@@ -1971,27 +2391,25 @@
     }
     const returnOnClosedRisk = closedRisk > 0 ? (closedRiskNet / closedRisk) * 100 : null;
 
+    let eventRows;
+    if (opts && Array.isArray(opts.events)) {
+      eventRows = opts.events;
+    } else if (inlineEvents) {
+      eventRows = sortPnlEvents(inlineEvents);
+    } else {
+      eventRows = pnlEventsCache.rows;
+    }
+
     let equity = 0, peak = 0, maxDD = 0, maxDDPct = 0;
-    pnlEventRows(realizedAsc).forEach(function (event) {
-      equity += event.pnl;
+    for (let i = 0; i < eventRows.length; i++) {
+      equity += eventRows[i].pnl;
       if (equity > peak) peak = equity;
       const dd = peak - equity;
       if (dd > maxDD) maxDD = dd;
       const peakBalance = base + peak;
       const ddPct = peakBalance > 0 ? (dd / peakBalance) * 100 : 0;
       if (ddPct > maxDDPct) maxDDPct = ddPct;
-    });
-
-    let maxWinStreak = 0, maxLossStreak = 0;
-    let currentType = null, currentLen = 0;
-    rows.forEach(function (row) {
-      const type = row.pnl > 0.004 ? 'win' : (row.pnl < -0.004 ? 'loss' : 'be');
-      if (type === 'be') { currentType = null; currentLen = 0; return; }
-      if (type === currentType) currentLen++;
-      else { currentType = type; currentLen = 1; }
-      if (type === 'win') maxWinStreak = Math.max(maxWinStreak, currentLen);
-      else maxLossStreak = Math.max(maxLossStreak, currentLen);
-    });
+    }
 
     return {
       rows: rows,
@@ -2026,20 +2444,40 @@
       worst: worst,
       avgDiscipline: discCount ? discSum / discCount : 0,
       startBalance: base,
-      endBalance: base + net
+      endBalance: base + net,
+      _events: eventRows
     };
   }
 
   function groupRows(rows, keyFn) {
     const map = new Map();
-    rows.forEach(function (row) {
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
       const rawKey = keyFn(row.trade);
-      const list = Array.isArray(rawKey) ? rawKey : [rawKey];
-      const seen = new Set();
-      list.forEach(function (rawItem) {
-        const key = (rawItem === null || rawItem === undefined || rawItem === '') ? '—' : String(rawItem);
-        if (seen.has(key)) return;
-        seen.add(key);
+      if (Array.isArray(rawKey)) {
+        if (!rawKey.length) continue;
+        const seen = rawKey.length > 1 ? new Set() : null;
+        for (let k = 0; k < rawKey.length; k++) {
+          const rawItem = rawKey[k];
+          const key = (rawItem === null || rawItem === undefined || rawItem === '') ? '—' : String(rawItem);
+          if (seen) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
+          let group = map.get(key);
+          if (!group) {
+            group = { key: key, count: 0, pnl: 0, wins: 0, losses: 0, be: 0, grossProfit: 0, grossLoss: 0, rSum: 0, rCount: 0 };
+            map.set(key, group);
+          }
+          group.count++;
+          group.pnl += row.pnl;
+          if (row.pnl > 0.004) { group.wins++; group.grossProfit += row.pnl; }
+          else if (row.pnl < -0.004) { group.losses++; group.grossLoss += row.pnl; }
+          else { group.be++; }
+          if (row.r !== null) { group.rSum += row.r; group.rCount++; }
+        }
+      } else {
+        const key = (rawKey === null || rawKey === undefined || rawKey === '') ? '—' : String(rawKey);
         let group = map.get(key);
         if (!group) {
           group = { key: key, count: 0, pnl: 0, wins: 0, losses: 0, be: 0, grossProfit: 0, grossLoss: 0, rSum: 0, rCount: 0 };
@@ -2051,8 +2489,8 @@
         else if (row.pnl < -0.004) { group.losses++; group.grossLoss += row.pnl; }
         else { group.be++; }
         if (row.r !== null) { group.rSum += row.r; group.rCount++; }
-      });
-    });
+      }
+    }
     return Array.from(map.values()).map(function (group) {
       return {
         key: group.key,
@@ -2071,21 +2509,77 @@
     });
   }
 
-  function dayDiffISO(fromIso, toIso) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fromIso || '') || !/^\d{4}-\d{2}-\d{2}$/.test(toIso || '')) return 0;
-    const a = fromIso.split('-').map(Number);
-    const b = toIso.split('-').map(Number);
-    return Math.round((Date.UTC(b[0], b[1] - 1, b[2]) - Date.UTC(a[0], a[1] - 1, a[2])) / 86400000);
+  function isoEpochDay(iso) {
+    if (typeof iso !== 'string' || iso.length !== 10) return null;
+    if (iso.charCodeAt(4) !== 45 || iso.charCodeAt(7) !== 45) return null;
+    const c0 = iso.charCodeAt(0), c1 = iso.charCodeAt(1), c2 = iso.charCodeAt(2), c3 = iso.charCodeAt(3);
+    const c5 = iso.charCodeAt(5), c6 = iso.charCodeAt(6);
+    const c8 = iso.charCodeAt(8), c9 = iso.charCodeAt(9);
+    if (c0 < 48 || c0 > 57 || c1 < 48 || c1 > 57 || c2 < 48 || c2 > 57 || c3 < 48 || c3 > 57 ||
+        c5 < 48 || c5 > 57 || c6 < 48 || c6 > 57 || c8 < 48 || c8 > 57 || c9 < 48 || c9 > 57) return null;
+    const y = (c0 - 48) * 1000 + (c1 - 48) * 100 + (c2 - 48) * 10 + (c3 - 48);
+    const m = (c5 - 48) * 10 + (c6 - 48);
+    const d = (c8 - 48) * 10 + (c9 - 48);
+    // Howard Hinnant civil-from-days inverse (exact proleptic Gregorian day count)
+    const yr = y - (m <= 2 ? 1 : 0);
+    const era = Math.floor(yr / 400);
+    const yoe = yr - era * 400;
+    const mp = m > 2 ? m - 3 : m + 9;
+    const doy = Math.floor((153 * mp + 2) / 5) + d - 1;
+    const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+    return era * 146097 + doe - 719468;
+  }
+
+  function decimateDrawdownPoints(points, maxPoints) {
+    const len = points.length;
+    if (!maxPoints || len <= maxPoints || maxPoints < 4) return points;
+    const buckets = Math.max(1, Math.floor((maxPoints - 2) / 2));
+    const inner = len - 2;
+    const step = inner / buckets;
+    const out = [points[0]];
+    for (let b = 0; b < buckets; b++) {
+      const start = 1 + Math.floor(b * step);
+      const end = Math.min(len - 1, 1 + Math.floor((b + 1) * step));
+      if (start >= end) continue;
+      let minIdx = start;
+      let maxIdx = start;
+      let minVal = points[start].value;
+      let maxVal = points[start].value;
+      for (let i = start + 1; i < end; i++) {
+        const v = points[i].value;
+        if (v < minVal) { minVal = v; minIdx = i; }
+        if (v > maxVal) { maxVal = v; maxIdx = i; }
+      }
+      if (minIdx === maxIdx) {
+        out.push(points[minIdx]);
+      } else if (minIdx < maxIdx) {
+        out.push(points[minIdx], points[maxIdx]);
+      } else {
+        out.push(points[maxIdx], points[minIdx]);
+      }
+    }
+    out.push(points[len - 1]);
+    return out;
   }
 
   function drawdownSeries(trades, startBalance, options) {
-    const realized = sortTrades((trades || []).filter(hasRealized), 'asc');
-    const events = options && options.byEntry
-      ? realized.map(function (trade) {
+    const opts = options && typeof options === 'object' ? options : null;
+    let events;
+    if (opts && Array.isArray(opts.events) && !opts.byEntry) {
+      events = opts.events;
+    } else if (opts && opts.byEntry) {
+      const realized = opts.sortedAsc ? (trades || []) : sortTrades((trades || []).filter(hasRealized), 'asc');
+      events = [];
+      for (let i = 0; i < realized.length; i++) {
+        const trade = realized[i];
         const pnl = tradePnl(trade);
-        return pnl === null ? null : { trade: trade, date: trade.date || '', pnl: pnl };
-      }).filter(Boolean)
-      : pnlEventRows(realized);
+        if (pnl !== null) events.push({ trade: trade, date: trade.date || '', pnl: pnl });
+      }
+    } else if (sameTradeList(pnlEventsCache, trades)) {
+      events = pnlEventsCache.rows;
+    } else {
+      events = buildPnlEvents(trades);
+    }
     const base = U.parseNum(startBalance) || 0;
     if (!events.length) {
       return {
@@ -2100,14 +2594,17 @@
     }
     let equity = 0;
     let peak = 0;
-    let peakDate = events[0].date || '';
+    const initialDate = events[0].date || '';
+    let peakDay = isoEpochDay(initialDate);
+    let lastDate = '';
+    let lastDay = null;
     let maxDD = 0;
     let maxDDPct = 0;
     let maxDurationDays = 0;
     let maxDurationTrades = 0;
     let ddTrades = 0;
     const points = [{
-      label: events[0].date || '',
+      label: initialDate,
       value: 0,
       dd: 0,
       ddPct: 0,
@@ -2118,11 +2615,21 @@
       symbol: ''
     }];
 
-    events.forEach(function (ev) {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
       equity += ev.pnl;
+      const evDate = ev.date || '';
+      let evDay = null;
+      if (evDate === lastDate) {
+        evDay = lastDay;
+      } else if (evDate) {
+        evDay = isoEpochDay(evDate);
+        lastDate = evDate;
+        lastDay = evDay;
+      }
       if (equity >= peak - 1e-9) {
         peak = equity;
-        peakDate = ev.date || peakDate;
+        if (evDate) peakDay = evDay;
         ddTrades = 0;
       } else {
         ddTrades++;
@@ -2131,13 +2638,13 @@
       const curBalance = base + equity;
       const dd = Math.max(0, peak - equity);
       const ddPct = peakBalance > 0 ? (dd / peakBalance) * 100 : 0;
-      const durDays = (dd > 0.004 && peakDate && ev.date) ? Math.max(0, dayDiffISO(peakDate, ev.date)) : 0;
+      const durDays = (dd > 0.004 && peakDay !== null && evDay !== null) ? Math.max(0, evDay - peakDay) : 0;
       if (dd > maxDD) maxDD = dd;
       if (ddPct > maxDDPct) maxDDPct = ddPct;
       if (durDays > maxDurationDays) maxDurationDays = durDays;
       if (ddTrades > maxDurationTrades) maxDurationTrades = ddTrades;
       points.push({
-        label: ev.date || '',
+        label: evDate,
         value: -ddPct,
         dd: dd,
         ddPct: ddPct,
@@ -2147,11 +2654,11 @@
         durationTrades: ddTrades,
         symbol: ev.trade ? ev.trade.symbol : ''
       });
-    });
+    }
 
     const last = points[points.length - 1];
     return {
-      points: points,
+      points: (opts && opts.maxPoints) ? decimateDrawdownPoints(points, opts.maxPoints) : points,
       maxDD: maxDD,
       maxDDPct: maxDDPct,
       maxDurationDays: maxDurationDays,
@@ -2166,10 +2673,14 @@
     const trades = state.trades;
     if (sameTradeList(balanceCache, trades) && balanceCache.base === base) return balanceCache.value;
     let net = 0;
-    trades.forEach(function (trade) {
-      const pnl = tradePnl(trade);
-      if (pnl !== null) net += pnl;
-    });
+    if (sameTradeList(dayPnlCache, trades)) {
+      net = dayPnlCache.totalPnl;
+    } else {
+      for (let i = 0; i < trades.length; i++) {
+        const pnl = tradePnl(trades[i]);
+        if (pnl !== null) net += pnl;
+      }
+    }
     const value = base + net;
     balanceCache = {
       rev: cacheRevision,
@@ -2192,7 +2703,13 @@
   }
 
   function storageSize() {
-    try { return new Blob([JSON.stringify(root)]).size; } catch (err) { return 0; }
+    if (storageSizeCache && storageSizeCache.rev === cacheRevision) return storageSizeCache.size;
+    try {
+      const size = utf8ByteLength(JSON.stringify(root));
+      if (size === null) return 0;
+      storageSizeCache = { rev: cacheRevision, size: size };
+      return size;
+    } catch (err) { return 0; }
   }
 
   NS.store = {
@@ -2259,6 +2776,8 @@
     tradePnlEvents: tradePnlEvents,
     dayPnlMap: dayPnlMap,
     dayEventPnlMap: dayEventPnlMap,
+    dayTrades: dayTrades,
+    monthRealizedSummary: monthRealizedSummary,
     pnlEventRows: pnlEventRows,
     invalidateCache: invalidateCache,
     cacheVersion: function () { return cacheRevision; },

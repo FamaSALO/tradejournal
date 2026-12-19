@@ -31,6 +31,8 @@
         });
       });
       setInterval(function () {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
         registration.update().catch(function () { /* offline is fine */ });
       }, 60 * 60 * 1000);
     }).catch(function (err) {

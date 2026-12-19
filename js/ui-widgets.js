@@ -123,20 +123,29 @@
         closeAll({ restoreFocus: true });
       }
     });
-    window.addEventListener('resize', function () {
-      if (activeMenu && typeof activeMenu.reposition === 'function') {
+    let reposRaf = 0;
+    const scheduleReposition = function () {
+      if (!activeMenu || typeof activeMenu.reposition !== 'function') return;
+      if (typeof requestAnimationFrame !== 'function') {
         activeMenu.reposition();
+        return;
       }
-    });
+      if (reposRaf) return;
+      reposRaf = requestAnimationFrame(function () {
+        reposRaf = 0;
+        if (activeMenu && typeof activeMenu.reposition === 'function') {
+          activeMenu.reposition();
+        }
+      });
+    };
+    window.addEventListener('resize', scheduleReposition);
     window.addEventListener('scroll', function (event) {
       if (!activeMenu) return;
       if (activeMenu.el && event.target && activeMenu.el.contains && activeMenu.el.contains(event.target)) {
         return;
       }
-      if (typeof activeMenu.reposition === 'function') {
-        activeMenu.reposition();
-      }
-    }, true);
+      scheduleReposition();
+    }, { capture: true, passive: true });
   }
 
   function positionFloating(panel, anchor, options) {
@@ -201,7 +210,16 @@
     if (shouldSkip) api.labelEl.setAttribute('data-i18n-skip', '');
     else api.labelEl.removeAttribute('data-i18n-skip');
     api.btn.disabled = Boolean(selectEl.disabled);
-    const baseLabel = selectEl.getAttribute('aria-label') || getWrappingLabelText(selectEl);
+    const lang = NS.i18n && typeof NS.i18n.lang === 'function' ? NS.i18n.lang() : 'ru';
+    const explicitAria = selectEl.getAttribute('aria-label');
+    let baseLabel = explicitAria;
+    if (!baseLabel) {
+      if (api.baseLabelLang !== lang) {
+        api.baseLabel = getWrappingLabelText(selectEl);
+        api.baseLabelLang = lang;
+      }
+      baseLabel = api.baseLabel;
+    }
     const ariaLabel = baseLabel
       ? (valueText && baseLabel !== valueText ? baseLabel + ': ' + valueText : baseLabel)
       : valueText;
@@ -290,10 +308,15 @@
       const optionEntries = [];
       const groupEntries = [];
 
+      const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+      const appendTarget = frag || listEl;
+
       function buildOptionButton(opt) {
         const item = document.createElement('button');
+        const idx = optionEntries.length;
         item.type = 'button';
         item.className = 'tj-select-option';
+        item.dataset.optIdx = String(idx);
         const isSelected = opt.value === selectEl.value && opt.selected !== false;
         if (opt.value === selectEl.value) item.classList.add('is-selected');
         if (opt.disabled) item.disabled = true;
@@ -312,16 +335,7 @@
         item.appendChild(textSpan);
         item.appendChild(checkSpan);
 
-        item.addEventListener('click', function () {
-          if (opt.disabled) return;
-          const changed = selectEl.value !== opt.value;
-          selectEl.value = opt.value;
-          syncSelect(selectEl);
-          closeAll();
-          btn.focus();
-          if (changed) dispatchValueChange(selectEl);
-        });
-        listEl.appendChild(item);
+        appendTarget.appendChild(item);
         const entry = {
           btn: item,
           text: String(opt.textContent || '').toLowerCase(),
@@ -342,7 +356,7 @@
           const groupLabel = document.createElement('div');
           groupLabel.className = 'tj-select-group-label';
           groupLabel.textContent = node.label || '';
-          listEl.appendChild(groupLabel);
+          appendTarget.appendChild(groupLabel);
           const childrenOpts = Array.from(node.children || []).filter(function (ch) {
             return String(ch.tagName || '').toUpperCase() === 'OPTION';
           });
@@ -357,7 +371,23 @@
       emptyEl.className = 'tj-select-empty';
       emptyEl.textContent = tr('Ничего не найдено');
       emptyEl.hidden = true;
-      listEl.appendChild(emptyEl);
+      appendTarget.appendChild(emptyEl);
+      if (frag) listEl.appendChild(frag);
+
+      listEl.addEventListener('click', function (event) {
+        const item = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('.tj-select-option[data-opt-idx]')
+          : null;
+        if (!item) return;
+        const entry = optionEntries[Number(item.dataset.optIdx)];
+        if (!entry || entry.opt.disabled) return;
+        const changed = selectEl.value !== entry.opt.value;
+        selectEl.value = entry.opt.value;
+        syncSelect(selectEl);
+        closeAll();
+        btn.focus();
+        if (changed) dispatchValueChange(selectEl);
+      });
 
       function visibleButtons() {
         return optionEntries.filter(function (e) { return !e.btn.hidden && !e.btn.disabled; }).map(function (e) { return e.btn; });
@@ -1167,41 +1197,6 @@
     };
   }
 
-  function filterCatalog(items, query, limit, groupFilter) {
-    const q = String(query || '').trim().toUpperCase();
-    const maxItems = limit > 0 ? limit : 0;
-    const normalized = (Array.isArray(items) ? items : []).map(normalizeComboItem).filter(Boolean);
-    const tab = groupFilter && groupFilter !== 'all' ? groupFilter : '';
-
-    function runFilter(pool) {
-      if (!q) return maxItems ? pool.slice(0, maxItems) : pool;
-      const prefix = [];
-      const contains = [];
-      const groupMatch = [];
-      pool.forEach(function (item) {
-        const sym = item.symbol.toUpperCase();
-        if (sym.startsWith(q)) {
-          prefix.push(item);
-        } else if (sym.includes(q)) {
-          contains.push(item);
-        } else if (item.group && GROUP_LABELS[item.group]) {
-          const gLabel = tr(GROUP_LABELS[item.group]).toUpperCase();
-          if (gLabel && gLabel.includes(q)) groupMatch.push(item);
-        }
-      });
-      const combined = prefix.concat(contains, groupMatch);
-      return maxItems ? combined.slice(0, maxItems) : combined;
-    }
-
-    if (tab) {
-      const scoped = normalized.filter(function (item) { return item.group === tab; });
-      const scopedMatches = runFilter(scoped);
-      if (scopedMatches.length || !q) return scopedMatches;
-    }
-
-    return runFilter(normalized);
-  }
-
   function enhanceComboInput(inputEl, getItemsFn, options) {
     if (!inputEl || typeof document === 'undefined' || !document.body) return null;
     if (inputEl._tjCombo) return inputEl._tjCombo;
@@ -1246,12 +1241,92 @@
       });
     }
 
+    let comboCacheRef = null;
+    let comboCacheLen = -1;
+    let comboCacheLang = '';
+    let comboCacheItems = [];
+
+    function getNormalizedItems() {
+      const rawItems = typeof getItemsFn === 'function' ? getItemsFn() : [];
+      const lang = NS.i18n && typeof NS.i18n.lang === 'function' ? NS.i18n.lang() : 'ru';
+      if (Array.isArray(rawItems) && rawItems === comboCacheRef && rawItems.length === comboCacheLen && lang === comboCacheLang) {
+        return comboCacheItems;
+      }
+      const norm = [];
+      if (Array.isArray(rawItems)) {
+        for (let i = 0; i < rawItems.length; i++) {
+          const item = normalizeComboItem(rawItems[i]);
+          if (!item) continue;
+          const gLabel = item.group && GROUP_LABELS[item.group] ? tr(GROUP_LABELS[item.group]) : '';
+          norm.push({
+            symbol: item.symbol,
+            upper: item.symbol.toUpperCase(),
+            group: item.group,
+            groupLabel: gLabel,
+            groupUpper: gLabel ? gLabel.toUpperCase() : ''
+          });
+        }
+      }
+      comboCacheRef = Array.isArray(rawItems) ? rawItems : null;
+      comboCacheLen = Array.isArray(rawItems) ? rawItems.length : -1;
+      comboCacheLang = lang;
+      comboCacheItems = norm;
+      return norm;
+    }
+
+    function filterNormalized(pool, query, maxItems, groupFilter) {
+      const q = String(query || '').trim().toUpperCase();
+      const tab = groupFilter && groupFilter !== 'all' ? groupFilter : '';
+      const runPool = function (src) {
+        if (!q) return maxItems ? src.slice(0, maxItems) : src;
+        const prefix = [];
+        const contains = [];
+        const groupMatch = [];
+        for (let i = 0; i < src.length; i++) {
+          const item = src[i];
+          if (item.upper.indexOf(q) === 0) prefix.push(item);
+          else if (item.upper.indexOf(q) !== -1) contains.push(item);
+          else if (item.groupUpper && item.groupUpper.indexOf(q) !== -1) groupMatch.push(item);
+        }
+        const combined = prefix.concat(contains, groupMatch);
+        return maxItems ? combined.slice(0, maxItems) : combined;
+      };
+      if (tab) {
+        const scoped = [];
+        for (let i = 0; i < pool.length; i++) {
+          if (pool[i].group === tab) scoped.push(pool[i]);
+        }
+        const scopedMatches = runPool(scoped);
+        if (scopedMatches.length || !q) return scopedMatches;
+      }
+      return runPool(pool);
+    }
+
+    let renderedButtons = [];
+
+    function updateActiveOption(prevIdx, nextIdx, scrollInto) {
+      if (prevIdx >= 0 && renderedButtons[prevIdx]) {
+        renderedButtons[prevIdx].classList.remove('is-active');
+      }
+      if (nextIdx >= 0 && renderedButtons[nextIdx]) {
+        const nextBtn = renderedButtons[nextIdx];
+        nextBtn.classList.add('is-active');
+        inputEl.setAttribute('aria-activedescendant', nextBtn.id);
+        if (scrollInto && typeof nextBtn.scrollIntoView === 'function') {
+          nextBtn.scrollIntoView({ block: 'nearest' });
+        }
+      } else {
+        inputEl.removeAttribute('aria-activedescendant');
+      }
+    }
+
     function renderMatches(ignoreInputValue) {
       if (!menuEl || !listEl) return;
       if (typeof ignoreInputValue === 'boolean') ignoreInputMode = ignoreInputValue;
-      const items = typeof getItemsFn === 'function' ? getItemsFn() : [];
-      currentMatches = filterCatalog(items, ignoreInputMode ? '' : inputEl.value, limit, useTabs ? activeTab : 'all');
+      const normalized = getNormalizedItems();
+      currentMatches = filterNormalized(normalized, ignoreInputMode ? '' : inputEl.value, limit, useTabs ? activeTab : 'all');
       listEl.innerHTML = '';
+      renderedButtons = [];
 
       if (!currentMatches.length) {
         const empty = document.createElement('div');
@@ -1267,14 +1342,18 @@
       if (highlightIdx < 0) inputEl.removeAttribute('aria-activedescendant');
 
       const currentNorm = String(inputEl.value || '').trim().toUpperCase();
-      currentMatches.forEach(function (item, idx) {
+      const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+      const target = frag || listEl;
+      for (let idx = 0; idx < currentMatches.length; idx++) {
+        const item = currentMatches[idx];
         const opt = document.createElement('button');
         const optId = comboUid + '-opt-' + idx;
         opt.type = 'button';
         opt.id = optId;
+        opt.dataset.comboIdx = String(idx);
         opt.className = 'tj-combo-option';
         opt.setAttribute('role', 'option');
-        const isSelected = item.symbol.toUpperCase() === currentNorm;
+        const isSelected = item.upper === currentNorm;
         opt.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         if (idx === highlightIdx) {
           opt.classList.add('is-active');
@@ -1288,21 +1367,17 @@
         symSpan.textContent = item.symbol;
         opt.appendChild(symSpan);
 
-        if (item.group && GROUP_LABELS[item.group]) {
+        if (item.groupLabel) {
           const tagSpan = document.createElement('span');
           tagSpan.className = 'tj-combo-group is-' + item.group;
-          tagSpan.textContent = tr(GROUP_LABELS[item.group]);
+          tagSpan.textContent = item.groupLabel;
           opt.appendChild(tagSpan);
         }
 
-        opt.addEventListener('mousedown', function (event) {
-          event.preventDefault();
-        });
-        opt.addEventListener('click', function () {
-          chooseValue(item.symbol);
-        });
-        listEl.appendChild(opt);
-      });
+        renderedButtons.push(opt);
+        target.appendChild(opt);
+      }
+      if (frag) listEl.appendChild(frag);
     }
 
     function chooseValue(value) {
@@ -1362,6 +1437,19 @@
 
       listEl = document.createElement('div');
       listEl.className = 'tj-combo-list';
+      listEl.addEventListener('mousedown', function (event) {
+        if (event.target && typeof event.target.closest === 'function' && event.target.closest('.tj-combo-option')) {
+          event.preventDefault();
+        }
+      });
+      listEl.addEventListener('click', function (event) {
+        const opt = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('.tj-combo-option[data-combo-idx]')
+          : null;
+        if (!opt) return;
+        const item = currentMatches[Number(opt.dataset.comboIdx)];
+        if (item) chooseValue(item.symbol);
+      });
       menuEl.appendChild(listEl);
 
       document.body.appendChild(menuEl);
@@ -1387,6 +1475,8 @@
           menuEl = null;
           listEl = null;
           tabButtons = [];
+          renderedButtons = [];
+          currentMatches = [];
           wrap.classList.remove('is-open');
           inputEl.setAttribute('aria-expanded', 'false');
           inputEl.removeAttribute('aria-activedescendant');
@@ -1402,9 +1492,12 @@
       if (!activeMenu || activeMenu.owner !== inputEl) {
         openMenu(false);
       } else {
+        const prevCount = currentMatches.length;
         highlightIdx = 0;
         renderMatches(false);
-        if (typeof activeMenu.reposition === 'function') activeMenu.reposition();
+        if ((currentMatches.length !== prevCount || prevCount < 12) && typeof activeMenu.reposition === 'function') {
+          activeMenu.reposition();
+        }
       }
     });
     inputEl.addEventListener('keydown', function (event) {
@@ -1412,21 +1505,22 @@
         event.preventDefault();
         if (!activeMenu || activeMenu.owner !== inputEl) {
           openMenu(false);
-          highlightIdx = 0;
-          renderMatches(false);
+          if (currentMatches.length) {
+            const prevIdx = highlightIdx;
+            highlightIdx = 0;
+            updateActiveOption(prevIdx, highlightIdx, true);
+          }
         } else if (currentMatches.length) {
+          const prevIdx = highlightIdx;
           highlightIdx = (highlightIdx + 1) % currentMatches.length;
-          renderMatches();
-          const activeEl = listEl && listEl.querySelector('.tj-combo-option.is-active');
-          if (activeEl && typeof activeEl.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
+          updateActiveOption(prevIdx, highlightIdx, true);
         }
       } else if (event.key === 'ArrowUp') {
         if (activeMenu && activeMenu.owner === inputEl && currentMatches.length) {
           event.preventDefault();
+          const prevIdx = highlightIdx;
           highlightIdx = highlightIdx <= 0 ? currentMatches.length - 1 : highlightIdx - 1;
-          renderMatches();
-          const activeEl = listEl && listEl.querySelector('.tj-combo-option.is-active');
-          if (activeEl && typeof activeEl.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
+          updateActiveOption(prevIdx, highlightIdx, true);
         }
       } else if (event.key === 'Enter') {
         if (activeMenu && activeMenu.owner === inputEl && highlightIdx >= 0 && currentMatches[highlightIdx]) {

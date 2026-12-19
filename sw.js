@@ -31,15 +31,33 @@ const APP_SHELL = [
   './assets/icons/apple-touch-icon.png'
 ];
 
+let cachePromise = null;
+function getCache() {
+  if (!cachePromise) {
+    cachePromise = caches.open(CACHE_NAME).catch(function (err) {
+      cachePromise = null;
+      throw err;
+    });
+  }
+  return cachePromise;
+}
+
 self.addEventListener('install', function (event) {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(function (cache) {
+    getCache().then(function (cache) {
       // Reload bypasses the browser HTTP cache so a freshly installed worker
       // never keeps stale scripts or styles from the previous release.
-      const requests = APP_SHELL.map(function (url) {
+      // Fetch index.html once and alias it to './' to avoid downloading it twice.
+      const uniqueShell = APP_SHELL.filter(function (url) { return url !== './'; });
+      const requests = uniqueShell.map(function (url) {
         return new Request(url, { cache: 'reload' });
       });
-      return cache.addAll(requests);
+      return cache.addAll(requests).then(function () {
+        if (typeof cache.match !== 'function' || typeof cache.put !== 'function') return;
+        return cache.match('./index.html').then(function (indexRes) {
+          if (indexRes) return cache.put('./', indexRes.clone());
+        });
+      });
     })
   );
 });
@@ -77,7 +95,7 @@ self.addEventListener('fetch', function (event) {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      caches.open(CACHE_NAME).then(function (cache) {
+      getCache().then(function (cache) {
         return cache.match(request).then(function (cached) {
           if (cached) return cached;
           return cache.match('./index.html').then(function (fallback) {
@@ -96,7 +114,7 @@ self.addEventListener('fetch', function (event) {
 
   if (APP_SHELL_PATHS.has(url.pathname)) {
     event.respondWith(
-      caches.open(CACHE_NAME).then(function (cache) {
+      getCache().then(function (cache) {
         return cache.match(request).then(function (cached) {
           if (cached) return cached;
           return fetch(request).then(function (response) {
@@ -113,7 +131,7 @@ self.addEventListener('fetch', function (event) {
   }
 
   event.respondWith(
-    caches.open(CACHE_NAME).then(function (cache) {
+    getCache().then(function (cache) {
       return cache.match(request).then(function (cached) {
         const network = fetch(request).then(function (response) {
           if (response && response.ok && response.type === 'basic') {

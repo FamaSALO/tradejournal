@@ -849,7 +849,7 @@ test('journal search/mood/tag filters and trade checklist rendering work togethe
 test('downloadBytes uses desktop chunked streaming IPC without encoding on cancel (FEAT-08)', async function () {
   const calls = [];
   const doc = fakeDocument();
-  const payload = new Uint8Array(700 * 1024); // > 512 KB -> 2 chunks
+  const payload = new Uint8Array(5 * 1024 * 1024); // > 4 MB -> 2 chunks
   payload.fill(65);
 
   const loadedCancel = loadTradeJournal(['js/desktop-bridge.js'], {

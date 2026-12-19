@@ -6,28 +6,66 @@
     return NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t(value) : value;
   }
 
-  const CRC_TABLE = (function () {
-    const table = new Uint32Array(256);
+  const CRC_TABLES = (function () {
+    const tables = [];
+    const t0 = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
       let value = i;
       for (let bit = 0; bit < 8; bit++) {
         value = (value & 1) ? (0xEDB88320 ^ (value >>> 1)) : (value >>> 1);
       }
-      table[i] = value >>> 0;
+      t0[i] = value >>> 0;
     }
-    return table;
+    tables.push(t0);
+    for (let k = 1; k < 8; k++) {
+      const prev = tables[k - 1];
+      const cur = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        cur[i] = (prev[i] >>> 8) ^ t0[prev[i] & 0xFF];
+      }
+      tables.push(cur);
+    }
+    return tables;
   })();
+  const T0 = CRC_TABLES[0], T1 = CRC_TABLES[1], T2 = CRC_TABLES[2], T3 = CRC_TABLES[3];
+  const T4 = CRC_TABLES[4], T5 = CRC_TABLES[5], T6 = CRC_TABLES[6], T7 = CRC_TABLES[7];
 
   function crc32(bytes) {
     let crc = 0xFFFFFFFF;
-    for (let i = 0; i < bytes.length; i++) {
-      crc = CRC_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    const len = bytes.length;
+    let i = 0;
+    const end8 = len - 7;
+    while (i < end8) {
+      const d1 = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) ^ crc;
+      const d2 = bytes[i + 4] | (bytes[i + 5] << 8) | (bytes[i + 6] << 16) | (bytes[i + 7] << 24);
+      crc = (
+        T7[d1 & 0xFF] ^
+        T6[(d1 >>> 8) & 0xFF] ^
+        T5[(d1 >>> 16) & 0xFF] ^
+        T4[(d1 >>> 24) & 0xFF] ^
+        T3[d2 & 0xFF] ^
+        T2[(d2 >>> 8) & 0xFF] ^
+        T1[(d2 >>> 16) & 0xFF] ^
+        T0[(d2 >>> 24) & 0xFF]
+      ) >>> 0;
+      i += 8;
+    }
+    while (i < len) {
+      crc = T0[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+      i++;
     }
     return (crc ^ 0xFFFFFFFF) >>> 0;
   }
 
+  let cachedEncoder = null;
+  let cachedDecoderFatal = null;
+  let cachedDecoder = null;
+
   function utf8(text) {
-    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(String(text));
+    if (typeof TextEncoder !== 'undefined') {
+      if (!cachedEncoder) cachedEncoder = new TextEncoder();
+      return cachedEncoder.encode(String(text));
+    }
     const encoded = unescape(encodeURIComponent(String(text)));
     const bytes = new Uint8Array(encoded.length);
     for (let i = 0; i < encoded.length; i++) bytes[i] = encoded.charCodeAt(i);
@@ -231,7 +269,8 @@
 
   function decodeName(bytes) {
     try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      if (!cachedDecoderFatal) cachedDecoderFatal = new TextDecoder('utf-8', { fatal: true });
+      return cachedDecoderFatal.decode(bytes);
     } catch (err) {
       throw invalidEntryName('');
     }
@@ -519,7 +558,8 @@
     return entries;
   }
 
-  var DATA_IMAGE_RE = /^data:image\/(png|jpe?g|webp);base64,([a-z0-9+/=]+)$/i;
+  var DATA_IMAGE_PREFIX_RE = /^data:image\/(png|jpe?g|webp);base64,/i;
+  var BASE64_BODY_RE = /^[a-z0-9+/=]+$/i;
   var ZIP_SHOT_REF_RE = /^zip:(screenshots\/[a-z0-9_-]{1,80}\.(?:png|jpe?g|webp))$/i;
   var MAX_ZIP_SHOT_BYTES = 5.5 * 1024 * 1024;
 
@@ -551,20 +591,52 @@
     return '';
   }
 
+  function shallowCloneForPack(payload) {
+    if (!payload || typeof payload !== 'object') return payload;
+    var out = Object.assign({}, payload);
+    if (Array.isArray(payload.accounts)) {
+      out.accounts = payload.accounts.map(function (acc) {
+        if (!acc || typeof acc !== 'object') return acc;
+        var accCopy = Object.assign({}, acc);
+        if (Array.isArray(acc.trades)) {
+          accCopy.trades = acc.trades.map(function (trade) {
+            if (!trade || typeof trade !== 'object') return trade;
+            var tCopy = Object.assign({}, trade);
+            if (Array.isArray(trade.screenshots)) {
+              tCopy.screenshots = trade.screenshots.map(function (item) {
+                return item && typeof item === 'object' ? Object.assign({}, item) : item;
+              });
+            }
+            return tCopy;
+          });
+        }
+        return accCopy;
+      });
+    }
+    return out;
+  }
+
   async function packJournal(payload, extraEntries, opts) {
-    var cloned = JSON.parse(JSON.stringify(payload));
+    // Shallow-clone only the containers mutated during externalization so multi-MB base64 strings are never re-serialized.
+    var cloned = shallowCloneForPack(payload);
     var now = new Date();
     var shotEntries = [];
     var counter = 0;
 
     function externalizeDataUrl(src) {
-      if (typeof src !== 'string') return src;
-      var match = DATA_IMAGE_RE.exec(src);
-      if (!match) return src;
-      var ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+      if (typeof src !== 'string' || src.length < 24) return src;
+      var c0 = src.charCodeAt(0);
+      if (c0 !== 100 && c0 !== 68) return src;
+      var comma = src.indexOf(',');
+      if (comma <= 16 || comma > 48) return src;
+      var head = DATA_IMAGE_PREFIX_RE.exec(src.slice(0, comma + 1));
+      if (!head) return src;
+      var b64 = src.slice(comma + 1);
+      if (!b64 || !BASE64_BODY_RE.test(b64)) return src;
+      var ext = head[1].toLowerCase() === 'jpeg' ? 'jpg' : head[1].toLowerCase();
       var bytes;
       try {
-        bytes = base64ToBytes(match[2]);
+        bytes = base64ToBytes(b64);
       } catch (err) {
         return src;
       }
@@ -636,7 +708,8 @@
     var journalData = await extractRecord(parsed.bytes, journalRec, 0);
     var text;
     try {
-      text = new TextDecoder('utf-8').decode(journalData).replace(/^\uFEFF/, '');
+      if (!cachedDecoder) cachedDecoder = new TextDecoder('utf-8');
+      text = cachedDecoder.decode(journalData).replace(/^\uFEFF/, '');
     } catch (err) {
       throw new Error(tr('Не удалось прочитать journal.json из архива.'), { cause: err });
     }

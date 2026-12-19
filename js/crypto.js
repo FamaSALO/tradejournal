@@ -27,11 +27,37 @@
     return Boolean(api && api.subtle && typeof api.getRandomValues === 'function');
   }
 
+  let cachedEncoderRef = null;
+  let cachedEncoder = null;
+  let cachedDecoder = null;
+  let cachedByteCtor = null;
+
+  function textEncoder() {
+    const ref = typeof TextEncoder === 'function' ? TextEncoder : null;
+    if (!ref) return null;
+    if (ref !== cachedEncoderRef) {
+      cachedEncoderRef = ref;
+      cachedEncoder = new ref();
+      cachedByteCtor = null;
+    }
+    return cachedEncoder;
+  }
+
+  function textDecoder() {
+    if (!cachedDecoder) cachedDecoder = new TextDecoder('utf-8');
+    return cachedDecoder;
+  }
+
   function byteArrayCtor() {
-    if (typeof TextEncoder === 'function') {
+    const enc = textEncoder();
+    if (enc) {
+      if (cachedByteCtor) return cachedByteCtor;
       try {
-        const sample = new TextEncoder().encode('');
-        if (sample && typeof sample.constructor === 'function') return sample.constructor;
+        const sample = enc.encode('');
+        if (sample && typeof sample.constructor === 'function') {
+          cachedByteCtor = sample.constructor;
+          return cachedByteCtor;
+        }
       } catch (err) { /* fallback */ }
     }
     return Uint8Array;
@@ -45,7 +71,7 @@
       return new Ctor(input.buffer, input.byteOffset, input.byteLength);
     }
     if (typeof input === 'string') {
-      return new TextEncoder().encode(input);
+      return textEncoder().encode(input);
     }
     throw new Error(T('Неподдерживаемый формат данных для шифрования.'));
   }
@@ -61,12 +87,13 @@
   }
 
   function base64ToBytes(encoded) {
-    if (typeof encoded !== 'string' || !encoded.trim()) {
+    const trimmed = typeof encoded === 'string' ? encoded.trim() : '';
+    if (!trimmed) {
       throw new Error(T('Повреждённый зашифрованный файл.'));
     }
     let binary;
     try {
-      binary = atob(encoded.trim());
+      binary = atob(trimmed);
     } catch (err) {
       throw new Error(T('Повреждённый зашифрованный файл.'), { cause: err });
     }
@@ -79,7 +106,7 @@
   }
 
   function buildAad(iterations, payloadType) {
-    return new TextEncoder().encode(FORMAT + '|' + KDF + '|' + String(iterations) + '|' + CIPHER + '|' + payloadType);
+    return textEncoder().encode(FORMAT + '|' + KDF + '|' + String(iterations) + '|' + CIPHER + '|' + payloadType);
   }
 
   function isEncryptedBackup(data) {
@@ -91,7 +118,7 @@
     if (!api || !api.subtle) {
       throw new Error(T('Шифрование недоступно в этом окружении (нет Web Crypto API).'));
     }
-    const passBytes = new TextEncoder().encode(password);
+    const passBytes = textEncoder().encode(password);
     const keyMaterial = await api.subtle.importKey(
       'raw',
       passBytes,
@@ -202,23 +229,20 @@
       throw new Error(T('Неверный пароль или повреждённый зашифрованный файл.'), { cause: err });
     }
 
-    const plainView = new (byteArrayCtor())(plainBuffer);
-    const out = new Uint8Array(plainView.length);
-    out.set(plainView);
     return {
       payloadType: payloadType,
-      bytes: out
+      bytes: new Uint8Array(plainBuffer)
     };
   }
 
   async function encryptJson(obj, password, options) {
-    const encoded = new TextEncoder().encode(JSON.stringify(obj));
+    const encoded = textEncoder().encode(JSON.stringify(obj));
     return encryptBytes(encoded, password, Object.assign({}, options || {}, { payloadType: 'json' }));
   }
 
   async function decryptJson(envelope, password) {
     const decoded = await decryptBytes(envelope, password);
-    const text = new TextDecoder('utf-8').decode(decoded.bytes);
+    const text = textDecoder().decode(decoded.bytes);
     try {
       return JSON.parse(text);
     } catch (err) {

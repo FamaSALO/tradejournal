@@ -31,20 +31,34 @@
   let intFmtLocale = '';
   let intFmt = null;
 
+  const numFmtCache = new Map();
+
   function moneyFormatter() {
-    if (moneyFmtLocale !== locale()) {
-      moneyFmtLocale = locale();
-      moneyFmt = new Intl.NumberFormat(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const loc = locale();
+    if (moneyFmtLocale !== loc) {
+      moneyFmtLocale = loc;
+      moneyFmt = new Intl.NumberFormat(loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
     return moneyFmt;
   }
 
   function intFormatter() {
-    if (intFmtLocale !== locale()) {
-      intFmtLocale = locale();
-      intFmt = new Intl.NumberFormat(locale(), { maximumFractionDigits: 0 });
+    const loc = locale();
+    if (intFmtLocale !== loc) {
+      intFmtLocale = loc;
+      intFmt = new Intl.NumberFormat(loc, { maximumFractionDigits: 0 });
     }
     return intFmt;
+  }
+
+  function cachedNumberFormatter(minDigits, maxDigits) {
+    const key = locale() + ':' + minDigits + ':' + maxDigits;
+    let fmt = numFmtCache.get(key);
+    if (!fmt) {
+      fmt = new Intl.NumberFormat(locale(), { minimumFractionDigits: minDigits, maximumFractionDigits: maxDigits });
+      numFmtCache.set(key, fmt);
+    }
+    return fmt;
   }
 
   const MONTHS_NOM = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -107,16 +121,29 @@
 
   const zoneValidity = new Map();
   const zoneFormatters = new Map();
+  const zoneDayOffsets = new Map();
+  const DAY_MS = 86400000;
+  const MAX_ZONE_DAY_CACHE = 4096;
+  const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const SAKAMOTO_T = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+  const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  const EMOTION_MAP = Object.create(null);
+  for (let i = 0; i < EMOTIONS.length; i++) EMOTION_MAP[EMOTIONS[i].key] = EMOTIONS[i];
+  const DEFAULT_SESSION_NAMES = new Set(DEFAULT_SESSIONS.map(function (s) { return s.name; }));
+  let cachedSystemTimeZone = '';
   let sessionCacheRef = null;
   let sessionCacheKey = '';
   let sessionCache = null;
+  let sessionByTime = null;
 
   function systemTimeZone() {
+    if (cachedSystemTimeZone) return cachedSystemTimeZone;
     try {
-      return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      cachedSystemTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
     } catch (err) {
-      return 'UTC';
+      cachedSystemTimeZone = 'UTC';
     }
+    return cachedSystemTimeZone;
   }
 
   function validTimeZone(value) {
@@ -126,7 +153,7 @@
     if (zoneValidity.has(name)) return zoneValidity.get(name);
     let valid;
     try {
-      new Intl.DateTimeFormat('en-US', { timeZone: name }).format(new Date());
+      new Intl.DateTimeFormat('en-US', { timeZone: name });
       valid = true;
     } catch (err) {
       valid = false;
@@ -140,10 +167,10 @@
     return validTimeZone(trimmed) ? trimmed : systemTimeZone();
   }
 
-  function zoneFormatter(timeZone) {
-    const zone = normalizeTimeZone(timeZone);
-    if (!zoneFormatters.has(zone)) {
-      zoneFormatters.set(zone, new Intl.DateTimeFormat('en-CA', {
+  function zoneFormatter(zone) {
+    let fmt = zoneFormatters.get(zone);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat('en-CA', {
         timeZone: zone,
         year: 'numeric',
         month: '2-digit',
@@ -152,27 +179,84 @@
         minute: '2-digit',
         second: '2-digit',
         hourCycle: 'h23'
-      }));
+      });
+      zoneFormatters.set(zone, fmt);
     }
-    return zoneFormatters.get(zone);
+    return fmt;
+  }
+
+  function zonedPartsUncached(epochMs, fmt) {
+    const parts = fmt.formatToParts(epochMs);
+    let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const t = part.type;
+      if (t === 'literal') continue;
+      if (t === 'year') year = Number(part.value);
+      else if (t === 'month') month = Number(part.value);
+      else if (t === 'day') day = Number(part.value);
+      else if (t === 'hour') hour = Number(part.value);
+      else if (t === 'minute') minute = Number(part.value);
+      else if (t === 'second') second = Number(part.value);
+    }
+    if (hour === 24) hour = 0;
+    return { year: year, month: month, day: day, hour: hour, minute: minute, second: second };
+  }
+
+  function offsetMsAt(epochMs, fmt) {
+    const parts = zonedPartsUncached(epochMs, fmt);
+    const asUtc = parts.year >= 0 && parts.year < 100
+      ? (function () {
+        const d = new Date(0);
+        d.setUTCFullYear(parts.year, parts.month - 1, parts.day);
+        d.setUTCHours(parts.hour, parts.minute, parts.second, 0);
+        return d.getTime();
+      })()
+      : Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+    // Align to seconds so millisecond fractions in epochMs don't skew the offset.
+    return asUtc - Math.floor(epochMs / 1000) * 1000;
+  }
+
+  function zonedPartsFromOffset(epochMs, offsetMs) {
+    const d = new Date(epochMs + offsetMs);
+    return {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+      second: d.getUTCSeconds()
+    };
   }
 
   function zonedParts(epochMs, timeZone) {
-    const parts = zoneFormatter(timeZone).formatToParts(new Date(epochMs));
-    const values = {};
-    parts.forEach(function (part) {
-      if (part.type !== 'literal') values[part.type] = part.value;
-    });
-    let hour = Number(values.hour);
-    if (hour === 24) hour = 0;
-    return {
-      year: Number(values.year),
-      month: Number(values.month),
-      day: Number(values.day),
-      hour: hour,
-      minute: Number(values.minute),
-      second: Number(values.second || 0)
-    };
+    const zone = normalizeTimeZone(timeZone);
+    if (zone === 'UTC' || zone === 'Etc/UTC') {
+      return zonedPartsFromOffset(epochMs, 0);
+    }
+    const fmt = zoneFormatter(zone);
+    let cache = zoneDayOffsets.get(zone);
+    if (!cache) {
+      cache = new Map();
+      zoneDayOffsets.set(zone, cache);
+    }
+    const dayKey = Math.floor(epochMs / DAY_MS);
+    const cached = cache.get(dayKey);
+    if (cached !== undefined) {
+      if (cached === null) return zonedPartsUncached(epochMs, fmt);
+      return zonedPartsFromOffset(epochMs, cached);
+    }
+    const dayStart = dayKey * DAY_MS;
+    const startOff = offsetMsAt(dayStart, fmt);
+    const endOff = offsetMsAt(dayStart + DAY_MS - 1000, fmt);
+    if (cache.size >= MAX_ZONE_DAY_CACHE) cache.clear();
+    if (startOff === endOff) {
+      cache.set(dayKey, startOff);
+      return zonedPartsFromOffset(epochMs, startOff);
+    }
+    // DST transition day: fall back to exact Intl formatting for this day.
+    cache.set(dayKey, null);
+    return zonedPartsUncached(epochMs, fmt);
   }
 
   function utcToZoned(iso, timeZone) {
@@ -186,16 +270,38 @@
     };
   }
 
+  function isDigitCode(code) {
+    return code >= 48 && code <= 57;
+  }
+
+  function parseISOParts(value) {
+    if (typeof value !== 'string' || value.length < 10) return null;
+    if (value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45) return null;
+    const c0 = value.charCodeAt(0), c1 = value.charCodeAt(1), c2 = value.charCodeAt(2), c3 = value.charCodeAt(3);
+    const c5 = value.charCodeAt(5), c6 = value.charCodeAt(6);
+    const c8 = value.charCodeAt(8), c9 = value.charCodeAt(9);
+    if (!isDigitCode(c0) || !isDigitCode(c1) || !isDigitCode(c2) || !isDigitCode(c3) ||
+        !isDigitCode(c5) || !isDigitCode(c6) || !isDigitCode(c8) || !isDigitCode(c9)) return null;
+    return {
+      year: (c0 - 48) * 1000 + (c1 - 48) * 100 + (c2 - 48) * 10 + (c3 - 48),
+      month: (c5 - 48) * 10 + (c6 - 48),
+      day: (c8 - 48) * 10 + (c9 - 48)
+    };
+  }
+
+  function daysInMonth(year, month) {
+    if (month === 2) {
+      return ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0) ? 29 : 28;
+    }
+    return DAYS_IN_MONTH[month];
+  }
+
   function validDateISO(value) {
-    if (typeof value !== 'string') return '';
-    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
-    if (!match) return '';
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    const day = Number(match[3]);
-    const date = new Date(Date.UTC(year, month - 1, day));
-    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return '';
-    return match[0].slice(0, 10);
+    const p = parseISOParts(value);
+    if (!p || p.year < 100) return '';
+    if (p.month < 1 || p.month > 12) return '';
+    if (p.day < 1 || p.day > daysInMonth(p.year, p.month)) return '';
+    return value.slice(0, 10);
   }
 
   function validTimeHM(value) {
@@ -318,11 +424,16 @@
       });
     }
     list.sort(function (a, b) {
-      return a.start.localeCompare(b.start) || a.key.localeCompare(b.key);
+      return (a.start < b.start ? -1 : a.start > b.start ? 1 : 0) ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     });
+    for (let i = 0; i < list.length; i++) {
+      list[i].startMin = sessionStartMinutes(list[i]);
+    }
     sessionCacheRef = isArr && len === list.length ? sessions : null;
     sessionCacheKey = key;
     sessionCache = list;
+    sessionByTime = new Map();
     return list;
   }
 
@@ -338,14 +449,19 @@
 
   function sessionInfo(time, sessions) {
     if (!time || typeof time !== 'string') return null;
-    const value = validTimeHM(time);
-    if (!value) return null;
-    const minutes = Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
     const list = sessionList(sessions);
-    let current = list[list.length - 1];
-    list.forEach(function (session) {
-      if (minutes >= sessionStartMinutes(session)) current = session;
-    });
+    let current = sessionByTime ? sessionByTime.get(time) : undefined;
+    if (current === undefined) {
+      const value = validTimeHM(time);
+      if (!value) return null;
+      const minutes = (value.charCodeAt(0) - 48) * 600 + (value.charCodeAt(1) - 48) * 60 +
+        (value.charCodeAt(3) - 48) * 10 + (value.charCodeAt(4) - 48);
+      current = list[list.length - 1];
+      for (let i = 0; i < list.length; i++) {
+        if (minutes >= list[i].startMin) current = list[i];
+      }
+      if (sessionByTime && sessionByTime.size < 2048) sessionByTime.set(time, current);
+    }
     return {
       key: current.key,
       name: current.name,
@@ -379,8 +495,10 @@
   }
 
   function escapeHtml(value) {
-    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (ch) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    const s = String(value === null || value === undefined ? '' : value);
+    if (!/[&<>"']/.test(s)) return s;
+    return s.replace(/[&<>"']/g, function (ch) {
+      return HTML_ESCAPES[ch];
     });
   }
 
@@ -449,7 +567,7 @@
     else if (abs < 1) digits = 6;
     else if (abs < 10) digits = 5;
     const rounded = Number(num.toFixed(digits));
-    return new Intl.NumberFormat(locale(), { minimumFractionDigits: 2, maximumFractionDigits: digits }).format(rounded);
+    return cachedNumberFormatter(2, digits).format(rounded);
   }
 
   function qty(value) {
@@ -457,7 +575,7 @@
     if (num === null) return '—';
     const abs = Math.abs(num);
     const maxDigits = abs > 0 && abs < 1 ? 8 : 4;
-    return new Intl.NumberFormat(locale(), { maximumFractionDigits: maxDigits }).format(num);
+    return cachedNumberFormatter(0, maxDigits).format(num);
   }
 
   function pad(n) { return n < 10 ? '0' + n : String(n); }
@@ -474,50 +592,67 @@
     return isoOf(new Date());
   }
 
+  function weekdayIndexFromParts(year, month, day) {
+    const y = month < 3 ? year - 1 : year;
+    const sun0 = (y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400) + SAKAMOTO_T[month - 1] + day) % 7;
+    return ((sun0 + 7) % 7 + 6) % 7;
+  }
+
   function parseISO(iso) {
-    if (!iso || typeof iso !== 'string') return null;
-    const parts = iso.slice(0, 10).split('-').map(Number);
-    if (parts.length !== 3 || parts.some(isNaN)) return null;
-    return new Date(parts[0], parts[1] - 1, parts[2]);
+    const p = parseISOParts(iso);
+    if (!p) return null;
+    return new Date(p.year, p.month - 1, p.day);
   }
 
   function addDaysISO(iso, days) {
-    if (!iso || typeof iso !== 'string') return iso;
-    const parts = iso.slice(0, 10).split('-').map(Number);
-    if (parts.length !== 3 || parts.some(isNaN)) return iso;
-    const utc = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + (Number(days) || 0)));
+    const p = parseISOParts(iso);
+    if (!p) return iso;
+    const utc = new Date(Date.UTC(p.year, p.month - 1, p.day + (Number(days) || 0)));
     return utc.getUTCFullYear() + '-' + pad(utc.getUTCMonth() + 1) + '-' + pad(utc.getUTCDate());
   }
 
   function formatDate(iso, mode) {
-    const d = parseISO(iso);
-    if (!d) return '—';
-    const day = d.getDate();
-    const month = d.getMonth();
-    const year = d.getFullYear();
-    const weekdayIndex = (d.getDay() + 6) % 7;
+    const p = parseISOParts(iso);
+    if (!p) return '—';
+    let year = p.year;
+    let month = p.month - 1;
+    let day = p.day;
+    let weekdayIdx;
+    if (month < 0 || month > 11 || day < 1 || day > daysInMonth(year, p.month)) {
+      const d = new Date(year, month, day);
+      year = d.getFullYear();
+      month = d.getMonth();
+      day = d.getDate();
+      weekdayIdx = (d.getDay() + 6) % 7;
+    } else {
+      weekdayIdx = weekdayIndexFromParts(year, p.month, day);
+    }
     if (isEnglish()) {
       if (mode === 'short') return pad(month + 1) + '/' + pad(day);
       if (mode === 'med') return MONTHS_SHORT_EN[month] + ' ' + day;
-      if (mode === 'full') return WEEKDAYS_SHORT_EN[weekdayIndex] + ', ' + MONTHS_SHORT_EN[month] + ' ' + day + ', ' + year;
-      if (mode === 'weekday') return WEEKDAYS_SHORT_EN[weekdayIndex];
-      if (mode === 'weekday-full') return WEEKDAYS_FULL_EN[weekdayIndex];
+      if (mode === 'full') return WEEKDAYS_SHORT_EN[weekdayIdx] + ', ' + MONTHS_SHORT_EN[month] + ' ' + day + ', ' + year;
+      if (mode === 'weekday') return WEEKDAYS_SHORT_EN[weekdayIdx];
+      if (mode === 'weekday-full') return WEEKDAYS_FULL_EN[weekdayIdx];
       if (mode === 'month') return MONTHS_NOM_EN[month] + ' ' + year;
       return MONTHS_NOM_EN[month] + ' ' + day + ', ' + year;
     }
     if (mode === 'short') return pad(day) + '.' + pad(month + 1);
     if (mode === 'med') return day + ' ' + MONTHS_SHORT[month];
-    if (mode === 'full') return day + ' ' + MONTHS_GEN[month] + ' ' + year + ', ' + WEEKDAYS_SHORT[weekdayIndex];
-    if (mode === 'weekday') return WEEKDAYS_SHORT[weekdayIndex];
-    if (mode === 'weekday-full') return WEEKDAYS_FULL[weekdayIndex];
+    if (mode === 'full') return day + ' ' + MONTHS_GEN[month] + ' ' + year + ', ' + WEEKDAYS_SHORT[weekdayIdx];
+    if (mode === 'weekday') return WEEKDAYS_SHORT[weekdayIdx];
+    if (mode === 'weekday-full') return WEEKDAYS_FULL[weekdayIdx];
     if (mode === 'month') return MONTHS_NOM[month] + ' ' + year;
     return day + ' ' + MONTHS_GEN[month] + ' ' + year;
   }
 
   function weekdayIndex(iso) {
-    const d = parseISO(iso);
-    if (!d) return 0;
-    return (d.getDay() + 6) % 7;
+    const p = parseISOParts(iso);
+    if (!p) return 0;
+    if (p.month < 1 || p.month > 12 || p.day < 1 || p.day > daysInMonth(p.year, p.month)) {
+      const d = new Date(p.year, p.month - 1, p.day);
+      return (d.getDay() + 6) % 7;
+    }
+    return weekdayIndexFromParts(p.year, p.month, p.day);
   }
 
   function monthTitle(year, month) {
@@ -559,19 +694,18 @@
   }
 
   function emotionMeta(key) {
-    const base = EMOTIONS.find(function (e) { return e.key === key; }) || { key: key || '', label: key || '—', emoji: '•' };
+    const base = (typeof key === 'string' && EMOTION_MAP[key]) || { key: key || '', label: key || '—', emoji: '•' };
     return { key: base.key, label: tr(base.label), emoji: base.emoji };
   }
 
   function moodMeta(key) {
     const base = typeof key === 'string' && Object.prototype.hasOwnProperty.call(MOODS, key) ? MOODS[key] : MOODS.neutral;
-    return Object.assign({}, base, { label: tr(base.label) });
+    return { label: tr(base.label), emoji: base.emoji, score: base.score, color: base.color };
   }
 
   function sessionLabel(name) {
     if (!isEnglish()) return name;
-    const preset = DEFAULT_SESSIONS.some(function (session) { return session.name === name; });
-    return preset ? tr(name) : name;
+    return DEFAULT_SESSION_NAMES.has(name) ? tr(name) : name;
   }
 
   function sum(list, fn) {
@@ -629,7 +763,7 @@
   }
 
   function bytesToBase64(bytes) {
-    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const data = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
     let binary = '';
     const chunk = 0x8000;
     for (let i = 0; i < data.length; i += chunk) {
@@ -639,7 +773,7 @@
   }
 
   function downloadBytes(filename, bytes, mime) {
-    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const data = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
     const desktop = window.tradeJournalDesktop;
     if (desktop && typeof desktop.saveDownloadBytesStream === 'function') {
       return Promise.resolve().then(function () {
