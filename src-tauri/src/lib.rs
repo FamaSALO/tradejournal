@@ -191,29 +191,152 @@ fn mtime_millis(metadata: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_journal_data(value: &serde_json::Value) -> bool {
-    value
-        .as_object()
-        .map(|object| {
-            let legacy = object
-                .get("trades")
-                .is_some_and(serde_json::Value::is_array)
-                && object.get("notes").is_some_and(serde_json::Value::is_array);
-            let accounts = object
-                .get("accounts")
-                .is_some_and(serde_json::Value::is_array);
-            legacy || accounts
-        })
-        .unwrap_or(false)
+struct IsArray(bool);
+
+impl<'de> serde::Deserialize<'de> for IsArray {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IsArrayVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for IsArrayVisitor {
+            type Value = IsArray;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<IsArray, E> {
+                Ok(IsArray(false))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<IsArray, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsArray(true))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<IsArray, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsArray(false))
+            }
+        }
+
+        deserializer.deserialize_any(IsArrayVisitor)
+    }
+}
+
+struct JournalHeaderProbe(bool);
+
+impl<'de> serde::Deserialize<'de> for JournalHeaderProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = JournalHeaderProbe;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<JournalHeaderProbe, E> {
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<JournalHeaderProbe, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(JournalHeaderProbe(false))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JournalHeaderProbe, A::Error> {
+                let mut trades = false;
+                let mut notes = false;
+                let mut accounts = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "trades" => trades = map.next_value::<IsArray>()?.0,
+                        "notes" => notes = map.next_value::<IsArray>()?.0,
+                        "accounts" => accounts = map.next_value::<IsArray>()?.0,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(JournalHeaderProbe((trades && notes) || accounts))
+            }
+        }
+
+        deserializer.deserialize_any(ProbeVisitor)
+    }
 }
 
 fn validate_raw(raw: &str) -> Result<(), String> {
     if raw.len() > MAX_STORAGE_BYTES {
         return Err("Файл журнала слишком большой (более 100 МБ).".to_string());
     }
-    let parsed: serde_json::Value = serde_json::from_str(raw)
+    let probe: JournalHeaderProbe = serde_json::from_str(raw)
         .map_err(|_| "Данные журнала не являются корректным JSON.".to_string())?;
-    if !is_journal_data(&parsed) {
+    if !probe.0 {
         return Err("Неожиданная структура журнала.".to_string());
     }
     Ok(())
@@ -682,31 +805,13 @@ fn clear_journal(state: &AppState) -> Result<(), String> {
 }
 
 fn is_windows_reserved_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    matches!(name.len(), 3 | 4)
+        && [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 fn valid_screenshot_id(id: &str) -> bool {
@@ -729,11 +834,12 @@ fn screenshot_file_name(reference: &str) -> Option<&str> {
     if path.file_name().and_then(|value| value.to_str()) != Some(name) {
         return None;
     }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())?
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+    let extension = path.extension().and_then(|value| value.to_str())?;
+    if !(extension.eq_ignore_ascii_case("jpg")
+        || extension.eq_ignore_ascii_case("jpeg")
+        || extension.eq_ignore_ascii_case("png")
+        || extension.eq_ignore_ascii_case("webp"))
+    {
         return None;
     }
     let stem = path.file_stem().and_then(|value| value.to_str())?;
@@ -769,6 +875,7 @@ fn screenshot_reference_name(text: &str) -> Option<String> {
     Some(candidate.to_ascii_lowercase())
 }
 
+#[cfg(test)]
 fn collect_screenshot_refs(value: &serde_json::Value, refs: &mut HashSet<String>) {
     match value {
         serde_json::Value::String(text) => {
@@ -790,6 +897,79 @@ fn collect_screenshot_refs(value: &serde_json::Value, refs: &mut HashSet<String>
     }
 }
 
+struct ScreenshotRefCollector<'a>(&'a mut HashSet<String>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ScreenshotRefCollector<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ScreenshotRefCollector<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<(), E> {
+        if let Some(name) = screenshot_reference_name(value) {
+            self.0.insert(name);
+        }
+        Ok(())
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<(), E> {
+        serde::de::Visitor::visit_str(self, &value)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(ScreenshotRefCollector(&mut *self.0))?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(ScreenshotRefCollector(&mut *self.0))?;
+        }
+        Ok(())
+    }
+}
+
+fn collect_screenshot_refs_from_str(
+    raw: &str,
+    refs: &mut HashSet<String>,
+) -> serde_json::Result<()> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    serde::de::DeserializeSeed::deserialize(ScreenshotRefCollector(refs), &mut deserializer)?;
+    deserializer.end()
+}
+
 fn display_file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -799,23 +979,28 @@ fn display_file_name(path: &Path) -> String {
 struct ReferencedScan {
     refs: HashSet<String>,
     warnings: Vec<String>,
+    backups_size: u64,
+    backups_count: usize,
 }
 
 fn scan_referenced_screenshots(paths: &StorePaths) -> ReferencedScan {
     let mut sources = vec![paths.journal.clone(), paths.previous.clone()];
     let mut warnings = Vec::new();
+    let mut backups_size = 0u64;
+    let mut backups_count = 0usize;
     match fs::read_dir(&paths.backups) {
         Ok(entries) => {
             for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("journal-")
-                    && name.ends_with(".json")
-                    && fs::symlink_metadata(&path)
-                        .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
-                        .unwrap_or(false)
-                {
-                    sources.push(path);
+                if name.starts_with("journal-") && name.ends_with(".json") {
+                    if let Ok(metadata) = fs::symlink_metadata(&path) {
+                        if !metadata.file_type().is_symlink() && metadata.is_file() {
+                            backups_size += metadata.len();
+                            backups_count += 1;
+                            sources.push(path);
+                        }
+                    }
                 }
             }
         }
@@ -840,13 +1025,19 @@ fn scan_referenced_screenshots(paths: &StorePaths) -> ReferencedScan {
                 continue;
             }
         };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let mut file_refs = HashSet::new();
+        if collect_screenshot_refs_from_str(&raw, &mut file_refs).is_err() {
             warnings.push(format!("Файл {} повреждён.", display_file_name(&source)));
             continue;
-        };
-        collect_screenshot_refs(&parsed, &mut refs);
+        }
+        refs.extend(file_refs);
     }
-    ReferencedScan { refs, warnings }
+    ReferencedScan {
+        refs,
+        warnings,
+        backups_size,
+        backups_count,
+    }
 }
 
 fn gather_referenced_screenshots(paths: &StorePaths) -> Result<HashSet<String>, String> {
@@ -898,6 +1089,7 @@ fn file_size(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn backups_stats(dir: &Path) -> (u64, usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return (0, 0);
@@ -971,7 +1163,7 @@ fn collect_storage_health(
             .then_with(|| left.name.cmp(&right.name))
     });
 
-    let (backups_size, backups_count) = backups_stats(&state.paths.backups);
+    let (backups_size, backups_count) = (scan.backups_size, scan.backups_count);
     Ok(StorageHealth {
         journal_size: file_size(&state.paths.journal),
         previous_size: file_size(&state.paths.previous),
@@ -1132,16 +1324,22 @@ fn load_screenshot(state: &AppState, reference: &str) -> Result<String, String> 
     let extension = Path::new(file_name)
         .extension()
         .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match extension.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        _ => return Err("Неподдерживаемый формат скриншота.".to_string()),
+        .unwrap_or("");
+    let mime = if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if extension.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if extension.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else {
+        return Err("Неподдерживаемый формат скриншота.".to_string());
     };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(format!("data:{mime};base64,{encoded}"))
+    let mut out = String::with_capacity(24 + bytes.len().div_ceil(3) * 4);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut out);
+    Ok(out)
 }
 
 fn resolve_paths(app: &tauri::AppHandle) -> Result<StorePaths, Box<dyn std::error::Error>> {
@@ -1164,8 +1362,11 @@ fn resolve_paths(app: &tauri::AppHandle) -> Result<StorePaths, Box<dyn std::erro
 }
 
 #[tauri::command]
-fn storage_has(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state.paths.journal.exists())
+async fn storage_has(state: State<'_, AppState>) -> Result<bool, String> {
+    let journal_path = state.paths.journal.clone();
+    tauri::async_runtime::spawn_blocking(move || journal_path.exists())
+        .await
+        .map_err(|error| format!("Не удалось проверить наличие журнала: {error}"))
 }
 
 #[tauri::command]
@@ -1541,7 +1742,6 @@ fn append_staged_download_chunk(
         .decode(chunk_base64.as_bytes())
         .map_err(|_| "Не удалось декодировать фрагмент файла.".to_string())?;
     let mut map = lock_or_recover(&state.staged_downloads);
-    purge_expired_staged_downloads(&mut map);
     let write_res = {
         let staged = map
             .get_mut(token)
@@ -2086,6 +2286,18 @@ mod tests {
         assert!(refs.contains("note_shot.png"));
         assert!(refs.contains("old-shot.jpg"));
         assert_eq!(refs.len(), 3);
+
+        let mut streamed = std::collections::HashSet::new();
+        collect_screenshot_refs_from_str(&raw.to_string(), &mut streamed).unwrap();
+        assert_eq!(streamed, refs);
+        assert!(collect_screenshot_refs_from_str("{\"a\":1} trailing", &mut streamed).is_err());
+
+        assert!(validate_raw(r#"{"accounts":[]}"#).is_ok());
+        assert!(validate_raw(r#"{"trades":[],"notes":[]}"#).is_ok());
+        assert!(validate_raw(r#"{"trades":[],"trades":1,"notes":[]}"#).is_err());
+        assert!(validate_raw(r#"{"accounts":[]} trailing"#).is_err());
+        assert!(validate_raw(r#"["not-an-object"]"#).is_err());
+        assert!(validate_raw("{broken").is_err());
     }
 
     #[test]
