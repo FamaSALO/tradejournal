@@ -84,14 +84,23 @@
   }
 
   function sortEventsAsc(events) {
-    return (Array.isArray(events) ? events : []).slice().sort(function (a, b) {
-      const va = Number(a && a.version);
-      const vb = Number(b && b.version);
-      if (Number.isFinite(va) && Number.isFinite(vb) && va !== vb) return va - vb;
-      const ta = Date.parse(a && a.lastUpdatedAt ? a.lastUpdatedAt : '') || 0;
-      const tb = Date.parse(b && b.lastUpdatedAt ? b.lastUpdatedAt : '') || 0;
-      return ta - tb;
+    const list = Array.isArray(events) ? events : [];
+    if (list.length <= 1) return list.slice();
+    const decorated = list.map(function (ev, idx) {
+      const v = Number(ev && ev.version);
+      return {
+        ev: ev,
+        idx: idx,
+        v: Number.isFinite(v) ? v : null,
+        ts: Date.parse(ev && ev.lastUpdatedAt ? ev.lastUpdatedAt : '') || 0
+      };
     });
+    decorated.sort(function (a, b) {
+      if (a.v !== null && b.v !== null && a.v !== b.v) return a.v - b.v;
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.idx - b.idx;
+    });
+    return decorated.map(function (d) { return d.ev; });
   }
 
   function positionToTradeDraft(position, events, marketMap, timeZone, existingTrade) {
@@ -458,29 +467,37 @@
     });
 
     let matchedAccount = options.upscaleAccount || null;
-    if (!matchedAccount && options.syncBalance) {
-      try {
-        const accountsRaw = await desktop.upscaleRequest(tjAccountId, { kind: 'accounts' });
-        if (Array.isArray(accountsRaw)) {
-          matchedAccount = accountsRaw.find(function (a) {
-            return a && String(a.accountId || '') === String(upscaleAccountId || '');
-          }) || null;
-        }
-      } catch (err) {
-        matchedAccount = null;
-      }
-    }
-
-    const marketsRaw = await desktop.upscaleRequest(tjAccountId, {
+    const accountsPromise = (!matchedAccount && options.syncBalance)
+      ? desktop.upscaleRequest(tjAccountId, { kind: 'accounts' }).catch(function () { return null; })
+      : Promise.resolve(null);
+    const marketsPromise = desktop.upscaleRequest(tjAccountId, {
       kind: 'markets',
       id: upscaleAccountId
     });
-    const marketMap = buildMarketMap(marketsRaw);
-
-    const activeRaw = await desktop.upscaleRequest(tjAccountId, {
+    const activePromise = desktop.upscaleRequest(tjAccountId, {
       kind: 'active',
       id: upscaleAccountId
     });
+    const firstHistoryPromise = desktop.upscaleRequest(tjAccountId, {
+      kind: 'history',
+      id: upscaleAccountId,
+      limit: HISTORY_PAGE_SIZE,
+      offset: 0
+    });
+
+    const initialResults = await Promise.all([accountsPromise, marketsPromise, activePromise, firstHistoryPromise]);
+    const accountsRaw = initialResults[0];
+    const marketsRaw = initialResults[1];
+    const activeRaw = initialResults[2];
+    let historyPage = initialResults[3];
+
+    if (!matchedAccount && options.syncBalance && Array.isArray(accountsRaw)) {
+      matchedAccount = accountsRaw.find(function (a) {
+        return a && String(a.accountId || '') === String(upscaleAccountId || '');
+      }) || null;
+    }
+    const marketMap = buildMarketMap(marketsRaw);
+
     const positionsById = new Map();
     const recordPos = function (pos) {
       if (!pos || typeof pos !== 'object') return;
@@ -495,13 +512,14 @@
     (Array.isArray(activeRaw) ? activeRaw : []).forEach(recordPos);
 
     for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
-      const offset = page * HISTORY_PAGE_SIZE;
-      const historyPage = await desktop.upscaleRequest(tjAccountId, {
-        kind: 'history',
-        id: upscaleAccountId,
-        limit: HISTORY_PAGE_SIZE,
-        offset: offset
-      });
+      if (page > 0) {
+        historyPage = await desktop.upscaleRequest(tjAccountId, {
+          kind: 'history',
+          id: upscaleAccountId,
+          limit: HISTORY_PAGE_SIZE,
+          offset: page * HISTORY_PAGE_SIZE
+        });
+      }
       const items = historyPage && Array.isArray(historyPage.data)
         ? historyPage.data
         : (Array.isArray(historyPage) ? historyPage : []);
@@ -509,7 +527,7 @@
       const totalCount = historyPage && Number.isFinite(Number(historyPage.totalCount))
         ? Number(historyPage.totalCount)
         : items.length;
-      if (items.length < HISTORY_PAGE_SIZE || offset + items.length >= totalCount) break;
+      if (items.length < HISTORY_PAGE_SIZE || page * HISTORY_PAGE_SIZE + items.length >= totalCount) break;
     }
 
     const positions = Array.from(positionsById.values());
@@ -529,39 +547,53 @@
           ? storeApi.tradeStatus(existingTrade) === 'closed'
           : (Array.isArray(existingTrade.exits) && existingTrade.exits.length > 0));
       const isHigh = !isClosedPositionStatus(pos.status) || (existingTrade && !existingClosed);
-      const item = { pos: pos, posId: posId, existingTrade: existingTrade, index: index };
+      const item = { pos: pos, posId: posId, existingTrade: existingTrade, index: index, sortTime: isHigh ? 0 : positionSortTime(pos) };
       if (isHigh) highPriority.push(item);
       else normalPriority.push(item);
     });
 
     normalPriority.sort(function (a, b) {
-      const diff = positionSortTime(b.pos) - positionSortTime(a.pos);
+      const diff = b.sortTime - a.sortTime;
       return diff !== 0 ? diff : a.index - b.index;
     });
 
     const orderedPositions = highPriority.concat(normalPriority);
-    const drafts = [];
-    let eventFetches = 0;
-    for (let i = 0; i < orderedPositions.length; i++) {
-      const item = orderedPositions[i];
-      const pos = item.pos;
-      const posId = item.posId;
-      const existingTrade = item.existingTrade;
-      let events = [];
-      let eventFetchFailed = false;
-      if (posId && eventFetches < MAX_EVENT_FETCHES) {
-        eventFetches++;
+    const toFetch = [];
+    for (let i = 0; i < orderedPositions.length && toFetch.length < MAX_EVENT_FETCHES; i++) {
+      if (orderedPositions[i].posId) toFetch.push(i);
+    }
+    const eventResults = new Array(orderedPositions.length);
+    const fetchPool = Math.min(4, toFetch.length);
+    let fetchCursor = 0;
+    async function eventWorker() {
+      while (fetchCursor < toFetch.length) {
+        const orderIdx = toFetch[fetchCursor++];
+        const posId = orderedPositions[orderIdx].posId;
         try {
           const rawEvents = await desktop.upscaleRequest(tjAccountId, {
             kind: 'positionEvents',
             id: posId
           });
-          if (Array.isArray(rawEvents)) events = rawEvents;
+          eventResults[orderIdx] = { events: Array.isArray(rawEvents) ? rawEvents : [], failed: false };
         } catch (err) {
-          events = [];
-          eventFetchFailed = true;
+          eventResults[orderIdx] = { events: [], failed: true };
         }
       }
+    }
+    if (fetchPool > 0) {
+      const workers = [];
+      for (let w = 0; w < fetchPool; w++) workers.push(eventWorker());
+      await Promise.all(workers);
+    }
+
+    const drafts = [];
+    for (let i = 0; i < orderedPositions.length; i++) {
+      const item = orderedPositions[i];
+      const pos = item.pos;
+      const existingTrade = item.existingTrade;
+      const res = eventResults[i];
+      const events = res ? res.events : [];
+      const eventFetchFailed = res ? res.failed : false;
       if (eventFetchFailed && !isClosedPositionStatus(pos.status) && existingTrade) {
         unchangedSkipped++;
         continue;

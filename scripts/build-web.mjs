@@ -7,14 +7,16 @@ const dist = path.join(root, 'dist');
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 
-await cp(path.join(root, 'css'), path.join(dist, 'css'), { recursive: true });
-await cp(path.join(root, 'js'), path.join(dist, 'js'), { recursive: true });
-await rm(path.join(dist, 'js', 'pwa.js'), { force: true });
-await mkdir(path.join(dist, 'assets'), { recursive: true });
-await cp(path.join(root, 'assets', 'og-image.png'), path.join(dist, 'assets', 'og-image.png'));
-await cp(path.join(root, 'assets', 'icons'), path.join(dist, 'assets', 'icons'), { recursive: true });
-
-const rawHtml = await readFile(path.join(root, 'index.html'), 'utf8');
+const pwaPath = path.join(root, 'js', 'pwa.js');
+const [, , , rawHtml] = await Promise.all([
+  cp(path.join(root, 'css'), path.join(dist, 'css'), { recursive: true }),
+  cp(path.join(root, 'js'), path.join(dist, 'js'), {
+    recursive: true,
+    filter: (src) => src !== pwaPath
+  }),
+  cp(path.join(root, 'assets', 'icons'), path.join(dist, 'assets', 'icons'), { recursive: true }),
+  readFile(path.join(root, 'index.html'), 'utf8')
+]);
 const cspMetaPattern = /\s*<meta http-equiv="Content-Security-Policy"[^>]*>\s*/i;
 if (!cspMetaPattern.test(rawHtml)) {
   throw new Error('Expected <meta http-equiv="Content-Security-Policy"> in index.html for desktop build stripping.');

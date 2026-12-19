@@ -34,53 +34,85 @@
     return !!ch && CYRILLIC.test(ch);
   }
 
-  // A trie keeps substring matching fast enough for large rendered tables.
-  const trie = { children: Object.create(null), word: '' };
-  Object.keys(DICT).forEach(function (source) {
-    const key = String(source || '').trim();
-    if (!key || key.length > 400 || !CYRILLIC.test(key)) return;
-    if (/^[^\p{L}\p{N}]+$/u.test(key)) return;
-    let node = trie;
-    for (let i = 0; i < key.length; i++) {
-      const ch = key.charAt(i);
-      if (!node.children[ch]) node.children[ch] = { children: Object.create(null), word: '' };
-      node = node.children[ch];
+  // Build the trie lazily so Russian mode skips 60k+ object allocations at startup.
+  let trie = null;
+  let observer = null;
+  const OBSERVER_OPTS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ATTRS
+  };
+
+  function ensureTrie() {
+    if (trie) return trie;
+    const root = { children: null, word: '', startCyr: false, endCyr: false };
+    const nonAlphaNum = /^[^\p{L}\p{N}]+$/u;
+    const keys = Object.keys(DICT);
+    for (let k = 0; k < keys.length; k++) {
+      const key = String(keys[k] || '').trim();
+      if (!key || key.length > 400 || !CYRILLIC.test(key)) continue;
+      if (nonAlphaNum.test(key)) continue;
+      let node = root;
+      for (let i = 0; i < key.length; i++) {
+        const ch = key.charAt(i);
+        let children = node.children;
+        if (!children) {
+          children = Object.create(null);
+          node.children = children;
+        }
+        let next = children[ch];
+        if (!next) {
+          next = { children: null, word: '', startCyr: false, endCyr: false };
+          children[ch] = next;
+        }
+        node = next;
+      }
+      node.word = key;
+      node.startCyr = CYRILLIC.test(key.charAt(0));
+      node.endCyr = CYRILLIC.test(key.charAt(key.length - 1));
     }
-    node.word = key;
-  });
+    trie = root;
+    return trie;
+  }
 
   function translatePhrases(text) {
+    const root = ensureTrie();
+    const len = text.length;
     let result = '';
+    let copyStart = 0;
     let index = 0;
-    while (index < text.length) {
-      let node = trie;
+    while (index < len) {
+      let node = root;
       let cursor = index;
       let best = '';
       let bestEnd = index;
-      while (cursor < text.length) {
-        const child = node.children[text.charAt(cursor)];
+      while (cursor < len) {
+        const children = node.children;
+        if (!children) break;
+        const child = children[text.charAt(cursor)];
         if (!child) break;
         node = child;
         cursor++;
         if (node.word) {
-          const key = node.word;
-          const before = index > 0 ? text.charAt(index - 1) : '';
-          const after = cursor < text.length ? text.charAt(cursor) : '';
-          const startLetter = CYRILLIC.test(key.charAt(0));
-          const endLetter = CYRILLIC.test(key.charAt(key.length - 1));
-          if ((startLetter && isCyrillic(before)) || (endLetter && isCyrillic(after))) continue;
-          best = key;
+          if (node.startCyr && index > 0 && isCyrillic(text.charAt(index - 1))) continue;
+          if (node.endCyr && cursor < len && isCyrillic(text.charAt(cursor))) continue;
+          best = node.word;
           bestEnd = cursor;
         }
       }
       if (best) {
+        if (index > copyStart) result += text.slice(copyStart, index);
         result += DICT[best];
         index = bestEnd;
+        copyStart = bestEnd;
       } else {
-        result += text.charAt(index);
         index++;
       }
     }
+    if (copyStart === 0) return text;
+    if (copyStart < len) result += text.slice(copyStart);
     return result;
   }
 
@@ -115,14 +147,15 @@
 
   function translateAttributes(element) {
     if (!element || element.nodeType !== 1) return;
+    if (typeof element.hasAttributes === 'function' && !element.hasAttributes()) return;
     if (typeof element.closest === 'function' && element.closest(ATTR_SKIP_SELECTOR)) return;
-    ATTRS.forEach(function (name) {
-      if (!element.hasAttribute(name)) return;
+    for (let i = 0; i < ATTRS.length; i++) {
+      const name = ATTRS[i];
       const value = element.getAttribute(name);
-      if (!value || !CYRILLIC.test(value)) return;
+      if (!value || !CYRILLIC.test(value)) continue;
       const next = translate(value);
       if (next !== value) element.setAttribute(name, next);
-    });
+    }
   }
 
   function translateDom(root) {
@@ -137,12 +170,29 @@
       translateAttributes(root);
       if (typeof root.closest === 'function' && root.closest(SKIP_SELECTOR)) return;
     }
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, null);
+    const hasNodeFilter = typeof NodeFilter !== 'undefined' && NodeFilter && typeof NodeFilter.FILTER_REJECT === 'number';
+    const filter = hasNodeFilter ? {
+      acceptNode: function (node) {
+        if (node.nodeType === 1 && typeof node.matches === 'function' && node.matches(ATTR_SKIP_SELECTOR)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    } : null;
+    const walker = document.createTreeWalker(root, (hasNodeFilter ? (NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT) : 5), filter);
     let node = walker.nextNode();
     while (node) {
       if (node.nodeType === 3) translateTextNode(node);
       else translateAttributes(node);
       node = walker.nextNode();
+    }
+  }
+
+  function syncObserver() {
+    if (language === 'en') {
+      installObserver();
+    } else if (observer) {
+      observer.disconnect();
     }
   }
 
@@ -158,42 +208,45 @@
       return value;
     }
     document.documentElement.lang = value;
+    if (observer) observer.disconnect();
     translateDom(document.documentElement);
+    syncObserver();
     return value;
   }
 
   function installObserver() {
+    if (language !== 'en') return;
     if (typeof MutationObserver !== 'function' || !document.documentElement) return;
-    const observer = new MutationObserver(function (mutations) {
-      if (language !== 'en') return;
-      mutations.forEach(function (mutation) {
-        if (mutation.type === 'characterData') {
-          translateTextNode(mutation.target);
-          return;
+    if (!observer) {
+      observer = new MutationObserver(function (mutations) {
+        if (language !== 'en') return;
+        for (let i = 0; i < mutations.length; i++) {
+          const mutation = mutations[i];
+          if (mutation.type === 'characterData') {
+            translateTextNode(mutation.target);
+            continue;
+          }
+          if (mutation.type === 'attributes') {
+            translateAttributes(mutation.target);
+            continue;
+          }
+          const added = mutation.addedNodes;
+          for (let j = 0; j < added.length; j++) {
+            const node = added[j];
+            if (node.nodeType === 3) translateTextNode(node);
+            else if (node.nodeType === 1) translateDom(node);
+          }
         }
-        if (mutation.type === 'attributes') {
-          translateAttributes(mutation.target);
-          return;
-        }
-        mutation.addedNodes.forEach(function (node) {
-          if (node.nodeType === 3) translateTextNode(node);
-          else if (node.nodeType === 1) translateDom(node);
-        });
+        if (observer && typeof observer.takeRecords === 'function') observer.takeRecords();
       });
-    });
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ATTRS
-    });
+    }
+    observer.observe(document.documentElement, OBSERVER_OPTS);
   }
 
   function start() {
     document.documentElement.lang = language;
     translateDom(document.documentElement);
-    installObserver();
+    syncObserver();
   }
 
   NS.i18n = {

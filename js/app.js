@@ -164,7 +164,9 @@
       if (!demoOk) toast('Не удалось сохранить демо-данные. Проверьте папку данных.', 'error');
     }
     if (!desktop) {
-      store.gcScreenshots();
+      const runGc = function () { store.gcScreenshots(); };
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(runGc, { timeout: 4000 });
+      else setTimeout(runGc, 2500);
     }
     applyCurrency();
     setVersionLabel(APP_VERSION);
@@ -172,7 +174,6 @@
     state.selectedDay = todayInAccount();
     buildMoodPicker();
     buildEmotionSelect();
-    refreshDatalists();
     bindEvents();
     if (NS.ui) {
       NS.ui.refresh(document);
@@ -391,13 +392,19 @@
 
   function pad2(n) { return String(n).padStart(2, '0'); }
 
+  const decimalFmtCache = new Map();
+
   function decimal(value, digits) {
     const num = Number(value);
     if (!Number.isFinite(num)) return '—';
-    return new Intl.NumberFormat(U.locale(), {
-      minimumFractionDigits: digits,
-      maximumFractionDigits: digits
-    }).format(num);
+    const loc = U.locale();
+    const key = loc + ':' + digits;
+    let fmt = decimalFmtCache.get(key);
+    if (!fmt) {
+      fmt = new Intl.NumberFormat(loc, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+      decimalFmtCache.set(key, fmt);
+    }
+    return fmt.format(num);
   }
 
   function cssVar(name, fallback) {
@@ -505,6 +512,11 @@
       : 'TJ';
   }
 
+  let lastAvatarSrc = '';
+  let lastAvatarEl = null;
+  let lastSidebarAccountsSig = '';
+  let lastSidebarAccountsEl = null;
+
   function renderAvatar() {
     const profile = store.state.profile || {};
     const name = (profile.name || '').trim();
@@ -512,11 +524,19 @@
     const initials = $('#avatarInitials');
     if (image && initials) {
       if (profile.avatar) {
-        image.src = profile.avatar;
+        if (lastAvatarEl !== image || lastAvatarSrc !== profile.avatar) {
+          image.src = profile.avatar;
+          lastAvatarEl = image;
+          lastAvatarSrc = profile.avatar;
+        }
         image.hidden = false;
         initials.hidden = true;
       } else {
-        image.removeAttribute('src');
+        if (lastAvatarSrc || lastAvatarEl !== image) {
+          image.removeAttribute('src');
+          lastAvatarEl = image;
+          lastAvatarSrc = '';
+        }
         image.hidden = true;
         initials.hidden = false;
         initials.textContent = initialsOf(name);
@@ -540,6 +560,14 @@
   function renderSidebarAccounts() {
     const select = $('#sidebarAccountSelect');
     if (!select) return;
+    const accounts = store.state.accounts;
+    let sig = store.state.activeAccountId + '\u0000';
+    for (let i = 0; i < accounts.length; i++) {
+      sig += accounts[i].id + '\u0001' + accounts[i].name + '\u0002';
+    }
+    if (lastSidebarAccountsEl === select && lastSidebarAccountsSig === sig) return;
+    lastSidebarAccountsEl = select;
+    lastSidebarAccountsSig = sig;
     renderAccountSelectOptions(select);
     if (NS.ui) NS.ui.syncSelect(select);
   }
@@ -597,8 +625,8 @@
     return reloadFromOtherTab();
   }
 
-  async function persist() {
-    const ok = await store.save();
+  async function persist(options) {
+    const ok = await store.save(options);
     if (!ok) {
       if (store.lastSaveConflict) {
         showSyncConflictBanner();
@@ -626,10 +654,12 @@
       (action && action.label ? '<button type="button" class="toast-action">' + U.escapeHtml(T(action.label)) + '</button>' : '');
     $('#toasts').appendChild(box);
     const life = action ? 8500 : 3400;
-    setTimeout(function () { box.classList.add('out'); }, life);
-    setTimeout(function () { box.remove(); }, life + 250);
+    const outTimer = setTimeout(function () { box.classList.add('out'); }, life);
+    const removeTimer = setTimeout(function () { box.remove(); }, life + 250);
     if (action) {
       box.querySelector('.toast-action').addEventListener('click', function () {
+        clearTimeout(outTimer);
+        clearTimeout(removeTimer);
         box.remove();
         action.onClick();
       });
@@ -638,54 +668,94 @@
 
   let datalistsCacheKey = '';
   let datalistsTradesRef = null;
+  let symbolCatalogCacheKey = '';
+  let symbolCatalogTradesRef = null;
+  let symbolCatalogCache = null;
+  let setupCatalogCacheKey = '';
+  let setupCatalogTradesRef = null;
+  let setupCatalogCache = null;
+
+  function tradeListCatalogKey(trades) {
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    const lang = NS.i18n && NS.i18n.lang ? NS.i18n.lang() : 'ru';
+    return [rev, store.state.activeAccountId, lang, trades.length, trades[0] && trades[0].id, trades[trades.length - 1] && trades[trades.length - 1].id].join('|');
+  }
 
   function getSymbolCatalog() {
     const trades = store.state.trades || [];
-    const userSymbols = trades.map(function (t) { return t.symbol; }).filter(Boolean);
-    if (NS.symbols && typeof NS.symbols.getCatalog === 'function') {
-      return NS.symbols.getCatalog(userSymbols);
+    const key = tradeListCatalogKey(trades);
+    if (symbolCatalogCache && symbolCatalogCacheKey === key && symbolCatalogTradesRef === trades) {
+      return symbolCatalogCache;
     }
-    return Array.from(new Set(
-      ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols)
-    )).sort().map(function (sym) {
-      return { symbol: sym, group: 'forex' };
-    });
+    const userSymbols = [];
+    for (let i = 0; i < trades.length; i++) {
+      if (trades[i] && trades[i].symbol) userSymbols.push(trades[i].symbol);
+    }
+    let result;
+    if (NS.symbols && typeof NS.symbols.getCatalog === 'function') {
+      result = NS.symbols.getCatalog(userSymbols);
+    } else {
+      result = Array.from(new Set(
+        ['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols)
+      )).sort().map(function (sym) {
+        return { symbol: sym, group: 'forex' };
+      });
+    }
+    symbolCatalogCacheKey = key;
+    symbolCatalogTradesRef = trades;
+    symbolCatalogCache = result;
+    return result;
   }
 
   function getSetupCatalog() {
     const trades = store.state.trades || [];
-    return Array.from(new Set(
-      NS.SETUPS.map(T).concat(trades.map(function (t) { return t.setup; }))
-        .filter(Boolean)
-    ));
+    const key = tradeListCatalogKey(trades);
+    if (setupCatalogCache && setupCatalogCacheKey === key && setupCatalogTradesRef === trades) {
+      return setupCatalogCache;
+    }
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < NS.SETUPS.length; i++) {
+      const label = T(NS.SETUPS[i]);
+      if (label && !seen.has(label)) { seen.add(label); out.push(label); }
+    }
+    for (let i = 0; i < trades.length; i++) {
+      const s = trades[i] && trades[i].setup;
+      if (s && !seen.has(s)) { seen.add(s); out.push(s); }
+    }
+    setupCatalogCacheKey = key;
+    setupCatalogTradesRef = trades;
+    setupCatalogCache = out;
+    return out;
   }
 
   function refreshDatalists() {
     const trades = store.state.trades;
-    const rev = store.cacheVersion ? store.cacheVersion() : 0;
-    const lang = NS.i18n && NS.i18n.lang ? NS.i18n.lang() : 'ru';
-    const key = [rev, store.state.activeAccountId, lang, trades.length, trades[0] && trades[0].id, trades[trades.length - 1] && trades[trades.length - 1].id].join('|');
+    const key = tradeListCatalogKey(trades);
     if (key === datalistsCacheKey && trades === datalistsTradesRef) return;
     datalistsCacheKey = key;
     datalistsTradesRef = trades;
 
-    const userSymbols = trades.map(function (t) { return t.symbol; }).filter(Boolean);
-    const symbols = (NS.symbols && typeof NS.symbols.allSymbols === 'function')
-      ? NS.symbols.allSymbols(userSymbols)
-      : Array.from(new Set(['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols))).sort();
-
-    const setups = getSetupCatalog();
-
+    const symInput = $('#tradeSymbol');
+    const setupInput = $('#tradeSetup');
     const symbolList = $('#symbolList');
-    if (symbolList) symbolList.innerHTML = symbols.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
+    if (symbolList && !(symInput && symInput._tjCombo)) {
+      const userSymbols = [];
+      for (let i = 0; i < trades.length; i++) {
+        if (trades[i] && trades[i].symbol) userSymbols.push(trades[i].symbol);
+      }
+      const symbols = (NS.symbols && typeof NS.symbols.allSymbols === 'function')
+        ? NS.symbols.allSymbols(userSymbols)
+        : Array.from(new Set(['EURUSD', 'GBPUSD', 'XAUUSD', 'BTCUSDT', 'NAS100', 'AAPL', 'TSLA', 'USDJPY'].concat(userSymbols))).sort();
+      symbolList.innerHTML = symbols.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
+    }
     const setupList = $('#setupList');
-    if (setupList) setupList.innerHTML = setups.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
-    if ($('#tradeSymbol') && $('#tradeSymbol')._tjCombo) {
-      $('#tradeSymbol')._tjCombo.refresh();
+    if (setupList && !(setupInput && setupInput._tjCombo)) {
+      const setups = getSetupCatalog();
+      setupList.innerHTML = setups.map(function (s) { return '<option value="' + U.escapeHtml(s) + '"></option>'; }).join('');
     }
-    if ($('#tradeSetup') && $('#tradeSetup')._tjCombo) {
-      $('#tradeSetup')._tjCombo.refresh();
-    }
+    if (symInput && symInput._tjCombo) symInput._tjCombo.refresh();
+    if (setupInput && setupInput._tjCombo) setupInput._tjCombo.refresh();
   }
 
   function splitTags(value) {
@@ -828,7 +898,7 @@
     const filtered = filterByRange(closedAll, range);
     const beforePnl = computeBeforePnl(closedAll, range);
     const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
-    const m = store.metrics(filtered, base);
+    const m = store.metrics(filtered, base, { sortedAsc: true });
     const result = { range: range, closedAll: closedAll, filtered: filtered, base: base, m: m };
     periodMetricsCache = { key: cacheKey, trades: trades, result: result };
     return result;
@@ -1028,59 +1098,100 @@
 
   function buildEquityPoints(closedAsc, base) {
     let balance = base;
-    const points = [{ label: T('Старт'), value: balance, meta: T('Начало периода') }];
+    const startPoint = { label: T('Старт'), value: balance, meta: T('Начало периода') };
+    const raw = [];
     if (state.dateMode === 'entry') {
-      store.sortTrades(closedAsc, 'asc').forEach(function (trade) {
+      const list = closedAsc || [];
+      for (let i = 0; i < list.length; i++) {
+        const trade = list[i];
         const pnl = store.tradePnl(trade);
-        if (pnl === null) return;
+        if (pnl === null) continue;
         balance += pnl;
-        points.push({
+        raw.push({
           label: trade.date || '',
           value: balance,
-          meta: (trade.symbol || '') + ' · ' + U.money(pnl, { sign: true })
+          symbol: trade.symbol || '',
+          pnl: pnl
         });
-      });
+      }
     } else {
-      store.pnlEventRows(closedAsc).forEach(function (event) {
+      const events = store.pnlEventRows(closedAsc);
+      for (let i = 0; i < events.length; i++) {
+        const event = events[i];
         balance += event.pnl;
-        points.push({
+        raw.push({
           label: event.date,
           value: balance,
-          meta: (event.trade ? event.trade.symbol : '') + ' · ' + U.money(event.pnl, { sign: true })
+          symbol: event.trade ? event.trade.symbol : '',
+          pnl: event.pnl
         });
-      });
+      }
     }
 
-    if (points.length > 260) {
+    let selected = raw;
+    if (raw.length + 1 > 260) {
       const byDay = new Map();
-      points.slice(1).forEach(function (point) { byDay.set(point.label, point); });
-      return [points[0]].concat(Array.from(byDay.values()));
+      for (let i = 0; i < raw.length; i++) byDay.set(raw[i].label, raw[i]);
+      selected = Array.from(byDay.values());
+    }
+    const points = new Array(selected.length + 1);
+    points[0] = startPoint;
+    for (let i = 0; i < selected.length; i++) {
+      const p = selected[i];
+      points[i + 1] = {
+        label: p.label,
+        value: p.value,
+        meta: p.symbol + ' · ' + U.money(p.pnl, { sign: true })
+      };
     }
     return points;
   }
 
   function dailySeries(trades, limit) {
     const map = new Map();
+    const listSrc = trades || [];
     if (state.dateMode === 'entry') {
-      (trades || []).forEach(function (trade) {
-        if (!trade || !trade.date) return;
+      for (let i = 0; i < listSrc.length; i++) {
+        const trade = listSrc[i];
+        if (!trade || !trade.date) continue;
         const pnl = store.tradePnl(trade);
-        if (pnl === null) return;
+        if (pnl === null) continue;
         let item = map.get(trade.date);
-        if (!item) { item = { value: 0, count: 0, trades: new Set() }; map.set(trade.date, item); }
+        if (!item) {
+          item = { value: pnl, count: 1, lastId: trade.id, trades: null };
+          map.set(trade.date, item);
+          continue;
+        }
         item.value += pnl;
-        if (!item.trades.has(trade.id)) { item.trades.add(trade.id); item.count++; }
-      });
-    } else {
-      (trades || []).forEach(function (trade) {
-        store.tradePnlEvents(trade).forEach(function (event) {
-          if (!event.date) return;
-          let item = map.get(event.date);
-          if (!item) { item = { value: 0, count: 0, trades: new Set() }; map.set(event.date, item); }
-          item.value += event.pnl;
+        if (item.trades) {
           if (!item.trades.has(trade.id)) { item.trades.add(trade.id); item.count++; }
-        });
-      });
+        } else if (trade.id !== item.lastId) {
+          item.trades = new Set([item.lastId, trade.id]);
+          item.count++;
+        }
+      }
+    } else {
+      for (let i = 0; i < listSrc.length; i++) {
+        const trade = listSrc[i];
+        const events = store.tradePnlEvents(trade);
+        for (let j = 0; j < events.length; j++) {
+          const event = events[j];
+          if (!event.date) continue;
+          let item = map.get(event.date);
+          if (!item) {
+            item = { value: event.pnl, count: 1, lastId: trade.id, trades: null };
+            map.set(event.date, item);
+            continue;
+          }
+          item.value += event.pnl;
+          if (item.trades) {
+            if (!item.trades.has(trade.id)) { item.trades.add(trade.id); item.count++; }
+          } else if (trade.id !== item.lastId) {
+            item.trades = new Set([item.lastId, trade.id]);
+            item.count++;
+          }
+        }
+      }
     }
     const list = Array.from(map.entries()).map(function (entry) {
       return {
@@ -1088,7 +1199,7 @@
         value: entry[1].value,
         meta: entry[1].count + ' ' + pluralTrades(entry[1].count)
       };
-    }).sort(function (a, b) { return a.label.localeCompare(b.label); });
+    }).sort(function (a, b) { return a.label < b.label ? -1 : (a.label > b.label ? 1 : 0); });
     return limit ? list.slice(-limit) : list;
   }
 
@@ -1241,13 +1352,26 @@
   }
 
   function renderRecentTrades() {
-    const recent = store.sortTrades(store.state.trades, 'desc').slice(0, 5);
+    const all = store.state.trades;
+    const recent = [];
+    for (let i = 0; i < all.length; i++) {
+      const trade = all[i];
+      const key = (trade.date || '') + ' ' + (trade.time || '00:00');
+      if (recent.length === 5 && key <= recent[4].key) continue;
+      let pos = recent.length;
+      while (pos > 0 && key > recent[pos - 1].key) pos--;
+      if (pos < 5) {
+        recent.splice(pos, 0, { trade: trade, key: key });
+        if (recent.length > 5) recent.pop();
+      }
+    }
+    const top = recent.map(function (entry) { return entry.trade; });
     const container = $('#recentTrades');
-    if (!recent.length) {
+    if (!top.length) {
       container.innerHTML = '<div class="mini-empty">Пока нет сделок.<br>Добавьте первую — и здесь появится история.</div>';
       return;
     }
-    container.innerHTML = recent.map(function (trade) {
+    container.innerHTML = top.map(function (trade) {
       const status = store.tradeStatus(trade);
       const pnl = store.tradePnl(trade);
       const r = store.tradeR(trade);
@@ -1363,16 +1487,28 @@
     return getFilteredTradesWithTotals().list;
   }
 
+  const tradeSearchCache = new WeakMap();
+
+  function tradeSearchHaystack(trade, lang) {
+    const cached = tradeSearchCache.get(trade);
+    const date = trade.date || '';
+    const time = trade.time || '';
+    if (cached && cached.lang === lang && cached.date === date && cached.time === time) return cached.hay;
+    const emotion = U.emotionMeta(trade.emotion).label;
+    const hay = [trade.symbol, trade.setup, trade.notes, trade.tags.join(' '), emotion, date, time].join(' ').toLowerCase();
+    tradeSearchCache.set(trade, { lang: lang, date: date, time: time, hay: hay });
+    return hay;
+  }
+
   function computeFilteredTrades() {
     const filters = state.filters;
     let list = store.state.trades.slice();
 
     if (filters.search) {
       const query = filters.search.toLowerCase();
+      const lang = NS.i18n && NS.i18n.lang ? NS.i18n.lang() : 'ru';
       list = list.filter(function (trade) {
-        const emotion = U.emotionMeta(trade.emotion).label;
-        const haystack = [trade.symbol, trade.setup, trade.notes, trade.tags.join(' '), emotion, trade.date, trade.time].join(' ').toLowerCase();
-        return haystack.indexOf(query) !== -1;
+        return tradeSearchHaystack(trade, lang).indexOf(query) !== -1;
       });
     }
 
@@ -1452,13 +1588,33 @@
 
   let lastSetupsSelect = null;
   let lastSetupsKey = '';
+  let lastSetupsSourceKey = '';
+  let lastSetupsTradesRef = null;
+  let lastSetupsList = [];
 
   function populateSetupFilter() {
     const select = $('#filterSetup');
-    const collator = getCollator();
-    const setups = Array.from(new Set(store.state.trades.map(function (t) { return t.setup; }).filter(function (s) { return !!s; })))
-      .sort(function (a, b) { return collator.compare(a, b); });
-    const cacheKey = U.locale() + '\u0000' + setups.join('\u0000');
+    const trades = store.state.trades;
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    const loc = U.locale();
+    const srcKey = [rev, store.state.activeAccountId, loc, trades.length, trades[0] && trades[0].id, trades[trades.length - 1] && trades[trades.length - 1].id].join('|');
+    let setups;
+    if (lastSetupsTradesRef === trades && lastSetupsSourceKey === srcKey) {
+      setups = lastSetupsList;
+    } else {
+      const collator = getCollator();
+      const seen = new Set();
+      setups = [];
+      for (let i = 0; i < trades.length; i++) {
+        const s = trades[i] && trades[i].setup;
+        if (s && !seen.has(s)) { seen.add(s); setups.push(s); }
+      }
+      setups.sort(function (a, b) { return collator.compare(a, b); });
+      lastSetupsTradesRef = trades;
+      lastSetupsSourceKey = srcKey;
+      lastSetupsList = setups;
+    }
+    const cacheKey = loc + '\u0000' + setups.join('\u0000');
     const current = state.filters.setup;
     if (lastSetupsSelect !== select || lastSetupsKey !== cacheKey) {
       let html = '<option value="all">Все сетапы</option>';
@@ -1479,6 +1635,28 @@
   }
 
   let thumbHydrationToken = 0;
+  const SHOT_CACHE_MAX = 40;
+  const shotSourceCache = new Map();
+
+  function cachedScreenshotSource(src) {
+    if (!src) return Promise.resolve(null);
+    if (shotSourceCache.has(src)) {
+      const hit = shotSourceCache.get(src);
+      shotSourceCache.delete(src);
+      shotSourceCache.set(src, hit);
+      return Promise.resolve(hit);
+    }
+    return store.screenshotSource(src).then(function (resolved) {
+      if (resolved) {
+        shotSourceCache.set(src, resolved);
+        if (shotSourceCache.size > SHOT_CACHE_MAX) {
+          const oldest = shotSourceCache.keys().next().value;
+          shotSourceCache.delete(oldest);
+        }
+      }
+      return resolved;
+    });
+  }
 
   function tradeRowHtml(trade) {
     const status = store.tradeStatus(trade);
@@ -1526,11 +1704,17 @@
   function hydrateTradeThumbnails(trades) {
     const token = ++thumbHydrationToken;
     const byId = new Map(trades.map(function (trade) { return [trade.id, trade]; }));
-    $$('#tradesTbody [data-open-shot]').forEach(function (button) {
+    const buttons = $$('#tradesTbody [data-open-shot]');
+    if (!buttons.length) return;
+    let cursor = 0;
+    const concurrency = Math.min(6, buttons.length);
+    function worker() {
+      if (token !== thumbHydrationToken || cursor >= buttons.length) return;
+      const button = buttons[cursor++];
       const trade = byId.get(button.dataset.openShot);
       const shots = store.tradeScreenshots(trade);
-      if (!shots.length) return;
-      store.screenshotSource(shots[0].src).then(function (source) {
+      if (!shots.length) { worker(); return; }
+      cachedScreenshotSource(shots[0].src).then(function (source) {
         if (token !== thumbHydrationToken || !source || !document.contains(button)) return;
         const image = document.createElement('img');
         image.src = source;
@@ -1544,8 +1728,9 @@
           badge.textContent = String(shots.length);
           button.appendChild(badge);
         }
-      }).catch(function () { /* the placeholder stays */ });
-    });
+      }).catch(function () { /* the placeholder stays */ }).then(worker, worker);
+    }
+    for (let i = 0; i < concurrency; i++) worker();
   }
 
   function pagerHtml(page, totalPages) {
@@ -1666,39 +1851,30 @@
     $('#calWeekdays').innerHTML = U.weekdayLabels().map(function (label) { return '<span>' + label + '</span>'; }).join('');
 
     const dayMap = store.dayPnlMap(store.state.trades);
-    const monthTradePnl = new Map();
-    store.state.trades.forEach(function (trade) {
-      let tradeMonthPnl = 0;
-      let hasMonthEvent = false;
-      store.tradePnlEvents(trade).forEach(function (event) {
-        if ((event.date || '').slice(0, 7) !== prefix) return;
-        tradeMonthPnl += event.pnl;
-        hasMonthEvent = true;
-      });
-      if (hasMonthEvent) monthTradePnl.set(trade.id, tradeMonthPnl);
-    });
-    const monthTradeValues = Array.from(monthTradePnl.values());
-    const monthTradeCount = monthTradeValues.length;
-    const monthWins = monthTradeValues.filter(function (value) { return value > 0.004; }).length;
+    const monthSummary = store.monthRealizedSummary(store.state.trades, prefix);
+    const monthTradeCount = monthSummary.count;
+    const monthWins = monthSummary.wins;
     const monthWinRate = monthTradeCount ? (monthWins / monthTradeCount) * 100 : 0;
 
-    const monthKeys = Array.from(dayMap.keys()).filter(function (key) {
-      return key.slice(0, 7) === prefix && dayMap.get(key).realizedCount > 0;
+    const monthKeys = [];
+    dayMap.forEach(function (info, key) {
+      if (key.slice(0, 7) === prefix && info.realizedCount > 0) monthKeys.push(key);
     });
-    const monthPnl = monthKeys.reduce(function (sum, key) {
-      return sum + dayMap.get(key).pnl;
-    }, 0);
+    let monthPnl = 0;
     let bestDay = null;
-    monthKeys.forEach(function (key) {
+    for (let i = 0; i < monthKeys.length; i++) {
+      const key = monthKeys[i];
       const value = dayMap.get(key).pnl;
+      monthPnl += value;
       if (!bestDay || value > bestDay.value) bestDay = { date: key, value: value };
-    });
+    }
 
-    const notesByDate = {};
-    store.state.notes.forEach(function (note) {
-      if (!notesByDate[note.date]) notesByDate[note.date] = [];
-      notesByDate[note.date].push(note);
-    });
+    const notesByDate = Object.create(null);
+    const allNotes = store.state.notes;
+    for (let i = 0; i < allNotes.length; i++) {
+      const d = allNotes[i].date;
+      if (d) notesByDate[d] = true;
+    }
 
     const dayValues = monthKeys.map(function (key) { return dayMap.get(key).pnl; });
 
@@ -1727,7 +1903,7 @@
       const dayPnl = dayInfo ? dayInfo.pnl : 0;
       const count = dayInfo ? dayInfo.count : 0;
       const realizedCount = dayInfo ? (dayInfo.realizedCount || 0) : 0;
-      const hasNote = notesByDate[iso] && notesByDate[iso].length > 0;
+      const hasNote = !!notesByDate[iso];
       const ratio = maxAbs > 0 ? Math.abs(dayPnl) / maxAbs : 0;
 
       const classes = ['cal-day'];
@@ -1777,16 +1953,17 @@
     const dayInfo = store.dayPnlMap(store.state.trades).get(day) || { pnl: 0, count: 0, realizedCount: 0 };
     const dayPnl = dayInfo.pnl;
     const dayEventPnl = store.dayEventPnlMap(store.state.trades, day);
-    const dayTrades = store.state.trades
-      .filter(function (trade) {
-        return trade.date === day || dayEventPnl.has(trade.id);
-      })
-      .sort(function (a, b) { return (a.time || '').localeCompare(b.time || ''); });
+    const dayTrades = store.dayTrades(store.state.trades, day)
+      .slice()
+      .sort(function (a, b) { return (a.time || '') < (b.time || '') ? -1 : ((a.time || '') > (b.time || '') ? 1 : 0); });
     const closedTrades = dayTrades.filter(function (trade) { return dayEventPnl.has(trade.id); });
 
     const dayNotes = store.state.notes
       .filter(function (note) { return note.date === day; })
-      .sort(function (a, b) { return String(b.createdAt).localeCompare(String(a.createdAt)); });
+      .sort(function (a, b) {
+        const sa = String(a.createdAt), sb = String(b.createdAt);
+        return sb < sa ? -1 : (sb > sa ? 1 : 0);
+      });
 
     const wins = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) > 0.004; }).length;
     const losses = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) < -0.004; }).length;
@@ -1841,9 +2018,9 @@
     const targetDay = U.validDateISO(day) || todayInAccount();
     const dayInfo = store.dayPnlMap(store.state.trades).get(targetDay) || { pnl: 0, count: 0, realizedCount: 0 };
     const dayEventPnl = store.dayEventPnlMap(store.state.trades, targetDay);
-    const dayTrades = store.state.trades
-      .filter(function (trade) { return trade.date === targetDay || dayEventPnl.has(trade.id); })
-      .sort(function (a, b) { return (a.time || '').localeCompare(b.time || ''); });
+    const dayTrades = store.dayTrades(store.state.trades, targetDay)
+      .slice()
+      .sort(function (a, b) { return (a.time || '') < (b.time || '') ? -1 : ((a.time || '') > (b.time || '') ? 1 : 0); });
     const closedTrades = dayTrades.filter(function (trade) { return dayEventPnl.has(trade.id); });
     const wins = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) > 0.004; }).length;
     const losses = closedTrades.filter(function (trade) { return dayEventPnl.get(trade.id) < -0.004; }).length;
@@ -1928,7 +2105,12 @@
     renderPeriodComparison(data);
     const hasR = m.rCount > 0;
 
-    const ddSeries = store.drawdownSeries(data.filtered, data.base, { byEntry: state.dateMode === 'entry' });
+    const ddSeries = store.drawdownSeries(data.filtered, data.base, {
+      byEntry: state.dateMode === 'entry',
+      events: m._events,
+      sortedAsc: true,
+      maxPoints: 400
+    });
     lastAnalyticsDrawdown = ddSeries;
     if (NS.charts && $('#drawdownChart')) {
       NS.charts.drawdown($('#drawdownChart'), ddSeries.points, { emptyText: T('Нет данных о просадках за период') });
@@ -1947,7 +2129,20 @@
       }
     }
 
-    $('#insights').innerHTML = buildInsights(m).map(function (insight) {
+    // Compute shared groupings once per Analytics render instead of repeating groupRows in insights/cards/tables.
+    const setupGroups = store.groupRows(rows, function (t) { return t.setup || '__EMPTY__'; });
+    const weekdayGroups = groupByDateAxis(rows, function (d) {
+      return U.validDateISO(d) ? String(U.weekdayIndex(d)) : '';
+    });
+    const emotionGroups = store.groupRows(rows, function (t) { return t.emotion || '—'; });
+    const sideGroups = store.groupRows(rows, function (t) { return t.side; });
+
+    $('#insights').innerHTML = buildInsights(m, {
+      setups: setupGroups,
+      weekdays: weekdayGroups,
+      emotions: emotionGroups,
+      sides: sideGroups
+    }).map(function (insight) {
       return '<div class="insight ' + (insight.tone || '') + '"><span class="insight-ico">' + insight.icon + '</span><span>' + insight.text + '</span></div>';
     }).join('');
 
@@ -2006,22 +2201,19 @@
     }).join('');
 
     renderHistogram(rows);
-    renderSideBreakdown(rows);
+    renderSideBreakdown(rows, sideGroups);
 
     renderBreakdown($('#symbolBreakdown'), store.groupRows(rows, function (t) { return t.symbol; }), {
       labelSkip: true,
       empty: 'Нет сделок за период'
     });
 
-    renderBreakdown($('#setupBreakdown'), store.groupRows(rows, function (t) { return t.setup || '__EMPTY__'; }), {
+    renderBreakdown($('#setupBreakdown'), setupGroups, {
       labelSkip: function (key) { return key !== '__EMPTY__'; },
       labelFn: function (key) { return key === '__EMPTY__' ? T('Без сетапа') : key; },
       empty: 'Сетапы не указаны'
     });
 
-    const weekdayGroups = groupByDateAxis(rows, function (d) {
-      return U.validDateISO(d) ? String(U.weekdayIndex(d)) : '';
-    });
     const weekdayMap = {};
     weekdayGroups.forEach(function (group) { weekdayMap[group.key] = group; });
     const weekdays = NS.WEEKDAY_LABELS.map(function (label, index) {
@@ -2032,7 +2224,7 @@
     });
     renderBreakdown($('#weekdayBreakdown'), weekdays, { preserveOrder: true, empty: 'Нет сделок за период' });
 
-    renderBreakdown($('#emotionBreakdown'), store.groupRows(rows, function (t) { return t.emotion || '—'; }), {
+    renderBreakdown($('#emotionBreakdown'), emotionGroups, {
       labelFn: function (key) {
         const meta = U.emotionMeta(key);
         return meta.emoji + ' ' + meta.label;
@@ -2047,7 +2239,7 @@
     renderBreakdown($('#sessionBreakdown'), sessionGroups, { preserveOrder: true, labelSkip: true, empty: 'Нет сделок за период' });
 
     renderQuality(m);
-    renderSetupTable(rows);
+    renderSetupTable(rows, setupGroups);
     renderMonthTable(rows);
     renderTagTable(rows);
   }
@@ -2518,8 +2710,8 @@
     };
   }
 
-  function buildPeriodReportHtml(rangeOverride) {
-    const report = buildPeriodReportData(rangeOverride);
+  function buildPeriodReportHtml(rangeOverride, prebuiltReport) {
+    const report = prebuiltReport || buildPeriodReportData(rangeOverride);
     const kpisHtml = report.kpis.map(function (item) {
       return '<div class="report-kpi"><span>' + U.escapeHtml(item.label) + '</span>' +
         '<strong class="' + (item.tone || '') + '">' + U.escapeHtml(item.value) + '</strong>' +
@@ -2591,10 +2783,8 @@
   function refreshPeriodReportPreview() {
     renderReportControls();
     const body = $('#reportPreviewBody');
-    const sheet = $('#printReport');
-    const html = buildPeriodReportHtml();
-    if (body) body.innerHTML = html;
-    if (sheet) sheet.innerHTML = html;
+    const report = buildPeriodReportData();
+    if (body) body.innerHTML = buildPeriodReportHtml(null, report);
   }
 
   function openPeriodReport() {
@@ -2602,8 +2792,6 @@
     state.reportFrom = state.periodFrom || '';
     state.reportTo = state.periodTo || '';
     refreshPeriodReportPreview();
-    const modal = $('#reportModal');
-    if (modal && NS.ui) NS.ui.refresh(modal);
     openModal('reportModal', '#downloadReportPdfBtn');
   }
 
@@ -2662,14 +2850,16 @@
     }
   }
 
-  function buildInsights(m) {
+  function buildInsights(m, shared) {
     if (!m.count) {
       return [{ tone: '', icon: '💡', text: T('Пока нет закрытых сделок за выбранный период. Добавьте сделки — и здесь появятся закономерности вашей торговли.') }];
     }
     const out = [];
     const rows = m.rows;
-    const setups = store.groupRows(rows, function (t) { return t.setup || T('Без сетапа'); })
+    const rawSetups = (shared && shared.setups) || store.groupRows(rows, function (t) { return t.setup || '__EMPTY__'; });
+    const setups = rawSetups
       .filter(function (g) { return g.count >= 3; })
+      .map(function (g) { return g.key === '__EMPTY__' ? Object.assign({}, g, { key: T('Без сетапа') }) : g; })
       .sort(function (a, b) { return b.pnl - a.pnl; });
 
     if (setups.length) {
@@ -2702,9 +2892,9 @@
       }
     }
 
-    const weekdayGroups = groupByDateAxis(rows, function (d) {
+    const weekdayGroups = ((shared && shared.weekdays) || groupByDateAxis(rows, function (d) {
       return U.validDateISO(d) ? String(U.weekdayIndex(d)) : '';
-    })
+    }))
       .filter(function (group) { return group.key !== '—' && group.count >= 2; })
       .sort(function (a, b) { return a.pnl - b.pnl; });
     if (weekdayGroups.length > 1) {
@@ -2723,7 +2913,7 @@
       }
     }
 
-    const emotions = store.groupRows(rows, function (t) { return t.emotion || '—'; })
+    const emotions = ((shared && shared.emotions) || store.groupRows(rows, function (t) { return t.emotion || '—'; }))
       .filter(function (g) { return g.count >= 3; })
       .sort(function (a, b) { return a.pnl - b.pnl; });
     if (emotions.length) {
@@ -2742,7 +2932,7 @@
       }
     }
 
-    const sides = store.groupRows(rows, function (t) { return t.side; });
+    const sides = (shared && shared.sides) || store.groupRows(rows, function (t) { return t.side; });
     const longGroup = sides.find(function (g) { return g.key === 'long'; });
     const shortGroup = sides.find(function (g) { return g.key === 'short'; });
     if (longGroup && shortGroup && longGroup.count >= 3 && shortGroup.count >= 3) {
@@ -2834,8 +3024,8 @@
     }).join('');
   }
 
-  function renderSideBreakdown(rows) {
-    const groups = store.groupRows(rows, function (t) { return t.side; });
+  function renderSideBreakdown(rows, sharedSides) {
+    const groups = sharedSides || store.groupRows(rows, function (t) { return t.side; });
     const longGroup = groups.find(function (g) { return g.key === 'long'; }) || { count: 0, pnl: 0, winRate: 0 };
     const shortGroup = groups.find(function (g) { return g.key === 'short'; }) || { count: 0, pnl: 0, winRate: 0 };
 
@@ -2920,27 +3110,41 @@
     }).join('');
   }
 
+  const monthKeyFmtCache = new Map();
+
   function formatMonthKey(key) {
     if (!/^\d{4}-\d{2}$/.test(key || '')) return key || '—';
-    const parts = key.split('-').map(Number);
-    const dt = new Date(Date.UTC(parts[0], parts[1] - 1, 1));
-    const locale = NS.i18n && NS.i18n.locale ? NS.i18n.locale() : 'ru-RU';
+    const year = Number(key.slice(0, 4));
+    const month = Number(key.slice(5, 7));
+    const dt = new Date(Date.UTC(year, month - 1, 1));
+    const loc = NS.i18n && NS.i18n.locale ? NS.i18n.locale() : 'ru-RU';
     try {
-      return U.capitalize(new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(dt));
+      let fmt = monthKeyFmtCache.get(loc);
+      if (!fmt) {
+        fmt = new Intl.DateTimeFormat(loc, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+        monthKeyFmtCache.set(loc, fmt);
+      }
+      return U.capitalize(fmt.format(dt));
     } catch (err) {
       return key;
     }
   }
 
-  function renderSetupTable(rows) {
-    const groups = store.groupRows(rows, function (t) { return t.setup || '__EMPTY__'; })
+  function renderSetupTable(rows, sharedSetups) {
+    const groups = (sharedSetups || store.groupRows(rows, function (t) { return t.setup || '__EMPTY__'; }))
+      .slice()
       .sort(function (a, b) { return b.pnl - a.pnl; });
     renderStatsTable($('#setupTableBody'), groups, 'Нет данных за период', { emptyKeyLabel: 'Без сетапа' });
   }
 
   function renderMonthTable(rows) {
     const groups = groupByDateAxis(rows, function (d) { return (d || '').slice(0, 7) || '__EMPTY__'; })
-      .sort(function (a, b) { return b.key.localeCompare(a.key); });
+      .sort(function (a, b) {
+        if (a.key === '__EMPTY__' || b.key === '__EMPTY__') {
+          return a.key === b.key ? 0 : (a.key === '__EMPTY__' ? 1 : -1);
+        }
+        return b.key < a.key ? -1 : (b.key > a.key ? 1 : 0);
+      });
     renderStatsTable($('#monthTableBody'), groups, 'Нет данных за период', {
       emptyKeyLabel: 'Без даты',
       format: function (key, isEmpty) { return isEmpty ? T('Без даты') : formatMonthKey(key); },
@@ -2959,15 +3163,26 @@
      Journal
      ============================================================ */
 
+  let lastJournalMoodLang = '';
+  let lastJournalMoodEl = null;
+  let lastJournalTagsKey = '';
+  let lastJournalTagsEl = null;
+  let lastJournalTagsList = [];
+
   function fillJournalFilterOptions(notes) {
     const moodSel = $('#journalMoodFilter');
+    const lang = NS.i18n && NS.i18n.lang ? NS.i18n.lang() : 'ru';
     if (moodSel) {
       const currentMood = state.journalFilters.mood;
       const moods = Object.keys(NS.MOODS || {});
-      moodSel.innerHTML = '<option value="all">' + T('Все настроения') + '</option>' + moods.map(function (key) {
-        const meta = U.moodMeta(key);
-        return '<option value="' + U.escapeHtml(key) + '">' + U.escapeHtml(meta.emoji + ' ' + meta.label) + '</option>';
-      }).join('');
+      if (lastJournalMoodEl !== moodSel || lastJournalMoodLang !== lang) {
+        moodSel.innerHTML = '<option value="all">' + T('Все настроения') + '</option>' + moods.map(function (key) {
+          const meta = U.moodMeta(key);
+          return '<option value="' + U.escapeHtml(key) + '">' + U.escapeHtml(meta.emoji + ' ' + meta.label) + '</option>';
+        }).join('');
+        lastJournalMoodEl = moodSel;
+        lastJournalMoodLang = lang;
+      }
       moodSel.value = (currentMood !== 'all' && moods.indexOf(currentMood) !== -1) ? currentMood : 'all';
       state.journalFilters.mood = moodSel.value;
       if (NS.ui) NS.ui.syncSelect(moodSel);
@@ -2977,14 +3192,23 @@
     if (tagSel) {
       const currentTag = state.journalFilters.tag;
       const tagsSet = new Set();
-      (notes || []).forEach(function (note) {
-        (note.tags || []).forEach(function (tag) { if (tag) tagsSet.add(tag); });
-      });
+      const noteList = notes || [];
+      for (let i = 0; i < noteList.length; i++) {
+        const nt = noteList[i].tags;
+        if (!nt) continue;
+        for (let j = 0; j < nt.length; j++) if (nt[j]) tagsSet.add(nt[j]);
+      }
       const tags = Array.from(tagsSet).sort();
-      tagSel.innerHTML = '<option value="all">' + T('Все теги') + '</option>' + tags.map(function (tag) {
-        return '<option data-i18n-skip value="' + U.escapeHtml(tag) + '">' + U.escapeHtml(tag) + '</option>';
-      }).join('');
-      if (currentTag !== 'all' && tags.indexOf(currentTag) === -1) {
+      const tagsKey = lang + '\u0000' + tags.join('\u0000');
+      if (lastJournalTagsEl !== tagSel || lastJournalTagsKey !== tagsKey) {
+        tagSel.innerHTML = '<option value="all">' + T('Все теги') + '</option>' + tags.map(function (tag) {
+          return '<option data-i18n-skip value="' + U.escapeHtml(tag) + '">' + U.escapeHtml(tag) + '</option>';
+        }).join('');
+        lastJournalTagsEl = tagSel;
+        lastJournalTagsKey = tagsKey;
+        lastJournalTagsList = tags;
+      }
+      if (currentTag !== 'all' && lastJournalTagsList.indexOf(currentTag) === -1) {
         state.journalFilters.tag = 'all';
         tagSel.value = 'all';
       } else {
@@ -2994,10 +3218,22 @@
     }
   }
 
-  function getFilteredNotes(notes) {
-    const sorted = (notes || store.state.notes).slice().sort(function (a, b) {
-      return (b.date + String(b.createdAt)).localeCompare(a.date + String(a.createdAt));
-    });
+  function sortNotesDesc(notes) {
+    const src = notes || [];
+    const list = src.slice();
+    if (list.length <= 1) return list;
+    const decorated = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      decorated[i] = { note: n, key: (n.date || '') + String(n.createdAt || '') };
+    }
+    decorated.sort(function (a, b) { return b.key < a.key ? -1 : (b.key > a.key ? 1 : 0); });
+    for (let i = 0; i < list.length; i++) list[i] = decorated[i].note;
+    return list;
+  }
+
+  function getFilteredNotes(notes, options) {
+    const sorted = options && options.alreadySorted ? (notes || []) : sortNotesDesc(notes || store.state.notes);
     const q = (state.journalFilters.search || '').trim().toLowerCase();
     const mood = state.journalFilters.mood;
     const tag = state.journalFilters.tag;
@@ -3027,11 +3263,9 @@
   }
 
   function renderJournal() {
-    const notes = store.state.notes.slice().sort(function (a, b) {
-      return (b.date + String(b.createdAt)).localeCompare(a.date + String(a.createdAt));
-    });
+    const notes = sortNotesDesc(store.state.notes);
     fillJournalFilterOptions(notes);
-    const filtered = getFilteredNotes(notes);
+    const filtered = getFilteredNotes(notes, { alreadySorted: true });
     const countLabel = $('#journalCountLabel');
     if (countLabel) {
       countLabel.textContent = notes.length
@@ -3524,6 +3758,11 @@
     renderAppearance();
   }
 
+  let lastSwatchesEl = null;
+  let lastSwatchesLang = '';
+  let lastPresetsEl = null;
+  let lastPresetsLang = '';
+
   function renderAppearance() {
     if (!NS.prefs) return;
     const prefs = NS.prefs.get();
@@ -3531,6 +3770,7 @@
     const accent = prefs.accent || base.accent;
     const bg = prefs.bg || base.bg;
     const panel = prefs.panel || base.panel;
+    const lang = prefs.lang || 'ru';
 
     $$('#languageSegmented [data-lang-option]').forEach(function (button) {
       button.classList.toggle('active', button.dataset.langOption === prefs.lang);
@@ -3546,36 +3786,51 @@
 
     const swatches = $('#accentSwatches');
     if (swatches) {
-      swatches.innerHTML = NS.prefs.ACCENTS.map(function (item) {
-        return '<button type="button" class="swatch" data-accent-value="' + item.color + '"' +
-          ' style="background:' + item.color + '" aria-label="' + U.escapeHtml(T(item.label)) + '" title="' + U.escapeHtml(T(item.label)) + '"></button>';
-      }).join('');
+      if (lastSwatchesEl !== swatches || lastSwatchesLang !== lang || !swatches.children || !swatches.children.length) {
+        swatches.innerHTML = NS.prefs.ACCENTS.map(function (item) {
+          return '<button type="button" class="swatch" data-accent-value="' + item.color + '"' +
+            ' style="background:' + item.color + '" aria-label="' + U.escapeHtml(T(item.label)) + '" title="' + U.escapeHtml(T(item.label)) + '"></button>';
+        }).join('');
+        lastSwatchesEl = swatches;
+        lastSwatchesLang = lang;
+      }
+      const accentLow = accent.toLowerCase();
       $$('.swatch', swatches).forEach(function (button) {
-        button.classList.toggle('active', button.dataset.accentValue.toLowerCase() === accent.toLowerCase());
+        button.classList.toggle('active', button.dataset.accentValue.toLowerCase() === accentLow);
       });
     }
     const accentInput = $('#accentColor');
-    if (accentInput) accentInput.value = accent;
+    if (accentInput && accentInput.value !== accent) accentInput.value = accent;
     const bgInput = $('#bgColor');
-    if (bgInput) bgInput.value = bg;
+    if (bgInput && bgInput.value !== bg) bgInput.value = bg;
     const panelInput = $('#panelColor');
-    if (panelInput) panelInput.value = panel;
+    if (panelInput && panelInput.value !== panel) panelInput.value = panel;
 
     const presetBox = $('#themePresets');
     if (presetBox) {
       const activeId = prefs.preset || findMatchingPresetId(prefs.theme, accent, bg, panel);
-      presetBox.innerHTML = NS.prefs.PRESETS.map(function (item) {
-        const active = item.id === activeId;
-        const preview = '--preset-bg:' + item.bg + ';--preset-panel:' + item.panel + ';--preset-accent:' + item.accent;
-        return '<button type="button" class="preset-card' + (active ? ' active' : '') + '"' +
-          ' data-preset-id="' + item.id + '" aria-pressed="' + (active ? 'true' : 'false') + '"' +
-          ' title="' + U.escapeHtml(T(item.label)) + '" style="' + preview + '">' +
-          '<span class="preset-preview" aria-hidden="true"><i></i><i></i><i></i></span>' +
-          '<span class="preset-name"><span>' + U.escapeHtml(T(item.label)) + '</span>' +
-          '<svg class="preset-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" ' +
-          'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>' +
-          '</span></button>';
-      }).join('');
+      if (lastPresetsEl !== presetBox || lastPresetsLang !== lang || !presetBox.children || !presetBox.children.length) {
+        presetBox.innerHTML = NS.prefs.PRESETS.map(function (item) {
+          const active = item.id === activeId;
+          const preview = '--preset-bg:' + item.bg + ';--preset-panel:' + item.panel + ';--preset-accent:' + item.accent;
+          return '<button type="button" class="preset-card' + (active ? ' active' : '') + '"' +
+            ' data-preset-id="' + item.id + '" aria-pressed="' + (active ? 'true' : 'false') + '"' +
+            ' title="' + U.escapeHtml(T(item.label)) + '" style="' + preview + '">' +
+            '<span class="preset-preview" aria-hidden="true"><i></i><i></i><i></i></span>' +
+            '<span class="preset-name"><span>' + U.escapeHtml(T(item.label)) + '</span>' +
+            '<svg class="preset-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" ' +
+            'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>' +
+            '</span></button>';
+        }).join('');
+        lastPresetsEl = presetBox;
+        lastPresetsLang = lang;
+      } else {
+        $$('.preset-card', presetBox).forEach(function (button) {
+          const active = button.dataset.presetId === activeId;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
     }
   }
 
@@ -3594,8 +3849,8 @@
   function saveAppearance(patch, redraw) {
     if (!NS.prefs) return;
     NS.prefs.save(patch);
-    renderAppearance();
     if (redraw) renderCurrentView();
+    if (!redraw || state.view !== 'settings') renderAppearance();
   }
 
   function renderStorageMeter(size, limit) {
@@ -3990,16 +4245,16 @@
     }
     upscaleUi.syncing = true;
     if (options.manual) setUpscaleStatusText(T('Синхронизация сделок Upscale…'));
-    renderUpscaleSettings();
+    if (state.view === 'settings') renderUpscaleSettings();
     try {
       const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId, { syncBalance: true });
       const nowIso = new Date().toISOString();
       setUpscaleConfigForAccount(tjAccountId, { lastSyncAt: nowIso });
       if (result.changed) {
-        const saved = await persist();
+        const saved = await persist({ skipGc: true });
         if (saved && store.state.activeAccountId === tjAccountId) renderAll();
       } else if (options.manual) {
-        await persist();
+        await persist({ skipGc: true, keepCache: true });
       }
       let summary;
       if (result.added || result.updated) {
@@ -4025,7 +4280,7 @@
       return null;
     } finally {
       upscaleUi.syncing = false;
-      if (store.state.activeAccountId === tjAccountId) {
+      if (store.state.activeAccountId === tjAccountId && state.view === 'settings') {
         renderUpscaleSettings();
       }
     }
@@ -4563,7 +4818,8 @@
 
     const prevActive = store.activeAccount();
     const prevSettings = prevActive ? JSON.parse(JSON.stringify(prevActive.settings)) : null;
-    const prevTrades = prevActive ? JSON.parse(JSON.stringify(prevActive.trades)) : null;
+    const timezoneChanged = prevActive && prevActive.settings && prevActive.settings.timezone !== timezone;
+    const prevTrades = (prevActive && timezoneChanged) ? JSON.parse(JSON.stringify(prevActive.trades)) : null;
     const prevDemo = store.state.demo;
     const prevSelectedDay = state.selectedDay;
 
@@ -4583,7 +4839,7 @@
     state.selectedDay = todayInAccount();
     store.state.demo = false;
     applyCurrency();
-    const ok = await persist();
+    const ok = await persist({ skipGc: true });
     if (!ok) {
       if (prevActive && prevSettings) {
         prevActive.settings = prevSettings;
@@ -4613,7 +4869,7 @@
       name: name,
       avatar: state.profileAvatarDraft || ''
     };
-    const ok = await persist();
+    const ok = await persist({ skipGc: true, keepCache: true });
     if (!ok) {
       store.state.profile = prevProfile;
       renderSidebar();
@@ -5052,16 +5308,18 @@
       : { closed: 'Закрыта', partial: 'Частично закрыта', open: 'Открыта' };
     trades.forEach(function (trade) {
       const emotion = U.emotionMeta(trade.emotion);
-      const pnl = store.hasRealized(trade) ? store.tradePnl(trade) : null;
-      const r = store.hasRealized(trade) ? store.tradeR(trade) : null;
+      const pnl = store.tradePnl(trade);
+      const r = pnl !== null ? store.tradeR(trade) : null;
       const status = store.tradeStatus(trade);
+      const weighted = store.weightedExit(trade);
+      const rem = store.remainingQty(trade);
       const row = [
         csvText(trade.date),
         csvText(trade.time),
         csvText(trade.symbol),
         csvText(trade.side === 'long' ? 'Long' : 'Short'),
         plainNumber(trade.entry),
-        store.weightedExit(trade) === null ? '' : plainNumber(store.weightedExit(trade)),
+        weighted === null ? '' : plainNumber(weighted),
         trade.stop === null ? '' : plainNumber(trade.stop),
         trade.currentStop === null ? '' : plainNumber(trade.currentStop),
         trade.target === null ? '' : plainNumber(trade.target),
@@ -5070,7 +5328,7 @@
         plainNumber(trade.fees),
         csvText(entriesForCsv(trade)),
         csvText(exitsForCsv(trade)),
-        store.remainingQty(trade) === null ? '' : plainNumber(store.remainingQty(trade)),
+        rem === null ? '' : plainNumber(rem),
         csvText(statusLabels[status] || status),
         pnl === null ? '' : csvNumber(pnl, 2),
         r === null ? '' : csvNumber(r, 2),
@@ -5821,8 +6079,9 @@
     if (qtyBadge) qtyBadge.classList.toggle('hidden', !hasEntries);
     if (entryEl) entryEl.readOnly = hasEntries;
     if (qtyEl) qtyEl.readOnly = hasEntries;
+    let totals = null;
     if (hasEntries) {
-      const totals = entryRowsTotals();
+      totals = entryRowsTotals();
       if (entryEl && totals.entry !== null) entryEl.value = String(totals.entry);
       if (qtyEl && totals.qty > 0) qtyEl.value = String(totals.qty);
     }
@@ -5831,7 +6090,6 @@
       if (!hasEntries) {
         hint.textContent = T('Один вход — цена и объём заданы полями выше. Добавьте доборы, чтобы автоматически считать средневзвешенную цену входа.');
       } else {
-        const totals = entryRowsTotals();
         hint.textContent = totals.entry !== null
           ? T('Входов {count}, общий объём {qty}, средневзвешенная цена {entry}.')
             .replace('{count}', totals.count)
@@ -5840,7 +6098,6 @@
           : T('Укажите корректную цену и количество хотя бы для одного входа.');
       }
     }
-    renderPositionHistory();
   }
 
   function renderPositionHistory() {
@@ -5974,20 +6231,32 @@
     return Number.isInteger(rounded) ? String(rounded) : String(rounded);
   }
 
+  let feeSuggestKey = '';
+  let feeSuggestTradesRef = null;
+  let feeSuggestCache = null;
+
   function collectFeeSuggestions() {
     const saved = Array.isArray(store.state.settings.feePresets) ? store.state.settings.feePresets : [];
+    const trades = store.state.trades || [];
+    const rev = store.cacheVersion ? store.cacheVersion() : 0;
+    const key = rev + '|' + saved.join(',') + '|' + trades.length + '|' + (trades[trades.length - 1] && trades[trades.length - 1].id);
+    if (feeSuggestCache && feeSuggestKey === key && feeSuggestTradesRef === trades) {
+      return feeSuggestCache;
+    }
     const seen = new Set(saved.map(function (v) { return Math.round(v * 1e6) / 1e6; }));
     const recent = [];
-    const trades = store.state.trades || [];
     for (let i = trades.length - 1; i >= 0 && recent.length < 3; i--) {
       const fee = U.parseNum(trades[i] && trades[i].fees);
       if (fee === null || fee <= 0) continue;
-      const key = Math.round(fee * 1e6) / 1e6;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      recent.push(key);
+      const k = Math.round(fee * 1e6) / 1e6;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      recent.push(k);
     }
-    return { saved: saved, recent: recent };
+    feeSuggestKey = key;
+    feeSuggestTradesRef = trades;
+    feeSuggestCache = { saved: saved, recent: recent };
+    return feeSuggestCache;
   }
 
   function renderFeePresets() {
@@ -6028,13 +6297,21 @@
     }).join('');
   }
 
+  const riskPctFmtCache = new Map();
+
   function formatRiskPctNumber(pct) {
     if (pct === null || pct === undefined || !Number.isFinite(pct)) return '';
     const decimals = pct >= 10 ? 1 : 2;
     const rounded = Number(pct.toFixed(decimals));
-    const locale = U.locale ? U.locale() : 'ru-RU';
+    const loc = U.locale ? U.locale() : 'ru-RU';
     try {
-      return new Intl.NumberFormat(locale, { maximumFractionDigits: decimals }).format(rounded);
+      const key = loc + ':' + decimals;
+      let fmt = riskPctFmtCache.get(key);
+      if (!fmt) {
+        fmt = new Intl.NumberFormat(loc, { maximumFractionDigits: decimals });
+        riskPctFmtCache.set(key, fmt);
+      }
+      return fmt.format(rounded);
     } catch (err) {
       return String(rounded);
     }
@@ -6682,7 +6959,7 @@
       card.appendChild(select);
       box.appendChild(card);
 
-      store.screenshotSource(item.src).then(function (source) {
+      cachedScreenshotSource(item.src).then(function (source) {
         if (token !== shotPreviewToken || !document.contains(card)) return;
         card.removeChild(loading);
         if (!source) {
@@ -6852,13 +7129,26 @@
 
   function encodeLossyScreenshot(canvas, maxChars) {
     const mime = supportsWebpEncoding() ? 'image/webp' : 'image/jpeg';
-    let quality = SHOT_LOSSY_QUALITY;
-    let dataUrl = canvas.toDataURL(mime, quality);
-    while (dataUrl.length > maxChars && quality > 0.56) {
-      quality = Math.max(0.56, quality - 0.06);
-      dataUrl = canvas.toDataURL(mime, quality);
+    let dataUrl = canvas.toDataURL(mime, SHOT_LOSSY_QUALITY);
+    if (dataUrl.length <= maxChars) return dataUrl;
+    const minQ = 0.56;
+    const lowUrl = canvas.toDataURL(mime, minQ);
+    if (lowUrl.length > maxChars) return lowUrl;
+    let lo = minQ;
+    let hi = SHOT_LOSSY_QUALITY;
+    let best = lowUrl;
+    // Binary search finds a high quality fitting under maxChars in 3 encodes instead of up to 7.
+    for (let step = 0; step < 3; step++) {
+      const mid = (lo + hi) * 0.5;
+      const cand = canvas.toDataURL(mime, mid);
+      if (cand.length <= maxChars) {
+        best = cand;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
     }
-    return dataUrl;
+    return best;
   }
 
   function encodeScreenshot(canvas) {
@@ -6889,10 +7179,17 @@
     }
     setScreenshotBusy(true);
     return new Promise(function (resolve) {
-      const reader = new FileReader();
-      reader.onload = function () {
+      const useObjUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof URL.revokeObjectURL === 'function';
+      const objectUrl = useObjUrl ? URL.createObjectURL(file) : '';
+      const cleanupUrl = function () {
+        if (objectUrl) {
+          try { URL.revokeObjectURL(objectUrl); } catch (err) { /* ignore */ }
+        }
+      };
+      const loadImage = function (src) {
         const image = new Image();
         image.onload = function () {
+          cleanupUrl();
           if (!image.width || !image.height || image.width <= 0 || image.height <= 0) {
             setScreenshotBusy(false);
             toast('Не удалось обработать изображение.', 'error');
@@ -6916,16 +7213,26 @@
             toast('Не удалось обработать изображение.', 'error');
             resolve();
             return;
+          } finally {
+            canvas.width = 0;
+            canvas.height = 0;
           }
           Promise.resolve(applyScreenshot(dataUrl, { busyHeld: true })).then(resolve, resolve);
         };
         image.onerror = function () {
+          cleanupUrl();
           setScreenshotBusy(false);
           toast('Не удалось открыть изображение.', 'error');
           resolve();
         };
-        image.src = String(reader.result);
+        image.src = src;
       };
+      if (objectUrl) {
+        loadImage(objectUrl);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = function () { loadImage(String(reader.result)); };
       reader.onerror = function () {
         setScreenshotBusy(false);
         toast('Не удалось прочитать файл.', 'error');
@@ -7397,9 +7704,15 @@
     toast('Черновик сброшен');
   }
 
-  function handleTradeFormChanged() {
+  const PREVIEW_IRRELEVANT_IDS = { tradeNotes: 1, tradeTags: 1, tradeSetup: 1, tradeSymbol: 1, tradeEmotion: 1, tradeDate: 1, tradeTime: 1 };
+
+  function handleTradeFormChanged(event) {
     if (state.tradeInitializing) return;
-    updateTradePreview();
+    const target = event && event.target;
+    if (target && typeof target.closest === 'function' && target.closest('#entriesEditor, #exitsEditor')) return;
+    if (!target || !target.id || !PREVIEW_IRRELEVANT_IDS[target.id]) {
+      updateTradePreview();
+    }
     syncTradeDirty();
   }
 
@@ -7678,6 +7991,11 @@
       state.reportPeriod = '';
       state.reportFrom = '';
       state.reportTo = '';
+      if ($('#reportPreviewBody')) $('#reportPreviewBody').innerHTML = '';
+      if ($('#printReport')) $('#printReport').innerHTML = '';
+    }
+    if (id === 'tradeModal') {
+      state.screenshotPreviews = {};
     }
     if (id === 'confirmModal' && state.confirmResolver) {
       const resolve = state.confirmResolver;
@@ -8134,6 +8452,7 @@
     $('#themeSegmented').addEventListener('click', function (event) {
       const button = event.target.closest('button[data-theme-option]');
       if (!button) return;
+      cancelColorAppearance();
       const nextTheme = button.dataset.themeOption === 'light' ? 'light' : 'dark';
       const cur = NS.prefs && NS.prefs.get();
       if (cur && cur.theme === nextTheme && cur.bg) {
@@ -8148,29 +8467,56 @@
     $('#accentSwatches').addEventListener('click', function (event) {
       const button = event.target.closest('button[data-accent-value]');
       if (!button) return;
+      cancelColorAppearance();
       saveAppearance({ accent: button.dataset.accentValue }, true);
     });
     $('#themePresets').addEventListener('click', function (event) {
       const button = event.target.closest('button[data-preset-id]');
       if (!button || !NS.prefs) return;
+      cancelColorAppearance();
       NS.prefs.usePreset(button.dataset.presetId);
       renderAppearance();
       renderCurrentView();
     });
+    let pendingColorPatch = null;
+    let colorRafId = 0;
+    function cancelColorAppearance() {
+      if (colorRafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(colorRafId);
+      colorRafId = 0;
+      pendingColorPatch = null;
+    }
+    function flushColorAppearance() {
+      if (colorRafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(colorRafId);
+      colorRafId = 0;
+      if (!pendingColorPatch) return;
+      const p = pendingColorPatch;
+      pendingColorPatch = null;
+      saveAppearance(p, false);
+    }
+    function queueColorAppearance(patch) {
+      pendingColorPatch = Object.assign(pendingColorPatch || {}, patch);
+      if (colorRafId) return;
+      if (typeof requestAnimationFrame === 'function') {
+        colorRafId = requestAnimationFrame(flushColorAppearance);
+      } else {
+        flushColorAppearance();
+      }
+    }
     $('#accentColor').addEventListener('input', function (event) {
-      saveAppearance({ accent: event.target.value }, false);
+      queueColorAppearance({ accent: event.target.value });
     });
-    $('#accentColor').addEventListener('change', function () { renderCurrentView(); });
+    $('#accentColor').addEventListener('change', function () { flushColorAppearance(); renderCurrentView(); });
     $('#bgColor').addEventListener('input', function (event) {
-      saveAppearance({ bg: event.target.value }, false);
+      queueColorAppearance({ bg: event.target.value });
     });
-    $('#bgColor').addEventListener('change', function () { renderCurrentView(); });
+    $('#bgColor').addEventListener('change', function () { flushColorAppearance(); renderCurrentView(); });
     $('#panelColor').addEventListener('input', function (event) {
-      saveAppearance({ panel: event.target.value }, false);
+      queueColorAppearance({ panel: event.target.value });
     });
-    $('#panelColor').addEventListener('change', function () { renderCurrentView(); });
+    $('#panelColor').addEventListener('change', function () { flushColorAppearance(); renderCurrentView(); });
     $('#resetAppearanceBtn').addEventListener('click', function () {
       if (!NS.prefs) return;
+      cancelColorAppearance();
       NS.prefs.reset({ keepLanguage: true });
       renderAppearance();
       renderCurrentView();
@@ -8452,19 +8798,30 @@
       const iso = calDay.dataset.date;
       const date = U.parseISO(iso);
       if (!date) return;
+      const prevSelected = state.selectedDay;
       state.selectedDay = iso;
       if (date.getFullYear() !== state.calCursor.getFullYear() || date.getMonth() !== state.calCursor.getMonth()) {
         state.calCursor = monthStart(date);
+        renderCalendar();
+      } else if (prevSelected !== iso) {
+        const grid = $('#calGrid');
+        if (grid) {
+          const oldBtn = prevSelected ? grid.querySelector('.cal-day[data-date="' + prevSelected + '"]') : null;
+          if (oldBtn) oldBtn.classList.remove('selected');
+        }
+        calDay.classList.add('selected');
+        renderDayPanel();
       }
-      renderCalendar();
     }
   }
 
   function handleKeydown(event) {
     const key = event.key;
     const withModifier = event.ctrlKey || event.metaKey;
-    const open = $$('.modal').filter(function (modal) { return !modal.hidden; });
-    const topEl = topOpenModal();
+    const bodyClass = document.body && document.body.classList;
+    const modalOpenClass = !(bodyClass && typeof bodyClass.contains === 'function') || bodyClass.contains('modal-open');
+    const open = modalOpenClass ? $$('.modal').filter(function (modal) { return !modal.hidden; }) : [];
+    const topEl = modalOpenClass ? topOpenModal() : null;
     const topModal = topEl ? topEl.id : '';
     const lightbox = $('#shotLightbox');
     const lightboxOpen = !!(lightbox && !lightbox.hidden);

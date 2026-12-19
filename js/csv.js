@@ -110,13 +110,41 @@
     return cells;
   }
 
+  function sanitizeCsvText(text) {
+    let s = String(text === null || text === undefined ? '' : text);
+    if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1);
+    if (s.indexOf('\0') !== -1) s = s.replace(/\0/g, '');
+    return s;
+  }
+
   function detectDelimiter(text) {
-    const lines = String(text || '')
-      .replace(/^\uFEFF/, '')
-      .replace(/\0/g, '')
-      .split(/\r\n|\r|\n/)
-      .filter(function (line) { return line.trim() !== ''; })
-      .slice(0, 12);
+    const raw = sanitizeCsvText(text);
+    const lines = [];
+    let pos = 0;
+    const len = raw.length;
+    let noNl = false;
+    let noCr = false;
+    while (pos < len && lines.length < 12) {
+      const nl = noNl ? -1 : raw.indexOf('\n', pos);
+      if (nl === -1) noNl = true;
+      const cr = noCr ? -1 : raw.indexOf('\r', pos);
+      if (cr === -1) noCr = true;
+      let end;
+      let nextPos;
+      if (nl === -1 && cr === -1) {
+        end = len;
+        nextPos = len;
+      } else if (cr !== -1 && (nl === -1 || cr < nl)) {
+        end = cr;
+        nextPos = (cr + 1 < len && raw.charCodeAt(cr + 1) === 10) ? cr + 2 : cr + 1;
+      } else {
+        end = nl;
+        nextPos = nl + 1;
+      }
+      const line = raw.slice(pos, end);
+      if (line.trim() !== '') lines.push(line);
+      pos = nextPos;
+    }
     if (!lines.length) return ';';
     const candidates = [';', ',', '\t'];
     let best = ';';
@@ -143,16 +171,32 @@
   }
 
   function parse(text, options) {
-    const source = String(text === null || text === undefined ? '' : text)
-      .replace(/^\uFEFF/, '')
-      .replace(/\0/g, '');
+    const source = sanitizeCsvText(text);
     const delimiter = (options && options.delimiter) || detectDelimiter(source);
+    const delimCode = delimiter.charCodeAt(0);
+    const len = source.length;
     const rows = [];
     let row = [];
     let field = '';
     let quoted = false;
     let rowLimitExceeded = false;
     let cellLimitExceeded = false;
+
+    function appendSlice(start, end) {
+      if (end <= start) return;
+      const room = MAX_CELL_LENGTH - field.length;
+      if (room <= 0) {
+        cellLimitExceeded = true;
+        return;
+      }
+      const sliceLen = end - start;
+      if (sliceLen <= room) {
+        field = field ? field + source.slice(start, end) : source.slice(start, end);
+      } else {
+        field = field ? field + source.slice(start, start + room) : source.slice(start, start + room);
+        cellLimitExceeded = true;
+      }
+    }
 
     function pushRow() {
       row.push(field);
@@ -167,40 +211,49 @@
       return true;
     }
 
-    for (let i = 0; i < source.length; i++) {
-      const ch = source[i];
+    let i = 0;
+    while (i < len) {
       if (quoted) {
-        if (ch === '"') {
-          if (source[i + 1] === '"') {
-            if (field.length < MAX_CELL_LENGTH) field += '"';
-            else cellLimitExceeded = true;
-            i++;
-          } else {
-            quoted = false;
-          }
-        } else if (field.length < MAX_CELL_LENGTH) {
-          field += ch;
+        const nextQuote = source.indexOf('"', i);
+        if (nextQuote === -1) {
+          appendSlice(i, len);
+          break;
+        }
+        appendSlice(i, nextQuote);
+        if (nextQuote + 1 < len && source.charCodeAt(nextQuote + 1) === 34) {
+          if (field.length < MAX_CELL_LENGTH) field += '"';
+          else cellLimitExceeded = true;
+          i = nextQuote + 2;
         } else {
-          cellLimitExceeded = true;
+          quoted = false;
+          i = nextQuote + 1;
         }
         continue;
       }
-      if (ch === '"' && field === '') {
+
+      const start = i;
+      let code = 0;
+      while (i < len) {
+        code = source.charCodeAt(i);
+        if (code === delimCode || code === 10 || code === 13 || (code === 34 && i === start && field === '')) break;
+        i++;
+      }
+      if (i > start) appendSlice(start, i);
+      if (i >= len) break;
+      if (code === 34 && field === '') {
         quoted = true;
-      } else if (ch === delimiter) {
+        i++;
+      } else if (code === delimCode) {
         row.push(field);
         field = '';
-      } else if (ch === '\n') {
+        i++;
+      } else if (code === 10) {
+        i++;
         if (!pushRow()) break;
-      } else if (ch === '\r') {
-        // CRLF is handled by the following \n. A lone CR also ends a row.
-        if (source[i + 1] !== '\n') {
-          if (!pushRow()) break;
-        }
-      } else if (field.length < MAX_CELL_LENGTH) {
-        field += ch;
       } else {
-        cellLimitExceeded = true;
+        // CR: skip following LF if CRLF.
+        i = (i + 1 < len && source.charCodeAt(i + 1) === 10) ? i + 2 : i + 1;
+        if (!pushRow()) break;
       }
     }
     if (!rowLimitExceeded && (field !== '' || row.length)) {
@@ -256,10 +309,18 @@
     return index === undefined ? '' : (row[index] === undefined ? '' : row[index]);
   }
 
+  const PLAIN_NUM_RE = /^[+-]?\d+(?:\.\d+)?$/;
+  const CSV_DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
   function number(value) {
     if (typeof value === 'number') return Number.isFinite(value) ? value : null;
     let text = String(value === null || value === undefined ? '' : value).trim();
     if (!text) return null;
+    if (PLAIN_NUM_RE.test(text)) {
+      const fast = Number(text);
+      if (!Number.isFinite(fast)) return null;
+      return fast === 0 ? 0 : fast;
+    }
     let negative = false;
     if (/^\(.*\)$/.test(text)) { negative = true; text = text.slice(1, -1); }
     text = text
@@ -292,10 +353,12 @@
   }
 
   function isoDate(year, month, day) {
-    if (month < 1 || month > 12 || day < 1 || day > 31) return '';
-    const dateValue = new Date(Date.UTC(year, month - 1, day));
-    if (dateValue.getUTCFullYear() !== year || dateValue.getUTCMonth() !== month - 1 || dateValue.getUTCDate() !== day) return '';
-    return year + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
+    if (year < 100 || month < 1 || month > 12 || day < 1) return '';
+    const maxDay = month === 2
+      ? (((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0) ? 29 : 28)
+      : CSV_DAYS_IN_MONTH[month];
+    if (day > maxDay) return '';
+    return year + '-' + (month < 10 ? '0' + month : String(month)) + '-' + (day < 10 ? '0' + day : String(day));
   }
 
   function date(value) {
@@ -497,17 +560,24 @@
     }
 
     const existingKeys = new Set((existingTrades || []).map(fingerprint).filter(Boolean));
-    const dataRows = parsed.rows.slice(1);
-    result.stats.rows = dataRows.length;
+    const rowCount = parsed.rows.length - 1;
+    let fallbackToday = '';
+    result.stats.rows = rowCount;
 
-    dataRows.forEach(function (row, index) {
+    for (let index = 0; index < rowCount; index++) {
+      const row = parsed.rows[index + 1];
       const line = index + 2;
-      if (!row.length || row.every(function (value) { return String(value).trim() === ''; })) return;
+      if (!row.length) continue;
+      let allEmpty = true;
+      for (let c = 0; c < row.length; c++) {
+        if (String(row[c]).trim() !== '') { allEmpty = false; break; }
+      }
+      if (allEmpty) continue;
 
       const symbol = String(cell(row, result.mapping, 'symbol')).trim().toUpperCase();
       if (!symbol) {
         result.errors.push(tr('Строка {line}: не указан инструмент.').replace('{line}', line));
-        return;
+        continue;
       }
 
       const rawDate = cell(row, result.mapping, 'date');
@@ -520,7 +590,7 @@
             .replace('{line}', line)
             .replace('{date}', rawDateText)
         );
-        return;
+        continue;
       } else if (tradeDate && !tradeTime && rawDateText) {
         const tzMatch = rawDateText.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})$/i);
         if (tzMatch) {
@@ -545,18 +615,25 @@
           if (localMatch) tradeTime = time(localMatch[1]);
         }
       }
-      if (!tradeDate) tradeDate = todayISO(options.timeZone);
-
-      const parsedEntries = parseEntries(cell(row, result.mapping, 'entries'), tradeDate);
-      if (parsedEntries.errors.length) {
-        result.errors.push(
-          tr('Строка {line}: {details}.')
-            .replace('{line}', line)
-            .replace('{details}', parsedEntries.errors.join('; '))
-        );
-        return;
+      if (!tradeDate) {
+        if (!fallbackToday) fallbackToday = todayISO(options.timeZone);
+        tradeDate = fallbackToday;
       }
-      const entries = parsedEntries.entries;
+
+      const rawEntriesCell = cell(row, result.mapping, 'entries');
+      let entries = [];
+      if (rawEntriesCell && String(rawEntriesCell).trim()) {
+        const parsedEntries = parseEntries(rawEntriesCell, tradeDate);
+        if (parsedEntries.errors.length) {
+          result.errors.push(
+            tr('Строка {line}: {details}.')
+              .replace('{line}', line)
+              .replace('{details}', parsedEntries.errors.join('; '))
+          );
+          continue;
+        }
+        entries = parsedEntries.entries;
+      }
       let entry = boundedNum(cell(row, result.mapping, 'entry'));
       let qty = boundedNum(cell(row, result.mapping, 'qty'));
       if (entries.length) {
@@ -569,17 +646,17 @@
       }
       if (entry === null || entry < 0 || !Number.isFinite(entry) || Math.abs(entry) > MAX_ABS_NUM) {
         result.errors.push(tr('Строка {line}: некорректная цена входа.').replace('{line}', line));
-        return;
+        continue;
       }
       if (qty === null || qty <= 0 || !Number.isFinite(qty) || Math.abs(qty) > MAX_ABS_NUM) {
         result.errors.push(tr('Строка {line}: количество должно быть больше нуля.').replace('{line}', line));
-        return;
+        continue;
       }
 
       const tradeSide = side(cell(row, result.mapping, 'side'));
       if (!tradeSide) {
         result.errors.push(tr('Строка {line}: направление должно быть Long/Short (или покупка/продажа).').replace('{line}', line));
-        return;
+        continue;
       }
 
       const stopRaw = boundedNum(cell(row, result.mapping, 'stop'));
@@ -599,14 +676,17 @@
         fees = 0;
       }
 
-      const parsedExits = parseExits(cell(row, result.mapping, 'exits'), tradeDate);
+      const rawExitsCell = cell(row, result.mapping, 'exits');
+      const parsedExits = (rawExitsCell && String(rawExitsCell).trim())
+        ? parseExits(rawExitsCell, tradeDate)
+        : { exits: [], errors: [] };
       if (parsedExits.errors.length) {
         result.errors.push(
           tr('Строка {line}: {details}.')
             .replace('{line}', line)
             .replace('{details}', parsedExits.errors.join('; '))
         );
-        return;
+        continue;
       }
       let exits = parsedExits.exits;
       if (!exits.length) {
@@ -618,7 +698,7 @@
                 .replace('{line}', line)
                 .replace('{details}', tr('выход {index}: некорректная цена').replace('{index}', 1))
             );
-            return;
+            continue;
           }
           exits = [{ qty: qty, price: exitPrice, date: tradeDate }];
         }
@@ -631,7 +711,7 @@
             .replace('{closed}', exitQty)
             .replace('{qty}', qty)
         );
-        return;
+        continue;
       }
 
       const trade = {
@@ -658,12 +738,12 @@
       const key = fingerprint(trade);
       if (existingKeys.has(key)) {
         result.duplicates++;
-        return;
+        continue;
       }
       existingKeys.add(key);
       result.trades.push(trade);
       result.stats.exits += exits.length;
-    });
+    }
 
     result.stats.valid = result.trades.length;
     result.stats.duplicates = result.duplicates;

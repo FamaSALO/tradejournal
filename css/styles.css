@@ -61,8 +61,8 @@ body {
     radial-gradient(900px 620px at -8% 105%, rgba(139, 92, 246, 0.055), transparent 60%),
     var(--bg);
   -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
 }
+h1, h2, .kpi-value { text-rendering: optimizeLegibility; }
 body.modal-open { overflow: hidden; }
 
 ::selection { background: rgba(49, 227, 170, 0.28); color: #fff; }
@@ -960,6 +960,8 @@ svg { display: block; }
   border-radius: 13px;
   background: linear-gradient(165deg, var(--card-bg-a), var(--card-bg-b));
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
 }
 .note-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .note-date { font-size: 10.5px; font-weight: 600; color: var(--muted); }
@@ -1386,10 +1388,8 @@ svg { display: block; }
   top: 10px;
   right: 10px;
   z-index: 3;
-  background: rgba(8, 13, 19, 0.86);
+  background: rgba(8, 13, 19, 0.92);
   border: 1px solid rgba(148, 178, 212, 0.25);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 .shot-lightbox-close:hover { background: rgba(17, 26, 37, 0.96); }
 .shot-lightbox-nav {
@@ -1416,12 +1416,10 @@ svg { display: block; }
   gap: 10px;
   padding: 5px 12px;
   border-radius: 99px;
-  background: rgba(8, 13, 19, 0.84);
+  background: rgba(8, 13, 19, 0.92);
   border: 1px solid rgba(148, 178, 212, 0.22);
   color: #eef3fb;
   font-size: 11px;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 .shot-lightbox-counter { font-variant-numeric: tabular-nums; color: #a7bad1; }
 
@@ -1492,7 +1490,7 @@ svg { display: block; }
 
 /* ============================ Toasts ============================ */
 .toasts { position: fixed; right: 20px; bottom: 20px; z-index: 500; display: flex; flex-direction: column; gap: 8px; width: min(350px, calc(100vw - 40px)); pointer-events: none; }
-body:has(.modal:not([hidden])) .toasts { top: 14px; right: auto; bottom: auto; left: 50%; transform: translateX(-50%); align-items: center; }
+body.modal-open .toasts { top: 14px; right: auto; bottom: auto; left: 50%; transform: translateX(-50%); align-items: center; }
 .toast {
   display: flex;
   align-items: flex-start;

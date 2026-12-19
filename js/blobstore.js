@@ -110,29 +110,70 @@
         const id = idFromRef(value);
         if (id) keep.add(id);
       });
-      return list().then(function (items) {
-        const orphans = items.filter(function (item) {
-          if (keep.has(item.id)) return false;
-          if (graceMs > 0 && Number.isFinite(item.createdAt) && (now - item.createdAt) < graceMs) {
-            return false;
+      if (typeof adapter.keys === 'function' && typeof adapter.removeMany === 'function') {
+        return Promise.resolve(adapter.keys()).then(function (allKeys) {
+          const candidates = [];
+          for (let i = 0; i < (allKeys || []).length; i++) {
+            const id = String(allKeys[i]);
+            if (!keep.has(id)) candidates.push(id);
           }
-          return true;
-        });
-        let deleted = 0;
-        let bytes = 0;
-        return orphans.reduce(function (chain, item) {
+          if (!candidates.length) return { deleted: 0, bytes: 0 };
+          if (candidates.length > 16) return gcViaList();
+          const toDelete = [];
+          let bytes = 0;
+          let chain = Promise.resolve();
+          for (let i = 0; i < candidates.length; i++) {
+            (function (id) {
+              chain = chain.then(function () {
+                return Promise.resolve(adapter.get(id)).then(function (record) {
+                  if (!record) return;
+                  const createdAt = extractCreatedAt(record);
+                  if (graceMs > 0 && Number.isFinite(createdAt) && (now - createdAt) < graceMs) return;
+                  toDelete.push(id);
+                  bytes += dataUrlSize(record);
+                });
+              });
+            })(candidates[i]);
+          }
           return chain.then(function () {
-            return Promise.resolve(adapter.remove(item.id)).then(function () {
-              deleted++;
-              bytes += item.size;
+            if (!toDelete.length) return { deleted: 0, bytes: 0 };
+            return Promise.resolve(adapter.removeMany(toDelete)).then(function () {
+              return { deleted: toDelete.length, bytes: bytes };
             }).catch(function (err) {
-              console.warn('TradeJournal: не удалось удалить неиспользуемый скриншот', err);
+              console.warn('TradeJournal: не удалось удалить неиспользуемые скриншоты', err);
+              return { deleted: 0, bytes: 0 };
             });
           });
-        }, Promise.resolve()).then(function () {
-          return { deleted: deleted, bytes: bytes };
+        }).catch(function () {
+          return gcViaList();
         });
-      });
+      }
+      return gcViaList();
+      function gcViaList() {
+        return list().then(function (items) {
+          const orphans = items.filter(function (item) {
+            if (keep.has(item.id)) return false;
+            if (graceMs > 0 && Number.isFinite(item.createdAt) && (now - item.createdAt) < graceMs) {
+              return false;
+            }
+            return true;
+          });
+          let deleted = 0;
+          let bytes = 0;
+          return orphans.reduce(function (chain, item) {
+            return chain.then(function () {
+              return Promise.resolve(adapter.remove(item.id)).then(function () {
+                deleted++;
+                bytes += item.size;
+              }).catch(function (err) {
+                console.warn('TradeJournal: не удалось удалить неиспользуемый скриншот', err);
+              });
+            });
+          }, Promise.resolve()).then(function () {
+            return { deleted: deleted, bytes: bytes };
+          });
+        });
+      }
     }
 
     function supportsPersistence() {
@@ -296,6 +337,68 @@
       });
     }
 
+    function keys() {
+      return open().then(function (db) {
+        return new Promise(function (resolve, reject) {
+          let tx;
+          try {
+            tx = db.transaction(storeName, 'readonly');
+          } catch (err) {
+            dbPromise = null;
+            reject(err);
+            return;
+          }
+          const store = tx.objectStore(storeName);
+          if (typeof store.getAllKeys !== 'function') {
+            reject(new Error('getAllKeys unavailable'));
+            return;
+          }
+          let req;
+          try {
+            req = store.getAllKeys();
+          } catch (err) {
+            reject(err);
+            return;
+          }
+          let result = [];
+          req.onsuccess = function () { result = req.result || []; };
+          req.onerror = function () { reject(req.error || tx.error || new Error(tr('Ошибка IndexedDB.'))); };
+          tx.oncomplete = function () { resolve(result); };
+          tx.onerror = function () { reject(tx.error || new Error(tr('Ошибка IndexedDB.'))); };
+          tx.onabort = function () { reject(tx.error || new Error(tr('Транзакция IndexedDB отменена.'))); };
+        });
+      });
+    }
+
+    function removeMany(ids) {
+      if (!ids || !ids.length) return Promise.resolve();
+      return open().then(function (db) {
+        return new Promise(function (resolve, reject) {
+          let tx;
+          try {
+            tx = db.transaction(storeName, 'readwrite');
+          } catch (err) {
+            dbPromise = null;
+            reject(err);
+            return;
+          }
+          const store = tx.objectStore(storeName);
+          try {
+            for (let i = 0; i < ids.length; i++) {
+              store.delete(ids[i]);
+            }
+          } catch (err) {
+            try { tx.abort(); } catch (abortErr) { /* ignore */ }
+            reject(err);
+            return;
+          }
+          tx.oncomplete = function () { resolve(); };
+          tx.onerror = function () { reject(tx.error || new Error(tr('Ошибка IndexedDB.'))); };
+          tx.onabort = function () { reject(tx.error || new Error(tr('Транзакция IndexedDB отменена.'))); };
+        });
+      });
+    }
+
     function list() {
       return open().then(function (db) {
         return new Promise(function (resolve, reject) {
@@ -362,6 +465,8 @@
       put: put,
       get: get,
       remove: remove,
+      keys: keys,
+      removeMany: removeMany,
       list: list,
       persisted: persisted,
       persist: persist,

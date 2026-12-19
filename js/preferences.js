@@ -100,33 +100,72 @@
     return luminance(hex) > 0.42 ? '#07130f' : '#ffffff';
   }
 
+  const PRESET_MAP = Object.create(null);
+  for (let i = 0; i < PRESETS.length; i++) {
+    PRESET_MAP[PRESETS[i].id] = PRESETS[i];
+  }
+
+  const RGB_WHITE = { r: 255, g: 255, b: 255 };
+  const RGB_BLACK = { r: 0, g: 0, b: 0 };
+  const RGB_DARK_TEXT = { r: 26, g: 38, b: 51 };
+  const RGB_DARK_BORDER = { r: 148, g: 178, b: 212 };
+  const DARK_ONLY_VARS = ['--green', '--green-2', '--green-soft', '--red', '--red-soft', '--pos-rgb', '--neg-rgb', '--amber', '--amber-soft', '--violet', '--violet-soft'];
+
+  function mixRgb(left, right, amount) {
+    return toHex({
+      r: left.r + (right.r - left.r) * amount,
+      g: left.g + (right.g - left.g) * amount,
+      b: left.b + (right.b - left.b) * amount
+    });
+  }
+
+  function shadeRgb(rgb, amount) {
+    return amount >= 0 ? mixRgb(rgb, RGB_WHITE, amount) : mixRgb(rgb, RGB_BLACK, -amount);
+  }
+
+  function rgbaRgb(rgb, alpha) {
+    return 'rgba(' + rgb.r + ', ' + rgb.g + ', ' + rgb.b + ', ' + alpha + ')';
+  }
+
+  function luminanceRgb(rgb) {
+    const channel = function (value) {
+      const v = value / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(rgb.r) + 0.7152 * channel(rgb.g) + 0.0722 * channel(rgb.b);
+  }
+
   function validColor(value) {
     return parseHex(value) ? String(value).trim().toLowerCase() : '';
   }
 
   function normalize(raw) {
     const source = raw && typeof raw === 'object' ? raw : {};
-    const known = PRESETS.filter(function (item) { return item.id === source.preset; })[0];
+    const theme = source.theme === 'light' ? 'light' : 'dark';
+    const accent = validColor(source.accent);
+    const bg = validColor(source.bg);
+    const panel = validColor(source.panel);
+    const known = typeof source.preset === 'string' ? PRESET_MAP[source.preset] : null;
     // The preset id is only meaningful while theme and colors still match it.
     const preset = known &&
-      known.theme === (source.theme === 'light' ? 'light' : 'dark') &&
-      known.accent === validColor(source.accent) &&
-      known.bg === validColor(source.bg) &&
-      known.panel === validColor(source.panel)
+      known.theme === theme &&
+      known.accent === accent &&
+      known.bg === bg &&
+      known.panel === panel
       ? known.id
       : '';
     return {
-      theme: source.theme === 'light' ? 'light' : 'dark',
+      theme: theme,
       lang: source.lang === 'en' ? 'en' : 'ru',
-      accent: validColor(source.accent),
-      bg: validColor(source.bg),
-      panel: validColor(source.panel),
+      accent: accent,
+      bg: bg,
+      panel: panel,
       preset: preset
     };
   }
 
   function findPreset(id) {
-    return PRESETS.filter(function (item) { return item.id === id; })[0] || null;
+    return (typeof id === 'string' && PRESET_MAP[id]) || null;
   }
 
   // A preset replaces theme and all three colors at once.
@@ -153,35 +192,63 @@
   }
 
   let memoryPrefs = null;
+  let lastRaw = undefined;
+  let lastParsed = null;
+  let lastAppliedStyle = null;
+  let lastAppliedVars = Object.create(null);
+  let metaDocRef = null;
+  let metaSchemeEl = null;
+  let metaThemeColorEl = null;
+
+  function clonePrefs(obj) {
+    return { theme: obj.theme, lang: obj.lang, accent: obj.accent, bg: obj.bg, panel: obj.panel, preset: obj.preset };
+  }
 
   function read() {
-    if (memoryPrefs) return normalize(memoryPrefs);
+    if (memoryPrefs) return clonePrefs(memoryPrefs);
     try {
       const raw = localStorage.getItem(KEY);
-      return normalize(raw ? JSON.parse(raw) : {});
+      if (raw === lastRaw && lastParsed) return clonePrefs(lastParsed);
+      const parsed = normalize(raw ? JSON.parse(raw) : {});
+      lastRaw = raw;
+      lastParsed = parsed;
+      return clonePrefs(parsed);
     } catch (err) {
+      lastRaw = undefined;
+      lastParsed = null;
       return normalize({});
     }
   }
 
-  function setOrClear(style, name, value) {
+  function setVar(style, name, value) {
     if (!style) return;
+    if (lastAppliedVars[name] === value) return;
     if (value === null || value === undefined || value === '') {
       if (typeof style.removeProperty === 'function') style.removeProperty(name);
+      lastAppliedVars[name] = '';
       return;
     }
     style.setProperty(name, value);
+    lastAppliedVars[name] = value;
   }
 
-  function apply(prefs) {
-    const state = normalize(prefs);
+  function applyNormalized(state) {
     const base = defaultsFor(state.theme);
     const root = document.documentElement;
+    const style = root.style;
+    if (style !== lastAppliedStyle) {
+      lastAppliedStyle = style;
+      lastAppliedVars = Object.create(null);
+    }
     const accent = state.accent || base.accent;
     const bg = state.bg || base.bg;
     const panel = state.panel || base.panel;
-    const lightBg = luminance(bg) > 0.22;
-    const lightPanel = luminance(panel) > 0.22;
+    const accentRgb = parseHex(accent);
+    const bgRgb = parseHex(bg);
+    const panelRgb = parseHex(panel);
+    const lightBg = bgRgb ? luminanceRgb(bgRgb) > 0.22 : false;
+    const lightPanel = panelRgb ? luminanceRgb(panelRgb) > 0.22 : false;
+    const accentLum = accentRgb ? luminanceRgb(accentRgb) : 0;
     const text = lightBg ? '#1a2633' : '#e9eff7';
     const muted = lightBg ? '#4c5c6f' : '#8fa1b8';
     const muted2 = lightBg ? '#526275' : '#7c8fa6';
@@ -194,73 +261,83 @@
     root.dataset.panel = state.panel ? 'custom' : 'default';
     root.lang = state.lang;
 
-    root.style.setProperty('--accent', accent);
-    root.style.setProperty('--accent-2', shade(accent, -0.18));
-    root.style.setProperty('--accent-3', shade(accent, 0.18));
-    root.style.setProperty('--accent-soft', rgba(accent, 0.12));
-    root.style.setProperty('--accent-softer', rgba(accent, 0.06));
-    root.style.setProperty('--accent-border', rgba(accent, 0.28));
-    root.style.setProperty('--accent-ring', rgba(accent, 0.55));
-    root.style.setProperty('--accent-contrast', contrastText(accent));
+    setVar(style, '--accent', accent);
+    setVar(style, '--accent-2', accentRgb ? shadeRgb(accentRgb, -0.18) : accent);
+    setVar(style, '--accent-3', accentRgb ? shadeRgb(accentRgb, 0.18) : accent);
+    setVar(style, '--accent-soft', accentRgb ? rgbaRgb(accentRgb, 0.12) : accent);
+    setVar(style, '--accent-softer', accentRgb ? rgbaRgb(accentRgb, 0.06) : accent);
+    setVar(style, '--accent-border', accentRgb ? rgbaRgb(accentRgb, 0.28) : accent);
+    setVar(style, '--accent-ring', accentRgb ? rgbaRgb(accentRgb, 0.55) : accent);
+    setVar(style, '--accent-contrast', accentLum > 0.42 ? '#07130f' : '#ffffff');
 
-    root.style.setProperty('--bg', bg);
-    root.style.setProperty('--bg-soft', shade(bg, lightBg ? -0.03 : 0.035));
-    root.style.setProperty('--panel', panel);
-    root.style.setProperty('--panel-2', shade(panel, lightPanel ? -0.03 : -0.04));
-    root.style.setProperty('--text', text);
-    root.style.setProperty('--text-strong', lightBg ? '#243040' : '#cfdae8');
-    root.style.setProperty('--text-soft', lightBg ? '#41566d' : '#aebdd0');
-    root.style.setProperty('--muted', muted);
-    root.style.setProperty('--muted-2', muted2);
-    root.style.setProperty('--border', rgba(lightBg ? '#1a2633' : '#94b2d4', 0.16));
-    root.style.setProperty('--border-strong', rgba(lightBg ? '#1a2633' : '#94b2d4', 0.28));
-    root.style.setProperty('--panel-text', panelText);
-    root.style.setProperty('--panel-muted', panelMuted);
-    root.style.setProperty('--panel-2-text', lightPanel ? '#243040' : '#dbe6f3');
-    root.style.setProperty('--shadow', state.theme === 'light'
+    setVar(style, '--bg', bg);
+    setVar(style, '--bg-soft', bgRgb ? shadeRgb(bgRgb, lightBg ? -0.03 : 0.035) : bg);
+    setVar(style, '--panel', panel);
+    setVar(style, '--panel-2', panelRgb ? shadeRgb(panelRgb, lightPanel ? -0.03 : -0.04) : panel);
+    setVar(style, '--text', text);
+    setVar(style, '--text-strong', lightBg ? '#243040' : '#cfdae8');
+    setVar(style, '--text-soft', lightBg ? '#41566d' : '#aebdd0');
+    setVar(style, '--muted', muted);
+    setVar(style, '--muted-2', muted2);
+    const borderRgb = lightBg ? RGB_DARK_TEXT : RGB_DARK_BORDER;
+    setVar(style, '--border', rgbaRgb(borderRgb, 0.16));
+    setVar(style, '--border-strong', rgbaRgb(borderRgb, 0.28));
+    setVar(style, '--panel-text', panelText);
+    setVar(style, '--panel-muted', panelMuted);
+    setVar(style, '--panel-2-text', lightPanel ? '#243040' : '#dbe6f3');
+    setVar(style, '--shadow', state.theme === 'light'
       ? '0 22px 60px rgba(23, 43, 77, 0.12)'
       : '0 24px 70px rgba(0, 0, 0, 0.45)');
-    root.style.setProperty('--topbar-bg', shade(bg, lightBg ? -0.04 : 0.02));
-    root.style.setProperty('--sidebar-bg', shade(bg, lightBg ? -0.025 : 0.02));
-    root.style.setProperty('--card-bg-a', shade(panel, lightPanel ? -0.012 : 0.03));
-    root.style.setProperty('--card-bg-b', shade(panel, lightPanel ? -0.03 : -0.02));
-    root.style.setProperty('--input-bg', shade(panel, lightPanel ? -0.02 : -0.055));
-    root.style.setProperty('--hover-bg', rgba(lightBg ? '#1a2633' : '#ffffff', lightBg ? 0.055 : 0.035));
-    root.style.setProperty('--hover-bg-strong', rgba(lightBg ? '#1a2633' : '#ffffff', lightBg ? 0.09 : 0.06));
+    setVar(style, '--topbar-bg', bgRgb ? shadeRgb(bgRgb, lightBg ? -0.04 : 0.02) : bg);
+    setVar(style, '--sidebar-bg', bgRgb ? shadeRgb(bgRgb, lightBg ? -0.025 : 0.02) : bg);
+    setVar(style, '--card-bg-a', panelRgb ? shadeRgb(panelRgb, lightPanel ? -0.012 : 0.03) : panel);
+    setVar(style, '--card-bg-b', panelRgb ? shadeRgb(panelRgb, lightPanel ? -0.03 : -0.02) : panel);
+    setVar(style, '--input-bg', panelRgb ? shadeRgb(panelRgb, lightPanel ? -0.02 : -0.055) : panel);
+    const hoverRgb = lightBg ? RGB_DARK_TEXT : RGB_WHITE;
+    setVar(style, '--hover-bg', rgbaRgb(hoverRgb, lightBg ? 0.055 : 0.035));
+    setVar(style, '--hover-bg-strong', rgbaRgb(hoverRgb, lightBg ? 0.09 : 0.06));
     if (lightPanel) {
-      root.style.setProperty('--green', '#067a57');
-      root.style.setProperty('--green-2', '#087a59');
-      root.style.setProperty('--green-soft', 'rgba(6, 122, 87, 0.1)');
-      root.style.setProperty('--red', '#c22a41');
-      root.style.setProperty('--red-soft', 'rgba(194, 42, 65, 0.09)');
-      root.style.setProperty('--pos-rgb', '6, 122, 87');
-      root.style.setProperty('--neg-rgb', '194, 42, 65');
-      root.style.setProperty('--amber', '#8a5a04');
-      root.style.setProperty('--amber-soft', 'rgba(138, 90, 4, 0.12)');
-      root.style.setProperty('--violet', '#6d48e5');
-      root.style.setProperty('--violet-soft', 'rgba(109, 72, 229, 0.1)');
+      setVar(style, '--green', '#067a57');
+      setVar(style, '--green-2', '#087a59');
+      setVar(style, '--green-soft', 'rgba(6, 122, 87, 0.1)');
+      setVar(style, '--red', '#c22a41');
+      setVar(style, '--red-soft', 'rgba(194, 42, 65, 0.09)');
+      setVar(style, '--pos-rgb', '6, 122, 87');
+      setVar(style, '--neg-rgb', '194, 42, 65');
+      setVar(style, '--amber', '#8a5a04');
+      setVar(style, '--amber-soft', 'rgba(138, 90, 4, 0.12)');
+      setVar(style, '--violet', '#6d48e5');
+      setVar(style, '--violet-soft', 'rgba(109, 72, 229, 0.1)');
     } else if (state.theme === 'light') {
-      root.style.setProperty('--green', '#31e3aa');
-      root.style.setProperty('--green-2', '#14b888');
-      root.style.setProperty('--green-soft', 'rgba(49, 227, 170, 0.11)');
-      root.style.setProperty('--red', '#ff6b81');
-      root.style.setProperty('--red-soft', 'rgba(255, 107, 129, 0.11)');
-      root.style.setProperty('--pos-rgb', '49, 227, 170');
-      root.style.setProperty('--neg-rgb', '255, 107, 129');
-      root.style.setProperty('--amber', '#f5b544');
-      root.style.setProperty('--amber-soft', 'rgba(245, 181, 68, 0.12)');
-      root.style.setProperty('--violet', '#9d7bff');
-      root.style.setProperty('--violet-soft', 'rgba(157, 123, 255, 0.12)');
+      setVar(style, '--green', '#31e3aa');
+      setVar(style, '--green-2', '#14b888');
+      setVar(style, '--green-soft', 'rgba(49, 227, 170, 0.11)');
+      setVar(style, '--red', '#ff6b81');
+      setVar(style, '--red-soft', 'rgba(255, 107, 129, 0.11)');
+      setVar(style, '--pos-rgb', '49, 227, 170');
+      setVar(style, '--neg-rgb', '255, 107, 129');
+      setVar(style, '--amber', '#f5b544');
+      setVar(style, '--amber-soft', 'rgba(245, 181, 68, 0.12)');
+      setVar(style, '--violet', '#9d7bff');
+      setVar(style, '--violet-soft', 'rgba(157, 123, 255, 0.12)');
     } else {
-      ['--green', '--green-2', '--green-soft', '--red', '--red-soft', '--pos-rgb', '--neg-rgb', '--amber', '--amber-soft', '--violet', '--violet-soft']
-        .forEach(function (name) { setOrClear(root.style, name, null); });
+      for (let i = 0; i < DARK_ONLY_VARS.length; i++) {
+        setVar(style, DARK_ONLY_VARS[i], '');
+      }
     }
 
-    const scheme = document.querySelector('meta[name="color-scheme"]');
-    if (scheme) scheme.setAttribute('content', state.theme === 'light' ? 'light' : 'dark');
-    const themeColor = document.querySelector('meta[name="theme-color"]');
-    if (themeColor) themeColor.setAttribute('content', bg);
+    if (metaDocRef !== document) {
+      metaDocRef = document;
+      metaSchemeEl = document.querySelector('meta[name="color-scheme"]');
+      metaThemeColorEl = document.querySelector('meta[name="theme-color"]');
+    }
+    if (metaSchemeEl) metaSchemeEl.setAttribute('content', state.theme === 'light' ? 'light' : 'dark');
+    if (metaThemeColorEl) metaThemeColorEl.setAttribute('content', bg);
     return state;
+  }
+
+  function apply(prefs) {
+    return applyNormalized(normalize(prefs));
   }
 
   function save(patch) {
@@ -286,13 +363,18 @@
     }
     const next = normalize(merged);
     try {
-      localStorage.setItem(KEY, JSON.stringify(next));
+      const raw = JSON.stringify(next);
+      localStorage.setItem(KEY, raw);
       memoryPrefs = null;
+      lastRaw = raw;
+      lastParsed = next;
     } catch (err) {
       memoryPrefs = next;
+      lastRaw = undefined;
+      lastParsed = null;
     }
-    apply(next);
-    return next;
+    applyNormalized(next);
+    return clonePrefs(next);
   }
 
   function reset(options) {
@@ -300,13 +382,18 @@
     const keepLanguage = !!(options && options.keepLanguage);
     const next = normalize(keepLanguage ? { lang: current.lang } : {});
     try {
-      localStorage.setItem(KEY, JSON.stringify(next));
+      const raw = JSON.stringify(next);
+      localStorage.setItem(KEY, raw);
       memoryPrefs = null;
+      lastRaw = raw;
+      lastParsed = next;
     } catch (err) {
       memoryPrefs = next;
+      lastRaw = undefined;
+      lastParsed = null;
     }
-    apply(next);
-    return next;
+    applyNormalized(next);
+    return clonePrefs(next);
   }
 
   NS.prefs = {
