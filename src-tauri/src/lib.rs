@@ -941,7 +941,7 @@ impl<'de> serde::de::Visitor<'de> for ScreenshotRefCollector<'_> {
         Ok(())
     }
 
-    fn visit_string<E>(self, value: String) -> Result<(), E> {
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<(), E> {
         serde::de::Visitor::visit_str(self, &value)
     }
 

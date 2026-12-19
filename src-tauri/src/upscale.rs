@@ -1369,7 +1369,7 @@ mod tests {
         let key = "usk_CacheTest_123456";
         store_fallback_secret(&paths, "acc-cache", key).unwrap();
 
-        let _guard = super::lock_or_recover(&UPSCALE_SECRET_LOCK);
+        let _guard = super::super::lock_or_recover(&UPSCALE_SECRET_LOCK);
         assert_eq!(
             load_secret_cached(&paths, "acc-cache").unwrap().as_deref(),
             Some(key)
