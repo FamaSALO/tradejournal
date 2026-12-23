@@ -93,16 +93,6 @@ setupNamesRu.forEach(function (match) { compare('README.ru.md', 'имя уста
 portableNamesRu.forEach(function (match) { compare('README.ru.md', 'имя портативной сборки', match[1]); });
 dmgNamesRu.forEach(function (match) { compare('README.ru.md', 'имя macOS DMG', match[1]); });
 
-const checklist = await text('docs/RELEASE-CHECKLIST.md');
-const checklistTitle = capture('docs/RELEASE-CHECKLIST.md', checklist, /^#\s+Чек-лист ручной проверки релиза\s+([0-9]+\.[0-9]+\.[0-9]+)/m, 'title version');
-compare('docs/RELEASE-CHECKLIST.md', 'заголовок чек-листа', checklistTitle);
-const checklistSetup = Array.from(checklist.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_x64-setup\.exe/g));
-const checklistDmg = Array.from(checklist.matchAll(/TradeJournal_([0-9]+\.[0-9]+\.[0-9]+)_universal\.dmg/g));
-if (!checklistSetup.length) fail('docs/RELEASE-CHECKLIST.md: не найдено имя установщика TradeJournal_<версия>_x64-setup.exe.');
-if (!checklistDmg.length) fail('docs/RELEASE-CHECKLIST.md: не найдено имя образа macOS TradeJournal_<версия>_universal.dmg.');
-checklistSetup.forEach(function (match) { compare('docs/RELEASE-CHECKLIST.md', 'имя установщика', match[1]); });
-checklistDmg.forEach(function (match) { compare('docs/RELEASE-CHECKLIST.md', 'имя macOS DMG', match[1]); });
-
 if (problems.length) {
   console.error('Проверка версий не пройдена:');
   problems.forEach(function (problem) { console.error(' - ' + problem); });

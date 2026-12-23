@@ -158,9 +158,8 @@ manifest.webmanifest        PWA-манифест
 assets/icons/               Иконки приложения (192/512, maskable, Apple touch, .ico/.icns)
 assets/screenshots/         Скриншоты интерфейса на двух языках (en/ и ru/)
 src-tauri/                  Настольная оболочка на Tauri 2 + Rust (lib.rs, upscale.rs, main.rs, capabilities)
-scripts/                    build-web.mjs (подготовка dist/) и check-versions.mjs (проверка 11 файлов)
+scripts/                    build-web.mjs (подготовка dist/) и check-versions.mjs (проверка 10 файлов)
 tests/                      Автотесты на node:test (tests/*.test.mjs)
-docs/RELEASE-CHECKLIST.md   Чек-лист ручной проверки и правила оформления релизов
 AGENTS.md                   Справочник архитектуры и инвариантов для ИИ-агентов
 ```
 
@@ -213,10 +212,10 @@ npm run tauri build -- --target universal-apple-darwin --bundles dmg
 ```
 
 #### Порядок релиза
-1. Обновите список изменений в `README.md` / `README.ru.md` и `docs/RELEASE-CHECKLIST.md`.
-2. Обновите версию во всех 11 файлах, проверяемых скриптом `npm run check:versions`.
+1. Обновите список изменений в `README.md` / `README.ru.md`.
+2. Обновите версию во всех 10 файлах, проверяемых скриптом `npm run check:versions`.
 3. Создайте и отправьте тег (`git tag v2.6.9 && git push origin v2.6.9`), чтобы запустить `.github/workflows/tauri.yml`.
-4. При публикации в GitHub Releases описание релиза всегда оформляется **сначала на английском языке, затем на русском** (см. [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md)).
+4. При публикации в GitHub Releases описание релиза всегда оформляется **сначала на английском языке, затем на русском**.
 
 </details>
 

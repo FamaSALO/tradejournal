@@ -158,9 +158,8 @@ manifest.webmanifest        PWA manifest
 assets/icons/               App icons (192/512, maskable, Apple touch, .ico/.icns)
 assets/screenshots/         Localized screenshots (en/ and ru/)
 src-tauri/                  Tauri 2 + Rust desktop shell (lib.rs, upscale.rs, main.rs, capabilities)
-scripts/                    build-web.mjs (dist/ bundler prep) and check-versions.mjs (11-file sync check)
+scripts/                    build-web.mjs (dist/ bundler prep) and check-versions.mjs (10-file sync check)
 tests/                      Node test suite (node --test "tests/*.test.mjs")
-docs/RELEASE-CHECKLIST.md   Manual QA release checklist and release notes rules
 AGENTS.md                   Architecture & invariant guide for AI coding agents
 ```
 
@@ -213,10 +212,10 @@ npm run tauri build -- --target universal-apple-darwin --bundles dmg
 ```
 
 #### Release workflow
-1. Update changelog in `README.md` / `README.ru.md` and `docs/RELEASE-CHECKLIST.md`.
-2. Bump version across all 11 files checked by `npm run check:versions`.
+1. Update changelog in `README.md` / `README.ru.md`.
+2. Bump version across all 10 files checked by `npm run check:versions`.
 3. Tag and push (`git tag v2.6.9 && git push origin v2.6.9`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
-4. Always publish GitHub Release notes **in English first, then in Russian** (see [docs/RELEASE-CHECKLIST.md](docs/RELEASE-CHECKLIST.md)).
+4. Always publish GitHub Release notes **in English first, then in Russian**.
 
 </details>
 
