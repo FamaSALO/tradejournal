@@ -1223,3 +1223,274 @@ test('L-01: normalizeTrade preserves distinct per-exit fees when raw.fees is omi
   assert.equal(explicitZero.exits[0].fees, 0);
   assert.equal(explicitZero.exits[1].fees, 0);
 });
+
+test('prop accounts: stage progress, advance resets balance, preserve past trades, and account conversion', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+
+  const propAcc = s.addAccount('FTMO 10k', {
+    startBalance: 10000,
+    prop: {
+      stages: [
+        { id: 'st-1', name: 'Phase 1', targetPct: 10, funded: false },
+        { id: 'st-2', name: 'Phase 2', targetPct: 5, funded: false },
+        { id: 'st-f', name: 'Funded', targetPct: null, funded: true }
+      ],
+      currentStageIndex: 0
+    }
+  });
+  assert.equal(s.isPropAccount(propAcc), true);
+  assert.equal(s.activePropStage(propAcc).id, 'st-1');
+  assert.equal(s.balanceAll(), 10000);
+
+  // Add +1000 trade in Phase 1 (10% target reached)
+  propAcc.trades.push(s.normalizeTrade({
+    id: 'p1-t1',
+    date: '2026-06-01',
+    symbol: 'EURUSD',
+    side: 'long',
+    entry: 100,
+    qty: 100,
+    fees: 0,
+    exits: [{ qty: 100, price: 110, date: '2026-06-01' }],
+    propStageId: 'st-1'
+  }));
+  s.invalidateCache();
+  const p1 = s.propStageProgress(propAcc);
+  assert.equal(p1.balance, 11000);
+  assert.equal(p1.profitPct, 10);
+  assert.equal(p1.targetReached, true);
+  assert.equal(s.balanceAll(), 11000);
+
+  // Advance to Phase 2 -> balance resets to 10000, Phase 1 trade stays in st-1
+  const adv1 = s.advancePropStage(propAcc.id);
+  assert.equal(adv1.ok, true);
+  assert.equal(s.activePropStage(propAcc).id, 'st-2');
+  assert.equal(s.balanceAll(), 10000);
+  assert.equal(s.tradesForPropStage(propAcc.trades, propAcc, 'st-1').length, 1);
+  assert.equal(s.tradesForPropStage(propAcc.trades, propAcc, 'current').length, 0);
+  assert.equal(s.propStageProgress(propAcc).balance, 10000);
+
+  // Add +500 trade in Phase 2 (5% target reached) and advance to Funded
+  propAcc.trades.push(s.normalizeTrade({
+    id: 'p2-t1',
+    date: '2026-06-05',
+    symbol: 'GBPUSD',
+    side: 'long',
+    entry: 100,
+    qty: 50,
+    fees: 0,
+    exits: [{ qty: 50, price: 110, date: '2026-06-05' }],
+    propStageId: 'st-2'
+  }));
+  s.invalidateCache();
+  assert.equal(s.propStageProgress(propAcc).targetReached, true);
+  const adv2 = s.advancePropStage(propAcc.id);
+  assert.equal(adv2.ok, true);
+  assert.equal(s.activePropStage(propAcc).funded, true);
+  assert.equal(s.balanceAll(), 10000);
+
+  // Convert back to personal -> all trades kept, balance sums both trades (10000 + 1000 + 500)
+  assert.equal(s.updateAccount(propAcc.id, { prop: null }), true);
+  assert.equal(s.isPropAccount(propAcc), false);
+  assert.equal(propAcc.trades.length, 2);
+  assert.equal(s.balanceAll(), 11500);
+
+  // Convert personal account with trades back to prop -> trades tagged to active stage
+  assert.equal(s.updateAccount(propAcc.id, {
+    prop: {
+      stages: [
+        { id: 'np-1', name: 'Challenge', targetPct: 8, funded: false },
+        { id: 'np-2', name: 'Funded', targetPct: null, funded: true }
+      ],
+      currentStageIndex: 0
+    }
+  }), true);
+  assert.equal(s.isPropAccount(propAcc), true);
+  assert.equal(propAcc.trades.every(function (t) { return t.propStageId === 'np-1'; }), true);
+  assert.equal(s.balanceAll(), 11500);
+
+  // Editing stages (removing stage with trades) reassigns orphaned trades to active stage
+  assert.equal(s.updateAccount(propAcc.id, {
+    prop: {
+      stages: [
+        { id: 'np-new', name: 'Only Funded', targetPct: null, funded: true }
+      ],
+      currentStageIndex: 0
+    }
+  }), true);
+  assert.equal(propAcc.trades.length, 2);
+  assert.equal(propAcc.trades.every(function (t) { return t.propStageId === 'np-new'; }), true);
+});
+
+test('setAccountBalance safely adjusts initial and current balance without mutating trades', function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const acc = s.activeAccount();
+  acc.settings.startBalance = 10000;
+  acc.trades = [
+    s.normalizeTrade({
+      id: 'b1',
+      date: '2026-06-01',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      entry: 60000,
+      qty: 1,
+      fees: 0,
+      exits: [{ qty: 1, price: 61500, date: '2026-06-01' }]
+    })
+  ];
+  s.invalidateCache();
+  assert.equal(s.balanceAll(), 11500);
+
+  // Set current balance to 9000 (e.g. withdrawal of 2500) -> trade untouched, adj = -2500
+  const r1 = s.setAccountBalance(acc.id, 'current', 9000);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.startBalance, 10000);
+  assert.equal(r1.balanceAdjustment, -2500);
+  assert.equal(s.balanceAll(), 9000);
+  assert.equal(s.riskCapital('current'), 9000);
+  assert.equal(s.tradePnl(acc.trades[0]), 1500);
+
+  // Set starting capital to 12000 and reset adjustment -> balance = 12000 + 1500 = 13500
+  const r2 = s.setAccountBalance(acc.id, 'initial', 12000, { resetAdjustment: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.startBalance, 12000);
+  assert.equal(r2.balanceAdjustment, 0);
+  assert.equal(s.balanceAll(), 13500);
+});
+
+test('prop drawdown limits: editing limits, daily/total static & trailing breach, archive export, reopen', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const today = TJ.utils.todayISO();
+  const yesterday = TJ.utils.addDaysISO(today, -1);
+
+  const acc = s.addAccount('Prop Risk 10k', {
+    startBalance: 10000,
+    prop: {
+      stages: [
+        { id: 'r1', name: 'Phase 1', targetPct: 10, funded: false },
+        { id: 'r2', name: 'Funded', targetPct: null, funded: true }
+      ],
+      currentStageIndex: 0,
+      dailyLossLimitPct: 5,
+      maxDrawdownPct: 10,
+      maxDrawdownType: 'static'
+    }
+  });
+  assert.equal(acc.prop.dailyLossLimitPct, 5);
+  assert.equal(acc.prop.maxDrawdownPct, 10);
+  assert.equal(acc.prop.maxDrawdownType, 'static');
+  assert.equal(s.isPropBreached(acc), false);
+
+  // Edit stage target and drawdown limits
+  assert.equal(s.updateAccount(acc.id, {
+    prop: {
+      stages: [
+        { id: 'r1', name: 'Step 1', targetPct: 8, funded: false },
+        { id: 'r2', name: 'Funded Live', targetPct: null, funded: true }
+      ],
+      currentStageIndex: 0,
+      dailyLossLimitPct: 4,
+      maxDrawdownPct: 8,
+      maxDrawdownType: 'static'
+    }
+  }), true);
+  assert.equal(acc.prop.stages[0].name, 'Step 1');
+  assert.equal(acc.prop.stages[0].targetPct, 8);
+  assert.equal(acc.prop.dailyLossLimitPct, 4);
+  assert.equal(acc.prop.maxDrawdownPct, 8);
+
+  // Losing trade -400 today (= 4% daily loss) triggers daily breach without deleting trades
+  acc.trades.push(s.normalizeTrade({
+    id: 'loss-daily',
+    date: today,
+    symbol: 'EURUSD',
+    side: 'long',
+    entry: 100,
+    qty: 40,
+    fees: 0,
+    exits: [{ qty: 40, price: 90, date: today }],
+    propStageId: 'r1'
+  }));
+  s.invalidateCache();
+  const dailyBreach = s.applyPropBreachCheck(acc.id, { checkDate: today });
+  assert.equal(dailyBreach.breached, true);
+  assert.equal(dailyBreach.breach.reason, 'daily');
+  assert.equal(s.isPropBreached(acc), true);
+  assert.equal(acc.trades.length, 1);
+  assert.equal(s.advancePropStage(acc.id).ok, false);
+
+  // Export single-account archive snapshot contains only this account and its trades
+  const archive = await s.exportAccountSnapshot(acc.id);
+  assert.equal(archive.accounts.length, 1);
+  assert.equal(archive.accounts[0].id, acc.id);
+  assert.equal(archive.accounts[0].trades.length, 1);
+
+  // Reopen account and test static total drawdown across 2 days (-450 yesterday, -400 today => 8.5% >= 8%)
+  assert.equal(s.reopenPropAccount(acc.id), true);
+  assert.equal(s.isPropBreached(acc), false);
+  acc.trades = [
+    s.normalizeTrade({
+      id: 'ld1',
+      date: yesterday,
+      symbol: 'EURUSD',
+      side: 'long',
+      entry: 100,
+      qty: 45,
+      fees: 0,
+      exits: [{ qty: 45, price: 90, date: yesterday }],
+      propStageId: 'r1'
+    }),
+    s.normalizeTrade({
+      id: 'ld2',
+      date: today,
+      symbol: 'GBPUSD',
+      side: 'long',
+      entry: 100,
+      qty: 40,
+      fees: 0,
+      exits: [{ qty: 40, price: 90, date: today }],
+      propStageId: 'r1'
+    })
+  ];
+  s.invalidateCache();
+  // Raise daily limit to 6% so total static drawdown (8.5% >= 8%) is hit instead
+  acc.prop.dailyLossLimitPct = 6;
+  const totalBreach = s.applyPropBreachCheck(acc.id, { checkDate: today });
+  assert.equal(totalBreach.breached, true);
+  assert.equal(totalBreach.breach.reason, 'total');
+
+  // Trailing drawdown: +1000 peak to 11000, then -1000 back to 10000 => 1000 / 11000 = 9.09% >= 8%
+  s.reopenPropAccount(acc.id);
+  acc.prop.maxDrawdownType = 'trailing';
+  acc.trades = [
+    s.normalizeTrade({
+      id: 'tr1',
+      date: yesterday,
+      symbol: 'XAUUSD',
+      side: 'long',
+      entry: 100,
+      qty: 100,
+      fees: 0,
+      exits: [{ qty: 100, price: 110, date: yesterday }],
+      propStageId: 'r1'
+    }),
+    s.normalizeTrade({
+      id: 'tr2',
+      date: today,
+      symbol: 'XAUUSD',
+      side: 'long',
+      entry: 100,
+      qty: 100,
+      fees: 0,
+      exits: [{ qty: 100, price: 90, date: today }],
+      propStageId: 'r1'
+    })
+  ];
+  s.invalidateCache();
+  const trailingBreach = s.applyPropBreachCheck(acc.id, { checkDate: today });
+  assert.equal(trailingBreach.breached, true);
+  assert.equal(trailingBreach.breach.reason, 'total');
+});

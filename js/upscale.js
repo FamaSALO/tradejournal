@@ -289,7 +289,8 @@
     });
   }
 
-  function mergePositionsIntoTrades(existingTrades, drafts, storeApi, timeZone) {
+  function mergePositionsIntoTrades(existingTrades, drafts, storeApi, timeZone, options) {
+    options = options || {};
     const list = Array.isArray(existingTrades) ? existingTrades.slice() : [];
     const byExternalId = new Map();
     list.forEach(function (trade, index) {
@@ -306,7 +307,10 @@
       if (!draft || !draft.externalId) return;
       const existingIdx = byExternalId.get(draft.externalId);
       if (existingIdx === undefined) {
-        const created = storeApi.normalizeTrade(draft, { timeZone: timeZone });
+        const createInput = options.propStageId
+          ? Object.assign({}, draft, { propStageId: options.propStageId })
+          : draft;
+        const created = storeApi.normalizeTrade(createInput, { timeZone: timeZone });
         if (!created) return;
         byExternalId.set(draft.externalId, list.length);
         list.push(created);
@@ -383,6 +387,32 @@
     if (apiBalance === null) {
       return { changed: false, apiBalance: null };
     }
+    if (typeof storeApi.isPropAccount === 'function' && storeApi.isPropAccount(targetAccount)) {
+      const activeStage = typeof storeApi.activePropStage === 'function'
+        ? storeApi.activePropStage(targetAccount)
+        : null;
+      if (!activeStage) {
+        return { changed: false, apiBalance: apiBalance };
+      }
+      const stageTrades = typeof storeApi.tradesForPropStage === 'function'
+        ? storeApi.tradesForPropStage(targetAccount.trades, targetAccount, 'current')
+        : (Array.isArray(targetAccount.trades) ? targetAccount.trades : []);
+      let realizedPnl = 0;
+      stageTrades.forEach(function (trade) {
+        const pnl = typeof storeApi.tradePnl === 'function' ? storeApi.tradePnl(trade) : null;
+        if (pnl !== null && Number.isFinite(pnl)) realizedPnl += pnl;
+      });
+      const startBalance = num(targetAccount.settings.startBalance) || 0;
+      const desiredAdj = Math.round((apiBalance - startBalance - realizedPnl) * 100) / 100;
+      const normalizedAdj = Math.abs(desiredAdj) < 0.005 ? 0 : desiredAdj;
+      const currentAdj = num(activeStage.balanceAdjustment) || 0;
+      if (Math.abs(normalizedAdj - currentAdj) < 0.01) {
+        return { changed: false, apiBalance: apiBalance, startBalance: startBalance };
+      }
+      activeStage.balanceAdjustment = normalizedAdj;
+      if (typeof storeApi.invalidateCache === 'function') storeApi.invalidateCache();
+      return { changed: true, apiBalance: apiBalance, startBalance: startBalance };
+    }
     let realizedPnl = 0;
     (Array.isArray(targetAccount.trades) ? targetAccount.trades : []).forEach(function (trade) {
       const pnl = typeof storeApi.tradePnl === 'function' ? storeApi.tradePnl(trade) : null;
@@ -390,10 +420,12 @@
     });
     const desiredStart = Math.max(0, Math.round((apiBalance - realizedPnl) * 100) / 100);
     const currentStart = num(targetAccount.settings.startBalance) || 0;
-    if (Math.abs(desiredStart - currentStart) < 0.01) {
+    const hasAdj = targetAccount.settings.balanceAdjustment !== undefined && Math.abs(num(targetAccount.settings.balanceAdjustment) || 0) >= 0.005;
+    if (Math.abs(desiredStart - currentStart) < 0.01 && !hasAdj) {
       return { changed: false, apiBalance: apiBalance, startBalance: currentStart };
     }
     targetAccount.settings.startBalance = desiredStart;
+    if (hasAdj) delete targetAccount.settings.balanceAdjustment;
     if (typeof storeApi.invalidateCache === 'function') storeApi.invalidateCache();
     return { changed: true, apiBalance: apiBalance, startBalance: desiredStart };
   }
@@ -615,7 +647,12 @@
         changed: false
       };
     }
-    const merged = mergePositionsIntoTrades(targetAccount.trades, drafts, storeApi, timeZone);
+    const activeStage = (typeof storeApi.isPropAccount === 'function' && storeApi.isPropAccount(targetAccount) && typeof storeApi.activePropStage === 'function')
+      ? storeApi.activePropStage(targetAccount)
+      : null;
+    const merged = mergePositionsIntoTrades(targetAccount.trades, drafts, storeApi, timeZone, {
+      propStageId: activeStage ? activeStage.id : ''
+    });
     if (merged.changed) {
       targetAccount.trades = merged.trades;
       targetAccount.demo = false;

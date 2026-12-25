@@ -84,12 +84,18 @@
         <select id="sidebarAccountSelect" aria-label="Активный счёт"></select>
       </label>
       <div class="balance-card">
-        <span class="balance-label">Баланс счёта</span>
+        <div class="balance-card-head">
+          <span class="balance-label">Баланс счёта</span>
+          <button type="button" class="icon-btn balance-edit-btn" id="editBalanceBtn" title="Редактировать баланс счёта" aria-label="Редактировать баланс счёта">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+        </div>
         <strong id="sidebarBalance">$10 000.00</strong>
         <div class="balance-meta">
           <span class="balance-delta" id="sidebarDelta">0,0%</span>
           <span id="sidebarToday">сегодня $0.00</span>
         </div>
+        <div class="sidebar-prop-meta" id="sidebarPropMeta" hidden></div>
       </div>
       <button class="nav-item" data-view="settings" id="settingsNav">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -110,6 +116,9 @@
         <p id="pageSubtitle">Статистика счёта и последние результаты</p>
       </div>
       <div class="topbar-actions">
+        <label class="select-wrap prop-stage-wrap hidden" id="propStageWrap">
+          <select id="propStageSelect" aria-label="Стадия проп-счёта"></select>
+        </label>
         <div class="period-controls" id="periodWrap">
           <div class="segmented period-mode" id="dateModeSegmented" role="group" aria-label="Учёт сделок по дате">
             <button type="button" data-date-mode="entry" class="active" title="Фильтровать сделки по дате входа">По входу</button>
@@ -178,6 +187,8 @@
             <button class="btn btn-primary btn-sm" id="clearDemoBtn">Начать с нуля</button>
           </div>
         </div>
+
+        <article class="card prop-card" id="propCard" hidden></article>
 
         <div class="kpi-grid" id="kpiGrid"></div>
 
@@ -620,7 +631,8 @@
                 </label>
                 <div class="account-actions">
                   <button type="button" class="btn btn-ghost btn-sm" id="newAccountBtn">+ Новый счёт</button>
-                  <button type="button" class="btn btn-ghost btn-sm" id="renameAccountBtn">Переименовать</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="renameAccountBtn">Настроить счёт</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="settingsEditBalanceBtn">Баланс</button>
                   <button type="button" class="btn btn-danger-ghost btn-sm" id="deleteAccountBtn">Удалить</button>
                 </div>
                 <p class="muted small">У каждого счёта свои сделки, записи и риск-настройки. Профиль и аватар общие.</p>
@@ -702,6 +714,7 @@
               <label class="field">
                 <span>Стартовый баланс</span>
                 <input type="number" id="settingBalance" step="any" min="0" inputmode="decimal">
+                <small class="field-hint" id="settingBalanceAdjHint" hidden></small>
               </label>
               <label class="field">
                 <span>Риск на сделку, %</span>
@@ -1053,6 +1066,10 @@
             <span>Эмоция</span>
             <select id="tradeEmotion"></select>
           </label>
+          <label class="field" id="tradePropStageField" hidden>
+            <span>Стадия проп-счёта</span>
+            <select id="tradePropStage"></select>
+          </label>
           <div class="field span-2 entries-field" id="entriesField">
             <div class="exits-head">
               <span>Входы и доборы <em>средневзвешенная цена позиции</em></span>
@@ -1225,11 +1242,11 @@
 <!-- ================= ACCOUNT MODAL ================= -->
 <div class="modal" id="accountModal" hidden>
   <div class="modal-backdrop" data-close="accountModal"></div>
-  <div class="modal-panel modal-sm" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+  <div class="modal-panel modal-account" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
     <header class="modal-head">
       <div>
         <h2 id="accountModalTitle">Новый счёт</h2>
-        <p id="accountModalHint">Дайте счёту понятное название</p>
+        <p id="accountModalHint">Настройте тип, размер и стадии счёта</p>
       </div>
       <button type="button" class="icon-btn" data-close="accountModal" aria-label="Закрыть">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -1237,16 +1254,127 @@
     </header>
     <form id="accountForm" novalidate>
       <div class="modal-body">
-        <label class="field">
-          <span>Название счёта *</span>
-          <input type="text" id="accountName" maxlength="40" placeholder="Например, Основной счёт" autocomplete="off" required>
-        </label>
+        <div class="account-form-stack">
+          <label class="field">
+            <span>Название счёта *</span>
+            <input type="text" id="accountName" maxlength="40" placeholder="Например, Основной счёт" autocomplete="off" required>
+          </label>
+
+          <div class="field">
+            <span>Тип счёта</span>
+            <div class="segmented" id="accountTypeSegmented" role="group" aria-label="Тип счёта">
+              <button type="button" data-account-type="personal" class="active">Личный</button>
+              <button type="button" data-account-type="prop">Проп-счёт</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="accountStartBalance">Размер счёта (стартовый баланс)</label>
+            <input type="number" id="accountStartBalance" step="any" min="0" inputmode="decimal" placeholder="10000">
+            <div class="account-size-presets" id="accountSizePresets" role="group" aria-label="Типовые размеры счёта">
+              <button type="button" class="fee-chip" data-account-size="5000">5k</button>
+              <button type="button" class="fee-chip" data-account-size="10000">10k</button>
+              <button type="button" class="fee-chip" data-account-size="25000">25k</button>
+              <button type="button" class="fee-chip" data-account-size="50000">50k</button>
+              <button type="button" class="fee-chip" data-account-size="100000">100k</button>
+              <button type="button" class="fee-chip" data-account-size="200000">200k</button>
+            </div>
+          </div>
+
+          <div class="account-prop-section" id="accountPropSection" hidden>
+            <div class="prop-presets-block">
+              <span class="desktop-label">Быстрый шаблон</span>
+              <div class="prop-presets" id="propPresetButtons">
+                <button type="button" class="btn btn-ghost btn-sm" data-prop-preset="2phase">2 фазы (10% → 5%)</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-prop-preset="1phase">1 фаза (10%)</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-prop-preset="3phase">3 фазы (8% → 5% → 5%)</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-prop-preset="funded">Сразу Funded</button>
+              </div>
+            </div>
+
+            <div class="exits-head">
+              <span>Стадии проп-счёта</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="addPropStageBtn">+ Добавить стадию</button>
+            </div>
+            <div class="prop-stages-editor" id="propStagesEditor"></div>
+
+            <div class="form-grid prop-meta-fields">
+              <label class="field">
+                <span>Стадия получения Funded</span>
+                <select id="accountFundedStage"></select>
+              </label>
+              <label class="field" id="accountCurrentStageField" hidden>
+                <span>Текущая стадия</span>
+                <select id="accountCurrentStage"></select>
+              </label>
+            </div>
+            <div class="form-grid prop-risk-fields">
+              <label class="field">
+                <span>Дневная просадка, %</span>
+                <input type="number" id="accountPropDailyDD" step="0.1" min="0" max="100" inputmode="decimal" placeholder="5">
+              </label>
+              <label class="field">
+                <span>Общая просадка, %</span>
+                <input type="number" id="accountPropTotalDD" step="0.1" min="0" max="100" inputmode="decimal" placeholder="10">
+              </label>
+              <label class="field span-2">
+                <span>Расчёт общей просадки</span>
+                <select id="accountPropDdType">
+                  <option value="static">От стартового баланса (Static)</option>
+                  <option value="trailing">От пика капитала (Trailing)</option>
+                </select>
+              </label>
+            </div>
+            <p class="field-hint">При прохождении стадии баланс автоматически сбрасывается к размеру счёта, а история сделок прошлых стадий сохраняется. При достижении дневной или общей просадки счёт автоматически закроется без удаления — вы сможете скачать все данные или удалить счёт.</p>
+          </div>
+        </div>
         <p class="form-error" id="accountError" hidden></p>
       </div>
       <footer class="modal-foot">
         <div class="spacer"></div>
         <button type="button" class="btn btn-ghost" data-close="accountModal">Отмена</button>
         <button type="submit" class="btn btn-primary" id="saveAccountBtn">Создать счёт</button>
+      </footer>
+    </form>
+  </div>
+</div>
+
+<!-- ================= BALANCE MODAL ================= -->
+<div class="modal" id="balanceModal" hidden>
+  <div class="modal-backdrop" data-close="balanceModal"></div>
+  <div class="modal-panel modal-sm" role="dialog" aria-modal="true" aria-labelledby="balanceModalTitle">
+    <header class="modal-head">
+      <div>
+        <h2 id="balanceModalTitle">Редактировать баланс</h2>
+        <p id="balanceModalHint">История сделок, P&L и R останутся без изменений</p>
+      </div>
+      <button type="button" class="icon-btn" data-close="balanceModal" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </header>
+    <form id="balanceForm" novalidate>
+      <div class="modal-body">
+        <div class="account-form-stack">
+          <div class="field">
+            <span>Что изменить</span>
+            <div class="segmented" id="balanceModeSegmented" role="group" aria-label="Режим изменения баланса">
+              <button type="button" data-balance-mode="initial" class="active">Стартовый капитал</button>
+              <button type="button" data-balance-mode="current">Текущий баланс</button>
+            </div>
+          </div>
+          <label class="field">
+            <span id="balanceInputLabel">Сумма</span>
+            <input type="number" id="balanceInput" step="any" min="0" inputmode="decimal" required>
+          </label>
+          <div class="balance-preview" id="balancePreview"></div>
+        </div>
+        <p class="form-error" id="balanceError" hidden></p>
+      </div>
+      <footer class="modal-foot">
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="resetBalanceAdjBtn">Сбросить корректировку</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn btn-ghost" data-close="balanceModal">Отмена</button>
+        <button type="submit" class="btn btn-primary" id="saveBalanceBtn">Сохранить баланс</button>
       </footer>
     </form>
   </div>

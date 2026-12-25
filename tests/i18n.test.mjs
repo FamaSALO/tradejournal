@@ -420,3 +420,91 @@ test('M-16 & L-07: Upscale, store, and Rust IPC error messages translate cleanly
     }
   );
 });
+
+test('Bug #3: syncSelect preserves user-entered account name in aria-label in EN mode', function () {
+  function makeEl(tag) {
+    const attrs = new Map();
+    const children = [];
+    const el = {
+      nodeType: 1,
+      tagName: String(tag || 'DIV').toUpperCase(),
+      value: '',
+      textContent: '',
+      disabled: false,
+      tabIndex: 0,
+      innerHTML: '',
+      parentNode: null,
+      children: children,
+      childNodes: children,
+      options: [],
+      selectedIndex: 0,
+      classList: {
+        set: new Set(),
+        add: function (c) { this.set.add(c); },
+        remove: function (c) { this.set.delete(c); },
+        contains: function (c) { return this.set.has(c); }
+      },
+      hasAttribute: function (n) { return attrs.has(n); },
+      getAttribute: function (n) { return attrs.has(n) ? attrs.get(n) : null; },
+      setAttribute: function (n, v) { attrs.set(n, String(v)); },
+      removeAttribute: function (n) { attrs.delete(n); },
+      appendChild: function (child) { child.parentNode = el; children.push(child); return child; },
+      insertBefore: function (node) { node.parentNode = el; children.push(node); return node; },
+      addEventListener: function () {},
+      closest: function (sel) {
+        if (sel === 'label' && el.parentNode && el.parentNode.tagName === 'LABEL') return el.parentNode;
+        if (sel && sel.indexOf('data-i18n-skip') !== -1 && el.hasAttribute('data-i18n-skip')) return el;
+        return null;
+      },
+      matches: function (sel) {
+        return Boolean(sel && sel.indexOf('data-i18n-skip') !== -1 && el.hasAttribute('data-i18n-skip'));
+      }
+    };
+    return el;
+  }
+  const doc = fakeDocument();
+  doc.addEventListener = function () {};
+  doc.body = makeEl('body');
+  doc.createElement = makeEl;
+  const label = makeEl('label');
+  const labelSpan = makeEl('span');
+  labelSpan.textContent = 'Счёт';
+  label.appendChild(labelSpan);
+  const select = makeEl('select');
+  select.id = 'accountSelect';
+  const opt = makeEl('option');
+  opt.value = 'acc-1';
+  opt.textContent = 'Основной счёт';
+  opt.setAttribute('data-i18n-skip', '');
+  select.options = [opt];
+  select.selectedIndex = 0;
+  select.value = 'acc-1';
+  label.appendChild(select);
+  doc.body.appendChild(label);
+
+  const storage = {
+    values: new Map([['tradejournal.preferences.v1', JSON.stringify({ lang: 'en' })]]),
+    getItem: function (k) { return this.values.has(k) ? this.values.get(k) : null; },
+    setItem: function (k, v) { this.values.set(k, String(v)); },
+    removeItem: function (k) { this.values.delete(k); }
+  };
+  const { TJ } = loadTradeJournal(
+    ['js/preferences.js', 'js/i18n-en.js', 'js/i18n.js', 'js/ui-widgets.js'],
+    {
+      globals: {
+        document: doc,
+        addEventListener: function () {},
+        innerWidth: 1280,
+        innerHeight: 800,
+        NodeFilter: { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2 }
+      },
+      storage: storage
+    }
+  );
+  const enhanced = TJ.ui.enhanceSelect(select);
+  assert.ok(enhanced);
+  assert.equal(enhanced.labelEl.textContent, 'Основной счёт');
+  assert.equal(enhanced.labelEl.hasAttribute('data-i18n-skip'), true);
+  assert.equal(enhanced.btn.hasAttribute('data-i18n-skip'), true);
+  assert.equal(enhanced.btn.getAttribute('aria-label'), 'Account: Основной счёт');
+});
