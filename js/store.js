@@ -19,6 +19,7 @@
   const MAX_CHECKLIST = 20;
   const MAX_SCREENSHOTS = 4;
   const MAX_ACCOUNTS = 50;
+  const MAX_PROP_STAGES = 10;
   const MAX_ABS_NUM = 1e15;
   const MULTIPLIER_MIN = 0.000000001;
   const MULTIPLIER_MAX = 1000000000;
@@ -187,8 +188,95 @@
     return (NS.i18n && typeof NS.i18n.t === 'function' ? NS.i18n.t('Счёт') : 'Счёт') + ' ' + (index + 1);
   }
 
-  function createAccount(name, settings, index) {
+  function normalizePropStage(raw, index, fundedByDefault) {
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const funded = raw.funded !== undefined ? Boolean(raw.funded) : Boolean(fundedByDefault);
+    const rawId = asString(raw.id).trim().slice(0, 40);
+    const rawName = asString(raw.name).trim().slice(0, 40);
+    const fallbackName = funded ? 'Funded' : (tr('Фаза') + ' ' + (index + 1));
+    let targetPct;
+    if (raw.targetPct === null || raw.targetPct === undefined || raw.targetPct === '') {
+      targetPct = funded ? null : 10;
+    } else {
+      const parsed = U.parseNum(raw.targetPct);
+      if (parsed !== null && Number.isFinite(parsed) && parsed > 0) {
+        targetPct = Math.round(U.clamp(parsed, 0.01, 10000) * 100) / 100;
+      } else {
+        targetPct = funded ? null : 10;
+      }
+    }
+    const rawAdj = boundedNum(raw.balanceAdjustment);
+    const balanceAdjustment = rawAdj !== null && Math.abs(rawAdj) >= 0.005
+      ? Math.round(rawAdj * 100) / 100
+      : 0;
     return {
+      id: rawId || U.uid(),
+      name: rawName || fallbackName,
+      funded: funded,
+      targetPct: targetPct,
+      startedAt: U.validDateISO(raw.startedAt) || '',
+      passedAt: U.validDateISO(raw.passedAt) || '',
+      balanceAdjustment: balanceAdjustment,
+      status: raw.status === 'passed' ? 'passed' : (raw.status === 'active' ? 'active' : 'pending')
+    };
+  }
+
+  function normalizePropDrawdownPct(rawVal) {
+    if (rawVal === null || rawVal === undefined || rawVal === '') return null;
+    const parsed = U.parseNum(rawVal);
+    if (parsed === null || !Number.isFinite(parsed) || parsed <= 0) return null;
+    return Math.round(U.clamp(parsed, 0.01, 100) * 100) / 100;
+  }
+
+  function normalizePropBreach(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const reason = raw.reason === 'daily' ? 'daily' : (raw.reason === 'total' ? 'total' : 'manual');
+    return {
+      reason: reason,
+      date: U.validDateISO(raw.date) || '',
+      limitPct: U.parseNum(raw.limitPct),
+      actualPct: U.parseNum(raw.actualPct),
+      lossAmount: U.parseNum(raw.lossAmount) || 0,
+      balance: U.parseNum(raw.balance) || 0,
+      stageId: asString(raw.stageId).trim().slice(0, 40),
+      stageName: asString(raw.stageName).trim().slice(0, 40),
+      at: U.normalizeUtc(raw.at) || ''
+    };
+  }
+
+  function normalizeProp(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (!Array.isArray(raw.stages) || !raw.stages.length) return null;
+    const seenIds = new Set();
+    const stages = raw.stages.slice(0, MAX_PROP_STAGES).map(function (stage, index) {
+      const normalized = normalizePropStage(stage, index, false);
+      if (seenIds.has(normalized.id)) normalized.id = U.uid();
+      seenIds.add(normalized.id);
+      return normalized;
+    });
+    if (!stages.length) return null;
+    const rawIdx = U.parseNum(raw.currentStageIndex);
+    const currentStageIndex = rawIdx !== null && Number.isFinite(rawIdx)
+      ? U.clamp(Math.floor(rawIdx), 0, stages.length - 1)
+      : 0;
+    for (let i = 0; i < stages.length; i++) {
+      stages[i].status = i < currentStageIndex ? 'passed' : (i === currentStageIndex ? 'active' : 'pending');
+    }
+    const status = raw.status === 'breached' ? 'breached' : 'active';
+    const breach = status === 'breached' ? normalizePropBreach(raw.breach) : null;
+    return {
+      stages: stages,
+      currentStageIndex: currentStageIndex,
+      dailyLossLimitPct: normalizePropDrawdownPct(raw.dailyLossLimitPct),
+      maxDrawdownPct: normalizePropDrawdownPct(raw.maxDrawdownPct),
+      maxDrawdownType: raw.maxDrawdownType === 'trailing' ? 'trailing' : 'static',
+      status: status,
+      breach: breach
+    };
+  }
+
+  function createAccount(name, settings, index, prop) {
+    const account = {
       id: U.uid(),
       name: accountName(name, index || 0),
       createdAt: new Date().toISOString(),
@@ -197,6 +285,9 @@
       trades: [],
       notes: []
     };
+    const normalizedProp = normalizeProp(prop);
+    if (normalizedProp) account.prop = normalizedProp;
+    return account;
   }
 
   function blankRoot() {
@@ -479,6 +570,7 @@
     const targetVal = boundedNum(raw.target);
     const externalSource = asString(raw.externalSource).trim().slice(0, 32);
     const externalId = asString(raw.externalId).trim().slice(0, 80);
+    const propStageId = asString(raw.propStageId).trim().slice(0, 40);
     const normalized = {
       id: rawId || U.uid(),
       date: date,
@@ -507,6 +599,7 @@
     };
     if (externalSource) normalized.externalSource = externalSource;
     if (externalId) normalized.externalId = externalId;
+    if (propStageId) normalized.propStageId = propStageId;
     return normalized;
   }
 
@@ -691,6 +784,10 @@
       feePresets: normalizeFeePresets(raw.feePresets),
       checklist: normalizeChecklistRules(raw.checklist)
     };
+    const rawBalAdj = boundedNum(raw.balanceAdjustment);
+    if (rawBalAdj !== null && Math.abs(rawBalAdj) >= 0.005) {
+      settings.balanceAdjustment = Math.round(rawBalAdj * 100) / 100;
+    }
     const upscale = normalizeUpscaleSettings(raw.upscale);
     if (upscale) settings.upscale = upscale;
     return settings;
@@ -734,7 +831,7 @@
 
     const rawId = asString(raw.id).trim().slice(0, 80);
     const rawCreated = asString(raw.createdAt).trim();
-    return {
+    const account = {
       id: rawId || U.uid(),
       name: accountName(raw.name, index),
       createdAt: rawCreated || new Date().toISOString(),
@@ -743,6 +840,9 @@
       trades: trades,
       notes: notes
     };
+    const prop = normalizeProp(raw.prop);
+    if (prop) account.prop = prop;
+    return account;
   }
 
   function isJournalData(raw) {
@@ -1267,13 +1367,282 @@
     return save();
   }
 
+  function isPropAccount(account) {
+    const acc = account || activeAccount();
+    return Boolean(acc && acc.prop && Array.isArray(acc.prop.stages) && acc.prop.stages.length);
+  }
+
+  function activePropStage(account) {
+    const acc = account || activeAccount();
+    if (!isPropAccount(acc)) return null;
+    const idx = U.clamp(Math.floor(U.parseNum(acc.prop.currentStageIndex) || 0), 0, acc.prop.stages.length - 1);
+    return acc.prop.stages[idx] || null;
+  }
+
+  function propStageById(account, stageId) {
+    const acc = account || activeAccount();
+    if (!isPropAccount(acc) || !stageId) return null;
+    const id = String(stageId);
+    for (let i = 0; i < acc.prop.stages.length; i++) {
+      if (acc.prop.stages[i].id === id) return acc.prop.stages[i];
+    }
+    return null;
+  }
+
+  function accountBalanceAdjustment(account, stageFilter) {
+    const acc = account || activeAccount();
+    if (!acc) return 0;
+    if (isPropAccount(acc)) {
+      if (stageFilter === 'all') return 0;
+      const targetStage = (!stageFilter || stageFilter === 'current')
+        ? activePropStage(acc)
+        : propStageById(acc, stageFilter);
+      return (targetStage && U.parseNum(targetStage.balanceAdjustment)) || 0;
+    }
+    return (acc.settings && U.parseNum(acc.settings.balanceAdjustment)) || 0;
+  }
+
+  function tradesForPropStage(trades, account, stageFilter) {
+    const acc = account || activeAccount();
+    if (!Array.isArray(trades) || !isPropAccount(acc) || stageFilter === 'all') return trades || [];
+    const targetStage = (!stageFilter || stageFilter === 'current')
+      ? activePropStage(acc)
+      : propStageById(acc, stageFilter);
+    if (!targetStage) return trades;
+    const firstStageId = acc.prop.stages[0].id;
+    return trades.filter(function (trade) {
+      if (!trade) return false;
+      return trade.propStageId ? trade.propStageId === targetStage.id : targetStage.id === firstStageId;
+    });
+  }
+
+  function propStageProgress(account, stageIndex) {
+    const acc = account || activeAccount();
+    if (!isPropAccount(acc)) return null;
+    const stages = acc.prop.stages;
+    const idx = Number.isInteger(stageIndex)
+      ? U.clamp(stageIndex, 0, stages.length - 1)
+      : U.clamp(Math.floor(U.parseNum(acc.prop.currentStageIndex) || 0), 0, stages.length - 1);
+    const stage = stages[idx];
+    const startBalance = U.parseNum(acc.settings && acc.settings.startBalance) || 0;
+    const adjustment = U.parseNum(stage.balanceAdjustment) || 0;
+    const stageTrades = tradesForPropStage(acc.trades || [], acc, stage.id);
+    let realizedPnl = 0;
+    for (let i = 0; i < stageTrades.length; i++) {
+      const pnl = tradePnl(stageTrades[i]);
+      if (pnl !== null && Number.isFinite(pnl)) realizedPnl += pnl;
+    }
+    const balance = startBalance + adjustment + realizedPnl;
+    const profit = balance - startBalance;
+    const profitPct = startBalance > 0 ? (profit / startBalance) * 100 : 0;
+    const targetPct = stage.targetPct !== null && stage.targetPct !== undefined
+      ? U.parseNum(stage.targetPct)
+      : null;
+    const targetAmount = targetPct !== null && targetPct > 0 && startBalance > 0
+      ? (startBalance * targetPct) / 100
+      : null;
+    const targetBalance = targetAmount !== null ? startBalance + targetAmount : null;
+    const remainingAmount = targetAmount !== null ? Math.max(0, targetAmount - profit) : null;
+    const progressPct = targetPct !== null && targetPct > 0
+      ? U.clamp((profitPct / targetPct) * 100, 0, 100)
+      : null;
+    const targetReached = targetPct !== null && targetPct > 0 && profitPct + 1e-9 >= targetPct;
+
+    const tz = (acc.settings && acc.settings.timezone) || U.systemTimeZone();
+    const today = U.todayISO(tz);
+    const dMap = dayPnlMap(stageTrades);
+    const todayInfo = dMap.get(today);
+    const todayPnl = todayInfo ? todayInfo.pnl : 0;
+    let netBeforeToday = 0;
+    dMap.forEach(function (info, day) {
+      if (day < today) netBeforeToday += info.pnl;
+    });
+    const startOfDayBalance = Math.max(0, startBalance + adjustment + netBeforeToday);
+    const dailyLossAmount = todayPnl < 0 ? -todayPnl : 0;
+    const dailyLossPct = startOfDayBalance > 0 ? (dailyLossAmount / startOfDayBalance) * 100 : 0;
+    const dailyLossLimitPct = acc.prop.dailyLossLimitPct !== undefined && acc.prop.dailyLossLimitPct !== null
+      ? U.parseNum(acc.prop.dailyLossLimitPct)
+      : null;
+    const dailyLossLimitAmount = dailyLossLimitPct !== null && startOfDayBalance > 0
+      ? (startOfDayBalance * dailyLossLimitPct) / 100
+      : null;
+    const dailyLossProgressPct = dailyLossLimitPct !== null && dailyLossLimitPct > 0
+      ? U.clamp((dailyLossPct / dailyLossLimitPct) * 100, 0, 100)
+      : null;
+    const dailyBreached = dailyLossLimitPct !== null && dailyLossLimitPct > 0 && dailyLossPct + 1e-9 >= dailyLossLimitPct;
+
+    const maxDrawdownPct = acc.prop.maxDrawdownPct !== undefined && acc.prop.maxDrawdownPct !== null
+      ? U.parseNum(acc.prop.maxDrawdownPct)
+      : null;
+    const maxDrawdownType = acc.prop.maxDrawdownType === 'trailing' ? 'trailing' : 'static';
+    let refEquity = startBalance;
+    if (maxDrawdownType === 'trailing') {
+      let eq = startBalance + adjustment;
+      let peak = Math.max(startBalance, eq);
+      const events = buildPnlEvents(stageTrades);
+      for (let i = 0; i < events.length; i++) {
+        eq += events[i].pnl;
+        if (eq > peak) peak = eq;
+      }
+      refEquity = peak;
+    }
+    const totalLossAmount = Math.max(0, refEquity - balance);
+    const totalDrawdownPct = refEquity > 0 ? (totalLossAmount / refEquity) * 100 : 0;
+    const maxDrawdownAmount = maxDrawdownPct !== null && refEquity > 0
+      ? (refEquity * maxDrawdownPct) / 100
+      : null;
+    const drawdownFloor = maxDrawdownAmount !== null ? Math.max(0, refEquity - maxDrawdownAmount) : null;
+    const totalDrawdownProgressPct = maxDrawdownPct !== null && maxDrawdownPct > 0
+      ? U.clamp((totalDrawdownPct / maxDrawdownPct) * 100, 0, 100)
+      : null;
+    const totalBreached = maxDrawdownPct !== null && maxDrawdownPct > 0 && totalDrawdownPct + 1e-9 >= maxDrawdownPct;
+
+    return {
+      stage: stage,
+      index: idx,
+      totalStages: stages.length,
+      isFunded: Boolean(stage.funded),
+      hasNextStage: idx < stages.length - 1,
+      nextStage: stages[idx + 1] || null,
+      startBalance: startBalance,
+      adjustment: adjustment,
+      realizedPnl: realizedPnl,
+      balance: balance,
+      profit: profit,
+      profitPct: profitPct,
+      targetPct: targetPct,
+      targetAmount: targetAmount,
+      targetBalance: targetBalance,
+      remainingAmount: remainingAmount,
+      progressPct: progressPct,
+      targetReached: targetReached,
+      tradeCount: stageTrades.length,
+      startOfDayBalance: startOfDayBalance,
+      todayPnl: todayPnl,
+      dailyLossAmount: dailyLossAmount,
+      dailyLossPct: dailyLossPct,
+      dailyLossLimitPct: dailyLossLimitPct,
+      dailyLossLimitAmount: dailyLossLimitAmount,
+      dailyLossProgressPct: dailyLossProgressPct,
+      dailyBreached: dailyBreached,
+      maxDrawdownPct: maxDrawdownPct,
+      maxDrawdownType: maxDrawdownType,
+      refEquity: refEquity,
+      totalLossAmount: totalLossAmount,
+      totalDrawdownPct: totalDrawdownPct,
+      maxDrawdownAmount: maxDrawdownAmount,
+      drawdownFloor: drawdownFloor,
+      totalDrawdownProgressPct: totalDrawdownProgressPct,
+      totalBreached: totalBreached,
+      propStatus: acc.prop.status === 'breached' ? 'breached' : 'active',
+      breach: acc.prop.breach || null
+    };
+  }
+
+  function isPropBreached(account) {
+    const acc = account || activeAccount();
+    return Boolean(isPropAccount(acc) && acc.prop.status === 'breached');
+  }
+
+  function evaluatePropBreach(account, options) {
+    const acc = account || activeAccount();
+    if (!isPropAccount(acc)) return null;
+    const prog = propStageProgress(acc);
+    if (!prog) return null;
+    const tz = (acc.settings && acc.settings.timezone) || U.systemTimeZone();
+    const today = U.todayISO(tz);
+    const checkDateOpt = options && U.validDateISO(options.checkDate);
+    if (prog.totalBreached) {
+      return {
+        reason: 'total',
+        date: checkDateOpt || today,
+        limitPct: prog.maxDrawdownPct,
+        actualPct: Math.round(prog.totalDrawdownPct * 100) / 100,
+        lossAmount: Math.round(prog.totalLossAmount * 100) / 100,
+        balance: Math.round(prog.balance * 100) / 100,
+        stageId: prog.stage.id,
+        stageName: prog.stage.name
+      };
+    }
+    if (prog.dailyLossLimitPct !== null && prog.dailyLossLimitPct > 0) {
+      const datesToCheck = [today];
+      if (checkDateOpt && checkDateOpt !== today) datesToCheck.push(checkDateOpt);
+      const dMap = dayPnlMap(tradesForPropStage(acc.trades || [], acc, 'current'));
+      for (let i = 0; i < datesToCheck.length; i++) {
+        const checkDay = datesToCheck[i];
+        const info = dMap.get(checkDay);
+        const dayPnl = info ? info.pnl : 0;
+        if (dayPnl >= 0) continue;
+        let netBeforeDay = 0;
+        dMap.forEach(function (entry, day) {
+          if (day < checkDay) netBeforeDay += entry.pnl;
+        });
+        const sodBal = Math.max(0, prog.startBalance + prog.adjustment + netBeforeDay);
+        if (sodBal <= 0) continue;
+        const lossPct = (-dayPnl / sodBal) * 100;
+        if (lossPct + 1e-9 >= prog.dailyLossLimitPct) {
+          return {
+            reason: 'daily',
+            date: checkDay,
+            limitPct: prog.dailyLossLimitPct,
+            actualPct: Math.round(lossPct * 100) / 100,
+            lossAmount: Math.round(-dayPnl * 100) / 100,
+            balance: Math.round(prog.balance * 100) / 100,
+            stageId: prog.stage.id,
+            stageName: prog.stage.name
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function applyPropBreachCheck(id, options) {
+    const acc = accountById(id);
+    if (!acc || !isPropAccount(acc)) return { breached: false, alreadyBreached: false };
+    if (acc.prop.status === 'breached') {
+      return { breached: false, alreadyBreached: true, breach: acc.prop.breach };
+    }
+    const breach = evaluatePropBreach(acc, options);
+    if (!breach) return { breached: false, alreadyBreached: false };
+    acc.prop.status = 'breached';
+    acc.prop.breach = Object.assign({}, breach, { at: new Date().toISOString() });
+    invalidateCache();
+    return { breached: true, alreadyBreached: false, breach: acc.prop.breach };
+  }
+
+  function reopenPropAccount(id) {
+    const acc = accountById(id);
+    if (!acc || !isPropAccount(acc)) return false;
+    acc.prop.status = 'active';
+    acc.prop.breach = null;
+    invalidateCache();
+    return true;
+  }
+
   function resetData(keepSettings) {
     const account = activeAccount();
     if (!account) return Promise.resolve(false);
     account.trades = [];
     account.notes = [];
     account.demo = false;
-    if (!keepSettings) account.settings = normalizeSettings(DEFAULT_SETTINGS);
+    if (!keepSettings) {
+      account.settings = normalizeSettings(DEFAULT_SETTINGS);
+      delete account.prop;
+    } else if (isPropAccount(account)) {
+      const today = U.todayISO(account.settings && account.settings.timezone);
+      account.prop.currentStageIndex = 0;
+      account.prop.status = 'active';
+      account.prop.breach = null;
+      account.prop.stages.forEach(function (stage, index) {
+        stage.status = index === 0 ? 'active' : 'pending';
+        stage.startedAt = index === 0 ? today : '';
+        stage.passedAt = '';
+        stage.balanceAdjustment = 0;
+      });
+    } else if (account.settings) {
+      delete account.settings.balanceAdjustment;
+    }
     invalidateCache();
     return save();
   }
@@ -1290,16 +1659,187 @@
     return root.accounts.find(function (account) { return account.id === id; }) || null;
   }
 
-  function addAccount(name) {
+  function addAccount(name, options) {
     if (root.accounts.length >= MAX_ACCOUNTS) return null;
     const current = activeAccount();
     const settings = Object.assign({}, DEFAULT_SETTINGS, current ? current.settings : {});
     delete settings.upscale;
-    const account = createAccount(name, settings, root.accounts.length);
+    delete settings.balanceAdjustment;
+    let prop = null;
+    if (options && typeof options === 'object') {
+      if (options.startBalance !== undefined) {
+        const sb = boundedNum(options.startBalance);
+        if (sb !== null && sb >= 0) settings.startBalance = Math.round(sb * 100) / 100;
+      }
+      if (options.currency) settings.currency = asString(options.currency).trim().slice(0, 3) || settings.currency;
+      if (options.prop) {
+        prop = normalizeProp(options.prop);
+        if (prop) {
+          const today = U.todayISO(settings.timezone);
+          const active = prop.stages[prop.currentStageIndex];
+          if (active && !active.startedAt) active.startedAt = today;
+        }
+      }
+    }
+    const account = createAccount(name, settings, root.accounts.length, prop);
     root.accounts.push(account);
     root.activeAccountId = account.id;
     invalidateCache();
     return account;
+  }
+
+  function updateAccount(id, patch) {
+    const account = accountById(id);
+    if (!account || !patch || typeof patch !== 'object') return false;
+    if (patch.name !== undefined) {
+      const nextName = String(patch.name || '').trim().slice(0, 40);
+      if (!nextName) return false;
+      account.name = nextName;
+    }
+    if (patch.startBalance !== undefined) {
+      const sb = boundedNum(patch.startBalance);
+      if (sb !== null && sb >= 0) account.settings.startBalance = Math.round(sb * 100) / 100;
+    }
+    if (patch.prop !== undefined) {
+      if (patch.prop === null) {
+        delete account.prop;
+        if (account.settings) delete account.settings.balanceAdjustment;
+        if (Array.isArray(account.trades)) {
+          account.trades.forEach(function (trade) {
+            if (trade && trade.propStageId !== undefined) delete trade.propStageId;
+          });
+        }
+      } else {
+        const wasProp = isPropAccount(account);
+        const prevStagesById = new Map();
+        if (wasProp) {
+          account.prop.stages.forEach(function (stage) {
+            prevStagesById.set(stage.id, stage);
+          });
+        }
+        const nextProp = normalizeProp(patch.prop);
+        if (!nextProp) return false;
+        if (wasProp && patch.prop.status === undefined && account.prop.status === 'breached') {
+          nextProp.status = 'breached';
+          nextProp.breach = account.prop.breach || null;
+        }
+        const today = U.todayISO(account.settings && account.settings.timezone);
+        nextProp.stages.forEach(function (stage) {
+          const prev = prevStagesById.get(stage.id);
+          if (prev) {
+            if (!stage.startedAt && prev.startedAt) stage.startedAt = prev.startedAt;
+            if (!stage.passedAt && prev.passedAt) stage.passedAt = prev.passedAt;
+            if (!stage.balanceAdjustment && prev.balanceAdjustment) stage.balanceAdjustment = prev.balanceAdjustment;
+          }
+        });
+        const newActiveStage = nextProp.stages[nextProp.currentStageIndex];
+        if (!wasProp) {
+          const oldAdj = (account.settings && U.parseNum(account.settings.balanceAdjustment)) || 0;
+          if (Math.abs(oldAdj) >= 0.005) {
+            newActiveStage.balanceAdjustment = Math.round(oldAdj * 100) / 100;
+          }
+          if (account.settings) delete account.settings.balanceAdjustment;
+          if (!newActiveStage.startedAt) newActiveStage.startedAt = today;
+          if (Array.isArray(account.trades)) {
+            account.trades.forEach(function (trade) {
+              if (trade && !trade.propStageId) trade.propStageId = newActiveStage.id;
+            });
+          }
+        } else {
+          const validIds = new Set(nextProp.stages.map(function (s) { return s.id; }));
+          if (!newActiveStage.startedAt) newActiveStage.startedAt = today;
+          if (Array.isArray(account.trades)) {
+            account.trades.forEach(function (trade) {
+              if (trade && (!trade.propStageId || !validIds.has(trade.propStageId))) {
+                trade.propStageId = newActiveStage.id;
+              }
+            });
+          }
+        }
+        account.prop = nextProp;
+      }
+    }
+    invalidateCache();
+    return true;
+  }
+
+  function setAccountBalance(id, mode, targetValue, options) {
+    const account = accountById(id);
+    if (!account || !account.settings) return { ok: false, error: tr('Счёт не найден.') };
+    const val = boundedNum(targetValue);
+    if (val === null || val < 0) return { ok: false, error: tr('Сумма должна быть неотрицательным числом.') };
+    const roundedTarget = Math.round(val * 100) / 100;
+    const isProp = isPropAccount(account);
+    const activeStage = isProp ? activePropStage(account) : null;
+    if (mode === 'initial') {
+      account.settings.startBalance = roundedTarget;
+      if (options && options.resetAdjustment) {
+        if (isProp && activeStage) activeStage.balanceAdjustment = 0;
+        else delete account.settings.balanceAdjustment;
+      }
+    } else {
+      const scopeTrades = isProp ? tradesForPropStage(account.trades, account, 'current') : account.trades;
+      let realizedPnl = 0;
+      (Array.isArray(scopeTrades) ? scopeTrades : []).forEach(function (trade) {
+        const pnl = tradePnl(trade);
+        if (pnl !== null && Number.isFinite(pnl)) realizedPnl += pnl;
+      });
+      const start = U.parseNum(account.settings.startBalance) || 0;
+      const rawAdj = Math.round((roundedTarget - start - realizedPnl) * 100) / 100;
+      const adj = Math.abs(rawAdj) < 0.005 ? 0 : rawAdj;
+      if (isProp && activeStage) {
+        activeStage.balanceAdjustment = adj;
+      } else if (adj === 0) {
+        delete account.settings.balanceAdjustment;
+      } else {
+        account.settings.balanceAdjustment = adj;
+      }
+    }
+    invalidateCache();
+    const scopeNow = isProp ? tradesForPropStage(account.trades, account, 'current') : account.trades;
+    let netNow = 0;
+    (Array.isArray(scopeNow) ? scopeNow : []).forEach(function (trade) {
+      const pnl = tradePnl(trade);
+      if (pnl !== null && Number.isFinite(pnl)) netNow += pnl;
+    });
+    const adjNow = accountBalanceAdjustment(account, 'current');
+    return {
+      ok: true,
+      startBalance: account.settings.startBalance,
+      balanceAdjustment: adjNow,
+      currentBalance: (U.parseNum(account.settings.startBalance) || 0) + adjNow + netNow
+    };
+  }
+
+  function advancePropStage(id) {
+    const account = accountById(id);
+    if (!account || !isPropAccount(account)) return { ok: false, error: tr('Это не проп-счёт.') };
+    if (isPropBreached(account)) return { ok: false, error: tr('Счёт закрыт из-за превышения просадки.') };
+    const stages = account.prop.stages;
+    const curIdx = U.clamp(Math.floor(U.parseNum(account.prop.currentStageIndex) || 0), 0, stages.length - 1);
+    if (curIdx >= stages.length - 1) return { ok: false, error: tr('Это уже последняя стадия.') };
+    const today = U.todayISO(account.settings && account.settings.timezone);
+    const prevStage = stages[curIdx];
+    if (Array.isArray(account.trades)) {
+      account.trades.forEach(function (trade) {
+        if (trade && !trade.propStageId) trade.propStageId = prevStage.id;
+      });
+    }
+    prevStage.status = 'passed';
+    prevStage.passedAt = today;
+    account.prop.currentStageIndex = curIdx + 1;
+    const nextStage = stages[account.prop.currentStageIndex];
+    nextStage.status = 'active';
+    nextStage.startedAt = today;
+    nextStage.passedAt = '';
+    nextStage.balanceAdjustment = 0;
+    invalidateCache();
+    return {
+      ok: true,
+      prevStage: prevStage,
+      nextStage: nextStage,
+      currentStageIndex: account.prop.currentStageIndex
+    };
   }
 
   function renameAccount(id, name) {
@@ -1599,8 +2139,8 @@
     return cloneJsonValue(srcRoot);
   }
 
-  async function exportSnapshot() {
-    const snapshot = cloneExportSnapshot(root);
+  async function exportSnapshot(sourceRoot) {
+    const snapshot = cloneExportSnapshot(sourceRoot || root);
     const listFor = function (trade) {
       if (Array.isArray(trade.screenshots) && trade.screenshots.length) return trade.screenshots;
       return trade.screenshot ? [{ src: trade.screenshot, label: '' }] : [];
@@ -1638,6 +2178,17 @@
       }
     }
     return snapshot;
+  }
+
+  async function exportAccountSnapshot(id) {
+    const acc = accountById(id);
+    if (!acc) return null;
+    return exportSnapshot({
+      version: SCHEMA_VERSION,
+      profile: root.profile,
+      activeAccountId: acc.id,
+      accounts: [acc]
+    });
   }
 
   function tradeEntries(trade) {
@@ -2669,19 +3220,37 @@
   }
 
   function balanceAll() {
+    const acc = activeAccount();
     const base = U.parseNum(state.settings.startBalance) || 0;
+    const adj = accountBalanceAdjustment(acc, 'current');
+    const isProp = isPropAccount(acc);
+    const activeStage = isProp ? activePropStage(acc) : null;
+    const stageKey = activeStage ? activeStage.id : '';
     const trades = state.trades;
-    if (sameTradeList(balanceCache, trades) && balanceCache.base === base) return balanceCache.value;
+    if (sameTradeList(balanceCache, trades) &&
+        balanceCache.base === base &&
+        balanceCache.adj === adj &&
+        balanceCache.stageKey === stageKey) {
+      return balanceCache.value;
+    }
     let net = 0;
-    if (sameTradeList(dayPnlCache, trades)) {
-      net = dayPnlCache.totalPnl;
+    if (!isProp) {
+      if (sameTradeList(dayPnlCache, trades)) {
+        net = dayPnlCache.totalPnl;
+      } else {
+        for (let i = 0; i < trades.length; i++) {
+          const pnl = tradePnl(trades[i]);
+          if (pnl !== null) net += pnl;
+        }
+      }
     } else {
-      for (let i = 0; i < trades.length; i++) {
-        const pnl = tradePnl(trades[i]);
+      const stageTrades = tradesForPropStage(trades, acc, 'current');
+      for (let i = 0; i < stageTrades.length; i++) {
+        const pnl = tradePnl(stageTrades[i]);
         if (pnl !== null) net += pnl;
       }
     }
-    const value = base + net;
+    const value = base + adj + net;
     balanceCache = {
       rev: cacheRevision,
       trades: trades,
@@ -2689,6 +3258,8 @@
       first: trades[0],
       last: trades[trades.length - 1],
       base: base,
+      adj: adj,
+      stageKey: stageKey,
       value: value
     };
     return value;
@@ -2726,6 +3297,7 @@
     MAX_CHECKLIST: MAX_CHECKLIST,
     MAX_SCREENSHOTS: MAX_SCREENSHOTS,
     MAX_ACCOUNTS: MAX_ACCOUNTS,
+    MAX_PROP_STAGES: MAX_PROP_STAGES,
     MULTIPLIER_MIN: MULTIPLIER_MIN,
     MULTIPLIER_MAX: MULTIPLIER_MAX,
     QTY_EPSILON: QTY_EPSILON,
@@ -2749,6 +3321,20 @@
     accountById: accountById,
     setActiveAccount: setActiveAccount,
     addAccount: addAccount,
+    updateAccount: updateAccount,
+    setAccountBalance: setAccountBalance,
+    advancePropStage: advancePropStage,
+    isPropAccount: isPropAccount,
+    isPropBreached: isPropBreached,
+    evaluatePropBreach: evaluatePropBreach,
+    applyPropBreachCheck: applyPropBreachCheck,
+    reopenPropAccount: reopenPropAccount,
+    activePropStage: activePropStage,
+    propStageById: propStageById,
+    accountBalanceAdjustment: accountBalanceAdjustment,
+    tradesForPropStage: tradesForPropStage,
+    propStageProgress: propStageProgress,
+    exportAccountSnapshot: exportAccountSnapshot,
     renameAccount: renameAccount,
     deleteAccount: deleteAccount,
     saveScreenshot: saveScreenshotData,

@@ -2894,3 +2894,69 @@ test('M-09: async Upscale handlers update target account and do not clobber swit
   assert.equal(accB.settings.upscale.accountId, 'up-B');
   assert.equal(els['#upscaleSyncStatus'].textContent, 'Status B');
 });
+
+test('saveBalance updates balance with rollback on failure and saveSettings preserves balanceAdjustment', async function () {
+  let saveOk = true;
+  const noop = function () {
+    return {
+      value: '', textContent: '', innerHTML: '', hidden: true, disabled: false,
+      style: {}, dataset: {},
+      classList: { add: function () {}, remove: function () {}, toggle: function () {} },
+      querySelector: function () { return null; },
+      querySelectorAll: function () { return []; },
+      appendChild: function () {},
+      addEventListener: function () {},
+      focus: function () {},
+      remove: function () {}
+    };
+  };
+  const els = {
+    '#balanceInput': { value: '12345' },
+    '#balanceError': { hidden: true, textContent: '' },
+    '#saveBalanceBtn': { disabled: false },
+    '#balanceModal': { hidden: false, querySelector: function () { return null; } },
+    '#sidebarBalance': { textContent: '' },
+    '#sidebarDelta': { textContent: '', classList: { toggle: function () {} } },
+    '#sidebarToday': { innerHTML: '' },
+    '#navTradesCount': { textContent: '' },
+    '#sidebarAccountSelect': { innerHTML: '', value: '' },
+    '#settingCurrency': { value: '$' },
+    '#settingBalance': { value: '10000' },
+    '#settingRisk': { value: '1' },
+    '#settingRiskBase': { value: 'current' },
+    '#settingDailyLimit': { value: '3' },
+    '#settingMaxTrades': { value: '3' },
+    '#settingTimezone': { value: 'UTC' },
+    '#sessionSettings': { querySelectorAll: function () { return [{ querySelector: function (sel) { return sel.indexOf('name') !== -1 ? { value: 'Main' } : (sel.indexOf('start') !== -1 ? { value: '00:00' } : { value: 'main' }); }, dataset: { sessionKey: 'main' } }]; } },
+    '#checklistSettings': { querySelectorAll: function () { return []; } },
+    '#settingsSavedAt': { textContent: '' },
+    '#toasts': { appendChild: function () {} }
+  };
+  const { TJ, sandbox } = loadApp(els);
+  sandbox.document.body = { classList: { toggle: function () {} } };
+  sandbox.document.getElementById = function (id) { return els['#' + id] || noop(); };
+  sandbox.document.querySelectorAll = function () { return []; };
+  sandbox.document.createElement = function () { return noop(); };
+  TJ.store.save = async function () { return saveOk; };
+  TJ.store.state.trades = [];
+  TJ.store.state.settings.startBalance = 10000;
+  TJ.app.state.view = 'calculator';
+  TJ.app.state.balanceModalMode = 'current';
+
+  // Failure rolls back cleanly
+  saveOk = false;
+  await TJ.app.saveBalance({ preventDefault: function () {} });
+  assert.equal(TJ.store.balanceAll(), 10000);
+  assert.equal(els['#balanceError'].hidden, false);
+
+  // Success applies adjustment
+  saveOk = true;
+  await TJ.app.saveBalance({ preventDefault: function () {} });
+  assert.equal(TJ.store.balanceAll(), 12345);
+  assert.equal(TJ.store.state.settings.balanceAdjustment, 2345);
+
+  // saveSettings preserves balanceAdjustment
+  await TJ.app.saveSettings({ preventDefault: function () {} });
+  assert.equal(TJ.store.state.settings.balanceAdjustment, 2345);
+  assert.equal(TJ.store.balanceAll(), 12345);
+});

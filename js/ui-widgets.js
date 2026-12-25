@@ -207,8 +207,13 @@
     api.labelEl.textContent = valueText;
     const shouldSkip = (typeof selectEl.hasAttribute === 'function' && selectEl.hasAttribute('data-i18n-skip')) ||
       Boolean(selected && typeof selected.hasAttribute === 'function' && selected.hasAttribute('data-i18n-skip'));
-    if (shouldSkip) api.labelEl.setAttribute('data-i18n-skip', '');
-    else api.labelEl.removeAttribute('data-i18n-skip');
+    if (shouldSkip) {
+      api.labelEl.setAttribute('data-i18n-skip', '');
+      api.btn.setAttribute('data-i18n-skip', '');
+    } else {
+      api.labelEl.removeAttribute('data-i18n-skip');
+      api.btn.removeAttribute('data-i18n-skip');
+    }
     api.btn.disabled = Boolean(selectEl.disabled);
     const lang = NS.i18n && typeof NS.i18n.lang === 'function' ? NS.i18n.lang() : 'ru';
     const explicitAria = selectEl.getAttribute('aria-label');
@@ -220,14 +225,16 @@
       }
       baseLabel = api.baseLabel;
     }
-    const ariaLabel = baseLabel
-      ? (valueText && baseLabel !== valueText ? baseLabel + ': ' + valueText : baseLabel)
-      : valueText;
+    const translatedBase = baseLabel ? tr(baseLabel) : '';
+    const ariaValue = shouldSkip ? valueText : tr(valueText);
+    const ariaLabel = translatedBase
+      ? (ariaValue && translatedBase !== ariaValue ? translatedBase + ': ' + ariaValue : translatedBase)
+      : ariaValue;
     api.btn.setAttribute('aria-label', ariaLabel);
   }
 
   function applySelectClasses(selectEl, btn) {
-    if (selectEl.id === 'periodSelect') btn.classList.add('tj-select-period');
+    if (selectEl.id === 'periodSelect' || selectEl.id === 'propStageSelect') btn.classList.add('tj-select-period');
     if (hasClosest(selectEl, '.account-switch')) btn.classList.add('tj-select-sidebar');
     if (hasClosest(selectEl, '.field')) btn.classList.add('tj-select-field');
     if (hasClosest(selectEl, '.trades-toolbar') || hasClosest(selectEl, '.journal-toolbar') || hasClosest(selectEl, '.select-wrap')) {

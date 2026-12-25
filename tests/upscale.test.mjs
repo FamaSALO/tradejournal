@@ -824,3 +824,53 @@ test('M-16 & L-09: Upscale syncAccount localizes errors and desktop-bridge handl
   assert.ok(chunkCall);
   assert.equal(chunkCall.args.chunk, Buffer.from([72, 105, 33]).toString('base64'));
 });
+
+test('Upscale sync tags new trades with active propStageId and reconciles balance via adjustment', async function () {
+  const { TJ } = loadTradeJournal();
+  const s = TJ.store;
+  const acc = s.addAccount('Upscale Prop', {
+    startBalance: 10000,
+    prop: {
+      stages: [
+        { id: 'up-p1', name: 'Phase 1', targetPct: 10, funded: false },
+        { id: 'up-p2', name: 'Phase 2', targetPct: 5, funded: false }
+      ],
+      currentStageIndex: 0
+    }
+  });
+  const desktop = {
+    isDesktop: true,
+    upscaleRequest: async function (tjAccId, req) {
+      if (req.kind === 'accounts') return [{ accountId: 'up-prop-1', accountBalance: '10450' }];
+      if (req.kind === 'markets') return [{ id: 'm1', config: { ticker: 'BTC-USDT' } }];
+      if (req.kind === 'active') return [];
+      if (req.kind === 'history') {
+        return {
+          totalCount: 1,
+          data: [{
+            idx: 'pos-p1',
+            version: 1,
+            openedAt: '2026-06-01T10:00:00.000Z',
+            closedAt: '2026-06-01T12:00:00.000Z',
+            status: 'closed',
+            market: 'm1',
+            direction: 'long',
+            size: '1',
+            notional: '60000',
+            fee: '0',
+            pnl: '400'
+          }]
+        };
+      }
+      if (req.kind === 'positionEvents') return [];
+      return [];
+    }
+  };
+  const r1 = await TJ.upscale.syncAccount(desktop, s, acc.id, 'up-prop-1', { syncBalance: true });
+  assert.equal(r1.added, 1);
+  assert.equal(acc.trades[0].propStageId, 'up-p1');
+  // Nominal startBalance remains 10000; extra +50 goes into balanceAdjustment
+  assert.equal(acc.settings.startBalance, 10000);
+  assert.equal(s.activePropStage(acc).balanceAdjustment, 50);
+  assert.equal(s.balanceAll(), 10450);
+});

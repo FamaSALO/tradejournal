@@ -92,6 +92,12 @@
     profileAvatarDraft: '',
     accountModalMode: 'create',
     accountSaving: false,
+    propStage: 'current',
+    accountFormType: 'personal',
+    accountFormStages: [],
+    accountFormFundedIndex: 2,
+    balanceModalMode: 'initial',
+    balanceSaving: false,
     confirmResolver: null,
     backupPasswordResolver: null,
     backupPasswordMode: 'encrypt',
@@ -438,6 +444,7 @@
 
     const showPeriod = view === 'dashboard' || view === 'analytics';
     $('#periodWrap').classList.toggle('hidden', !showPeriod);
+    renderPropStageControls();
 
     if (options.push !== false && location.hash !== '#' + view) {
       try { location.hash = view; } catch (err) { /* ignore */ }
@@ -480,8 +487,74 @@
      Sidebar & common
      ============================================================ */
 
+  function isProp() {
+    return typeof store.isPropAccount === 'function' && store.isPropAccount(store.activeAccount());
+  }
+
+  function ensureValidPropStageFilter() {
+    const account = store.activeAccount();
+    if (!account || !isProp()) {
+      state.propStage = 'current';
+      return 'current';
+    }
+    if (state.propStage === 'current' || state.propStage === 'all') return state.propStage;
+    if (!store.propStageById(account, state.propStage)) {
+      state.propStage = 'current';
+    }
+    return state.propStage;
+  }
+
+  function activeStageTrades() {
+    const account = store.activeAccount();
+    if (!account || !isProp()) return store.state.trades;
+    return store.tradesForPropStage(store.state.trades, account, 'current');
+  }
+
+  function scopedTrades() {
+    const account = store.activeAccount();
+    if (!account || !isProp()) return store.state.trades;
+    return store.tradesForPropStage(store.state.trades, account, ensureValidPropStageFilter());
+  }
+
+  function scopedBaseBalance() {
+    const account = store.activeAccount();
+    const start = U.parseNum(store.state.settings.startBalance) || 0;
+    const adj = typeof store.accountBalanceAdjustment === 'function'
+      ? store.accountBalanceAdjustment(account, ensureValidPropStageFilter())
+      : 0;
+    return start + adj;
+  }
+
+  function renderPropStageControls() {
+    const wrap = $('#propStageWrap');
+    const select = $('#propStageSelect');
+    if (!wrap || !select) return;
+    const account = store.activeAccount();
+    const propActive = isProp() && (state.view === 'dashboard' || state.view === 'trades' || state.view === 'calendar' || state.view === 'analytics');
+    wrap.classList.toggle('hidden', !propActive);
+    if (!propActive || !account || !account.prop) return;
+    const filter = ensureValidPropStageFilter();
+    const stages = account.prop.stages;
+    const curStage = store.activePropStage(account);
+    const options = [
+      '<option data-i18n-skip value="current">' + U.escapeHtml(T('Текущая:') + ' ' + (curStage ? curStage.name : '')) + '</option>'
+    ];
+    stages.forEach(function (stage) {
+      const mark = stage.status === 'passed' ? ' ✓' : (stage.funded ? ' ★' : '');
+      options.push(
+        '<option data-i18n-skip value="' + U.escapeHtml(stage.id) + '">' +
+        U.escapeHtml(stage.name + mark) + '</option>'
+      );
+    });
+    options.push('<option value="all">' + U.escapeHtml(T('Все стадии')) + '</option>');
+    select.innerHTML = options.join('');
+    select.value = filter;
+    if (NS.ui) NS.ui.syncSelect(select);
+  }
+
   function renderSidebar() {
     const settings = store.state.settings;
+    const account = store.activeAccount();
     const balance = store.balanceAll();
     const start = U.parseNum(settings.startBalance) || 0;
     const net = balance - start;
@@ -494,15 +567,57 @@
     delta.classList.toggle('pos', roi > 0.004);
 
     const today = todayInAccount();
-    const todayInfo = store.dayPnlMap(store.state.trades).get(today);
+    const todayInfo = store.dayPnlMap(activeStageTrades()).get(today);
     const todayPnl = todayInfo ? todayInfo.pnl : 0;
     const todayEl = $('#sidebarToday');
     todayEl.innerHTML = T('сегодня') + ' <b class="' + toneClass(todayPnl) + '">' + U.escapeHtml(U.money(todayPnl, { sign: true })) + '</b>';
 
-    $('#navTradesCount').textContent = store.state.trades.length;
+    const propMeta = $('#sidebarPropMeta');
+    if (propMeta) {
+      const progress = isProp() && typeof store.propStageProgress === 'function'
+        ? store.propStageProgress(account)
+        : null;
+      if (progress) {
+        propMeta.hidden = false;
+        const breached = Boolean(typeof store.isPropBreached === 'function' && store.isPropBreached(account));
+        if (breached) {
+          const reasonShort = progress.breach && progress.breach.reason === 'daily'
+            ? T('Дневная просадка')
+            : (progress.breach && progress.breach.reason === 'total' ? T('Общая просадка') : T('Превышена просадка'));
+          propMeta.innerHTML =
+            '<div class="sidebar-prop-row">' +
+              '<span class="sidebar-prop-closed">✕ ' + U.escapeHtml(T('Счёт закрыт')) + '</span>' +
+            '</div>' +
+            '<div class="sidebar-prop-row"><span class="muted small">' + U.escapeHtml(reasonShort) + '</span></div>';
+        } else {
+          const pctLabel = progress.targetPct !== null
+            ? ((progress.profitPct > 0 ? '+' : '') + U.percent(progress.profitPct, 1) + ' / ' + U.percent(progress.targetPct, 1))
+            : ((progress.profitPct > 0 ? '+' : '') + U.percent(progress.profitPct, 1));
+          const fillWidth = progress.progressPct !== null ? Math.max(0, Math.min(100, progress.progressPct)) : 0;
+          const barClass = progress.targetReached ? 'is-reached' : (progress.profit < -0.004 ? 'is-neg' : '');
+          propMeta.innerHTML =
+            '<div class="sidebar-prop-row">' +
+              '<span class="sidebar-prop-stage" data-i18n-skip>' +
+                U.escapeHtml(progress.stage.name) +
+                (progress.isFunded ? ' <b class="sidebar-funded-star">★</b>' : '') +
+              '</span>' +
+              '<span class="sidebar-prop-pct ' + (progress.targetReached ? 'pos' : toneClass(progress.profit)) + '">' + U.escapeHtml(pctLabel) + '</span>' +
+            '</div>' +
+            (progress.targetPct !== null
+              ? '<div class="sidebar-prop-bar"><i class="' + barClass + '" style="width:' + fillWidth.toFixed(1) + '%"></i></div>'
+              : '');
+        }
+      } else {
+        propMeta.hidden = true;
+        propMeta.innerHTML = '';
+      }
+    }
+
+    $('#navTradesCount').textContent = scopedTrades().length;
 
     renderAvatar();
     renderSidebarAccounts();
+    renderPropStageControls();
   }
 
   function initialsOf(name) {
@@ -552,7 +667,10 @@
   function renderAccountSelectOptions(select) {
     if (!select) return;
     select.innerHTML = store.state.accounts.map(function (account) {
-      return '<option data-i18n-skip value="' + U.escapeHtml(account.id) + '">' + U.escapeHtml(account.name) + '</option>';
+      const closedSuffix = (typeof store.isPropBreached === 'function' && store.isPropBreached(account))
+        ? ' (' + T('закрыт') + ')'
+        : '';
+      return '<option data-i18n-skip value="' + U.escapeHtml(account.id) + '">' + U.escapeHtml(account.name + closedSuffix) + '</option>';
     }).join('');
     select.value = store.state.activeAccountId;
   }
@@ -563,7 +681,8 @@
     const accounts = store.state.accounts;
     let sig = store.state.activeAccountId + '\u0000';
     for (let i = 0; i < accounts.length; i++) {
-      sig += accounts[i].id + '\u0001' + accounts[i].name + '\u0002';
+      const breachedFlag = (typeof store.isPropBreached === 'function' && store.isPropBreached(accounts[i])) ? '1' : '0';
+      sig += accounts[i].id + '\u0001' + accounts[i].name + '\u0001' + breachedFlag + '\u0002';
     }
     if (lastSidebarAccountsEl === select && lastSidebarAccountsSig === sig) return;
     lastSidebarAccountsEl = select;
@@ -589,7 +708,7 @@
   }
 
   function hasActiveEditor() {
-    const modalIds = ['#tradeModal', '#noteModal', '#csvModal', '#accountModal', '#confirmModal', '#backupPasswordModal'];
+    const modalIds = ['#tradeModal', '#noteModal', '#csvModal', '#accountModal', '#balanceModal', '#confirmModal', '#backupPasswordModal'];
     return modalIds.some(function (sel) {
       const el = $(sel);
       return !!(el && !el.hidden);
@@ -876,12 +995,21 @@
 
   function buildPeriodMetrics() {
     const settings = store.state.settings;
-    const trades = store.state.trades;
+    const account = store.activeAccount();
+    const trades = scopedTrades();
+    const stageFilter = ensureValidPropStageFilter();
+    const activeStage = isProp() ? store.activePropStage(account) : null;
+    const adj = typeof store.accountBalanceAdjustment === 'function'
+      ? store.accountBalanceAdjustment(account, stageFilter)
+      : 0;
     const range = currentRange();
     const rev = store.cacheVersion ? store.cacheVersion() : 0;
     const cacheKey = [
       rev,
       store.state.activeAccountId,
+      stageFilter,
+      activeStage ? activeStage.id : '',
+      adj,
       state.dateMode,
       state.period,
       range.from || '',
@@ -897,7 +1025,7 @@
     const closedAll = store.sortTrades(trades.filter(store.hasRealized), 'asc');
     const filtered = filterByRange(closedAll, range);
     const beforePnl = computeBeforePnl(closedAll, range);
-    const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
+    const base = scopedBaseBalance() + beforePnl;
     const m = store.metrics(filtered, base, { sortedAsc: true });
     const result = { range: range, closedAll: closedAll, filtered: filtered, base: base, m: m };
     periodMetricsCache = { key: cacheKey, trades: trades, result: result };
@@ -943,8 +1071,170 @@
     NS.charts.bars($('#dailyChart'), lastDashboardCharts.daily, { emptyText: T('За этот период сделок не было') });
   }
 
+  function renderPropCard() {
+    const card = $('#propCard');
+    if (!card) return;
+    const account = store.activeAccount();
+    if (!account || !isProp() || typeof store.propStageProgress !== 'function') {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    const filter = ensureValidPropStageFilter();
+    const currentProgress = store.propStageProgress(account);
+    if (!currentProgress) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    const stages = account.prop.stages;
+    let viewingIndex = currentProgress.index;
+    if (filter !== 'current' && filter !== 'all') {
+      const found = stages.findIndex(function (s) { return s.id === filter; });
+      if (found >= 0) viewingIndex = found;
+    }
+    const viewing = filter === 'all' ? currentProgress : store.propStageProgress(account, viewingIndex);
+    card.hidden = false;
+
+    const stepperHtml = stages.map(function (st, idx) {
+      const classes = ['prop-step'];
+      if (st.status === 'passed') classes.push('is-passed');
+      else if (st.status === 'active') classes.push('is-active');
+      if (st.funded) classes.push('is-funded');
+      const isViewing = (filter === 'current' && idx === currentProgress.index) || (filter === st.id);
+      if (isViewing) classes.push('is-viewing');
+      const meta = st.targetPct !== null ? ('+' + U.percent(st.targetPct, 1)) : (st.funded ? T('Funded') : '');
+      const icon = st.status === 'passed' ? '✓ ' : (st.funded ? '★ ' : (idx + 1) + '. ');
+      return '<button type="button" class="' + classes.join(' ') + '" data-prop-stage-select="' + U.escapeHtml(idx === currentProgress.index ? 'current' : st.id) + '">' +
+        '<span class="prop-step-name" data-i18n-skip>' + U.escapeHtml(icon + st.name) + '</span>' +
+        (meta ? '<small>' + U.escapeHtml(meta) + '</small>' : '') +
+        '</button>';
+    }).join('');
+
+    const isBreached = Boolean(typeof store.isPropBreached === 'function' && store.isPropBreached(account));
+    card.classList.toggle('is-breached', isBreached);
+    const fillPct = viewing.progressPct !== null ? Math.max(0, Math.min(100, viewing.progressPct)) : 0;
+    const fillClass = viewing.targetReached ? 'is-reached' : (viewing.profit < -0.004 ? 'is-neg' : '');
+    const statusBadge = isBreached
+      ? '<span class="chip neg">✕ ' + U.escapeHtml(T('Счёт закрыт')) + '</span>'
+      : (viewing.isFunded
+        ? '<span class="chip prop-funded-badge">★ Funded</span>'
+        : (viewing.stage.status === 'passed'
+          ? '<span class="chip pos">✓ ' + U.escapeHtml(T('Пройдена')) + '</span>'
+          : (viewing.targetReached
+            ? '<span class="chip pos">✓ ' + U.escapeHtml(T('Цель достигнута')) + '</span>'
+            : '<span class="chip">' + U.escapeHtml(T('В процессе')) + '</span>')));
+
+    const actionsHtml = [];
+    if (isBreached) {
+      actionsHtml.push('<button type="button" class="btn btn-primary btn-sm" data-prop-action="export-account-json">' + U.escapeHtml(T('Скачать архив (JSON)')) + '</button>');
+      actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="export-account-csv">' + U.escapeHtml(T('Скачать сделки (CSV)')) + '</button>');
+      actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="reopen">' + U.escapeHtml(T('Снять блокировку')) + '</button>');
+      actionsHtml.push('<button type="button" class="btn btn-danger-ghost btn-sm" data-prop-action="delete-account">' + U.escapeHtml(T('Удалить счёт')) + '</button>');
+    } else {
+      if (currentProgress.hasNextStage && currentProgress.nextStage) {
+        actionsHtml.push(
+          '<button type="button" class="btn ' + (currentProgress.targetReached ? 'btn-primary' : 'btn-ghost') + ' btn-sm" data-prop-action="advance" data-i18n-skip>' +
+          U.escapeHtml(T('Перейти на «{name}» →').replace('{name}', currentProgress.nextStage.name)) +
+          '</button>'
+        );
+      }
+      actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="edit-balance">' + U.escapeHtml(T('Баланс')) + '</button>');
+      actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="edit-account">' + U.escapeHtml(T('Настроить')) + '</button>');
+    }
+
+    let breachBannerHtml = '';
+    if (isBreached && currentProgress.breach) {
+      const b = currentProgress.breach;
+      const limitStr = b.limitPct !== null && b.limitPct !== undefined ? U.percent(b.limitPct, 1) : '—';
+      const actualStr = b.actualPct !== null && b.actualPct !== undefined ? U.percent(b.actualPct, 2) : '—';
+      const lossStr = U.money(-Math.abs(b.lossAmount || 0));
+      const dateStr = b.date ? U.formatDate(b.date, 'med') : '—';
+      const template = b.reason === 'daily'
+        ? T('Достигнут лимит дневной просадки ({limit}): убыток {loss} ({actual}) · {date}')
+        : T('Достигнут лимит общей просадки ({limit}): убыток {loss} ({actual}) · {date}');
+      breachBannerHtml = '<div class="prop-breach-banner">' +
+        U.escapeHtml(template.replace('{limit}', limitStr).replace('{loss}', lossStr).replace('{actual}', actualStr).replace('{date}', dateStr)) +
+        '</div>';
+    }
+
+    const riskItems = [];
+    if (viewing.dailyLossLimitPct !== null && viewing.dailyLossLimitPct > 0) {
+      const dFill = viewing.dailyLossProgressPct !== null ? Math.max(0, Math.min(100, viewing.dailyLossProgressPct)) : 0;
+      const dClass = dFill >= 90 ? 'is-bad' : (dFill >= 60 ? 'is-warn' : '');
+      const dLimitMoney = viewing.dailyLossLimitAmount !== null ? U.money(viewing.dailyLossLimitAmount) : '—';
+      const dLossMoney = U.money(viewing.dailyLossAmount || 0);
+      riskItems.push(
+        '<div class="prop-risk-item">' +
+          '<div class="prop-risk-head"><span>' + U.escapeHtml(T('Дневная просадка')) + '</span>' +
+          '<b>' + U.escapeHtml(U.percent(viewing.dailyLossPct || 0, 2) + ' / ' + U.percent(viewing.dailyLossLimitPct, 1)) + '</b></div>' +
+          '<div class="prop-risk-track"><i class="' + dClass + '" style="width:' + dFill.toFixed(1) + '%"></i></div>' +
+          '<div class="prop-risk-sub"><span>' + U.escapeHtml(T('Убыток сегодня:') + ' ' + dLossMoney) + '</span><span>' + U.escapeHtml(T('Лимит:') + ' ' + dLimitMoney) + '</span></div>' +
+        '</div>'
+      );
+    }
+    if (viewing.maxDrawdownPct !== null && viewing.maxDrawdownPct > 0) {
+      const tFill = viewing.totalDrawdownProgressPct !== null ? Math.max(0, Math.min(100, viewing.totalDrawdownProgressPct)) : 0;
+      const tClass = tFill >= 90 ? 'is-bad' : (tFill >= 60 ? 'is-warn' : '');
+      const tLimitMoney = viewing.maxDrawdownAmount !== null ? U.money(viewing.maxDrawdownAmount) : '—';
+      const tLossMoney = U.money(viewing.totalLossAmount || 0);
+      const tType = viewing.maxDrawdownType === 'trailing' ? 'Trailing' : 'Static';
+      const floorStr = viewing.drawdownFloor !== null ? U.money(viewing.drawdownFloor) : '—';
+      riskItems.push(
+        '<div class="prop-risk-item">' +
+          '<div class="prop-risk-head"><span>' + U.escapeHtml(T('Общая просадка') + ' (' + tType + ')') + '</span>' +
+          '<b>' + U.escapeHtml(U.percent(viewing.totalDrawdownPct || 0, 2) + ' / ' + U.percent(viewing.maxDrawdownPct, 1)) + '</b></div>' +
+          '<div class="prop-risk-track"><i class="' + tClass + '" style="width:' + tFill.toFixed(1) + '%"></i></div>' +
+          '<div class="prop-risk-sub"><span>' + U.escapeHtml(tLossMoney + ' / ' + tLimitMoney) + '</span><span>' + U.escapeHtml(T('Стоп-баланс:') + ' ' + floorStr) + '</span></div>' +
+        '</div>'
+      );
+    }
+    const riskGridHtml = riskItems.length ? '<div class="prop-risk-grid">' + riskItems.join('') + '</div>' : '';
+
+    const targetMeta = viewing.targetPct !== null && viewing.targetAmount !== null
+      ? U.money(viewing.targetAmount, { sign: true }) + ' (' + U.percent(viewing.targetPct, 1) + ')'
+      : '—';
+    const remainingText = viewing.targetPct !== null && viewing.remainingAmount !== null
+      ? (viewing.targetReached ? T('Выполнено!') : U.money(viewing.remainingAmount))
+      : '—';
+
+    card.innerHTML =
+      '<div class="prop-card-top">' +
+        '<div class="prop-card-title">' +
+          '<div class="prop-card-heading">' +
+            '<h2>' + U.escapeHtml(T('Проп-счёт')) + ' · <span data-i18n-skip>' + U.escapeHtml(viewing.stage.name) + '</span></h2>' +
+            statusBadge +
+          '</div>' +
+          '<p>' + U.escapeHtml(filter === 'all' ? T('Показаны все стадии — прогресс указан для активной стадии') : (viewing.stage.startedAt ? T('Старт стадии:') + ' ' + U.formatDate(viewing.stage.startedAt, 'med') : T('Нажмите на стадию, чтобы посмотреть её сделки'))) + '</p>' +
+        '</div>' +
+        '<div class="prop-card-actions">' + actionsHtml.join('') + '</div>' +
+      '</div>' +
+      breachBannerHtml +
+      '<div class="prop-stepper" role="group" aria-label="' + U.escapeHtml(T('Стадии проп-счёта')) + '">' + stepperHtml + '</div>' +
+      (viewing.targetPct !== null
+        ? '<div class="prop-progress-wrap">' +
+            '<div class="prop-progress-head">' +
+              '<span>' + U.escapeHtml(T('Прогресс цели')) + '</span>' +
+              '<b class="' + (viewing.targetReached ? 'pos' : toneClass(viewing.profit)) + '">' +
+                U.escapeHtml((viewing.profitPct > 0 ? '+' : '') + U.percent(viewing.profitPct, 2) + ' / ' + U.percent(viewing.targetPct, 1)) +
+              '</b>' +
+            '</div>' +
+            '<div class="prop-progress-track"><i class="' + fillClass + '" style="width:' + fillPct.toFixed(1) + '%"></i></div>' +
+          '</div>'
+        : '') +
+      riskGridHtml +
+      '<div class="prop-metrics">' +
+        '<div><span>' + U.escapeHtml(T('Размер счёта')) + '</span><strong>' + U.escapeHtml(U.money(viewing.startBalance)) + '</strong></div>' +
+        '<div><span>' + U.escapeHtml(T('Баланс стадии')) + '</span><strong>' + U.escapeHtml(U.money(viewing.balance)) + '</strong></div>' +
+        '<div><span>' + U.escapeHtml(T('Прибыль стадии')) + '</span><strong class="' + toneClass(viewing.profit) + '">' + U.escapeHtml(U.money(viewing.profit, { sign: true })) + '</strong></div>' +
+        '<div><span>' + U.escapeHtml(T('Цель')) + '</span><strong>' + U.escapeHtml(targetMeta) + '</strong></div>' +
+        '<div><span>' + U.escapeHtml(T('Осталось')) + '</span><strong class="' + (viewing.targetReached ? 'pos' : '') + '">' + U.escapeHtml(remainingText) + '</strong></div>' +
+      '</div>';
+  }
+
   function renderDashboard() {
     $('#welcomeBanner').hidden = !store.state.demo;
+    renderPropCard();
 
     const data = buildPeriodMetrics();
     const m = data.m;
@@ -1009,7 +1299,7 @@
       ? m.currentStreak.n + (m.currentStreak.type === 'win' ? 'W' : 'L')
       : '—';
     const riskBaseMode = store.state.settings && store.state.settings.riskBase === 'initial' ? 'initial' : 'current';
-    const openRisk = store.openPortfolioRisk(store.state.trades, store.riskCapital(riskBaseMode));
+    const openRisk = store.openPortfolioRisk(scopedTrades(), store.riskCapital(riskBaseMode));
     const parsedDailyLimit = U.parseNum(store.state.settings && store.state.settings.dailyLossLimit);
     const dailyLimit = parsedDailyLimit !== null && parsedDailyLimit >= 0 ? parsedDailyLimit : 3;
     const openRiskTone = openRisk.unprotectedCount > 0
@@ -1254,9 +1544,11 @@
 
   function disciplineSnapshot() {
     const settings = store.state.settings;
+    const account = store.activeAccount();
     const today = todayInAccount();
-    const todayTrades = store.state.trades.filter(function (trade) { return trade.date === today; });
-    const dayMap = store.dayPnlMap(store.state.trades);
+    const stageTrades = activeStageTrades();
+    const todayTrades = stageTrades.filter(function (trade) { return trade.date === today; });
+    const dayMap = store.dayPnlMap(stageTrades);
     const todayInfo = dayMap.get(today);
     const dayPnl = todayInfo ? todayInfo.pnl : 0;
 
@@ -1264,7 +1556,10 @@
     dayMap.forEach(function (info, day) {
       if (day < today) netBeforeToday += info.pnl;
     });
-    const startOfDayBalance = Math.max(0, (U.parseNum(settings.startBalance) || 0) + netBeforeToday);
+    const adj = typeof store.accountBalanceAdjustment === 'function'
+      ? store.accountBalanceAdjustment(account, 'current')
+      : 0;
+    const startOfDayBalance = Math.max(0, (U.parseNum(settings.startBalance) || 0) + adj + netBeforeToday);
     const lossLimit = Math.max(0, (U.parseNum(settings.dailyLossLimit) || 0) / 100 * startOfDayBalance);
     const maxTrades = U.parseNum(settings.maxTradesPerDay) || 0;
     return {
@@ -1352,7 +1647,7 @@
   }
 
   function renderRecentTrades() {
-    const all = store.state.trades;
+    const all = scopedTrades();
     const recent = [];
     for (let i = 0; i < all.length; i++) {
       const trade = all[i];
@@ -1449,8 +1744,8 @@
   }
 
   function getFilteredTradesWithTotals() {
-    const trades = store.state.trades;
-    const cacheKey = filteredTradesKey(trades);
+    const trades = scopedTrades();
+    const cacheKey = filteredTradesKey(trades) + '|' + ensureValidPropStageFilter();
     if (filteredTradesCache && filteredTradesCache.key === cacheKey && filteredTradesCache.trades === trades) {
       return filteredTradesCache;
     }
@@ -1502,7 +1797,7 @@
 
   function computeFilteredTrades() {
     const filters = state.filters;
-    let list = store.state.trades.slice();
+    let list = scopedTrades().slice();
 
     if (filters.search) {
       const query = filters.search.toLowerCase();
@@ -1594,7 +1889,7 @@
 
   function populateSetupFilter() {
     const select = $('#filterSetup');
-    const trades = store.state.trades;
+    const trades = scopedTrades();
     const rev = store.cacheVersion ? store.cacheVersion() : 0;
     const loc = U.locale();
     const srcKey = [rev, store.state.activeAccountId, loc, trades.length, trades[0] && trades[0].id, trades[trades.length - 1] && trades[trades.length - 1].id].join('|');
@@ -1850,8 +2145,8 @@
     $('#calTitle').textContent = U.monthTitle(year, month);
     $('#calWeekdays').innerHTML = U.weekdayLabels().map(function (label) { return '<span>' + label + '</span>'; }).join('');
 
-    const dayMap = store.dayPnlMap(store.state.trades);
-    const monthSummary = store.monthRealizedSummary(store.state.trades, prefix);
+    const dayMap = store.dayPnlMap(scopedTrades());
+    const monthSummary = store.monthRealizedSummary(scopedTrades(), prefix);
     const monthTradeCount = monthSummary.count;
     const monthWins = monthSummary.wins;
     const monthWinRate = monthTradeCount ? (monthWins / monthTradeCount) * 100 : 0;
@@ -1950,10 +2245,11 @@
       return;
     }
 
-    const dayInfo = store.dayPnlMap(store.state.trades).get(day) || { pnl: 0, count: 0, realizedCount: 0 };
+    const dayTradesAll = scopedTrades();
+    const dayInfo = store.dayPnlMap(dayTradesAll).get(day) || { pnl: 0, count: 0, realizedCount: 0 };
     const dayPnl = dayInfo.pnl;
-    const dayEventPnl = store.dayEventPnlMap(store.state.trades, day);
-    const dayTrades = store.dayTrades(store.state.trades, day)
+    const dayEventPnl = store.dayEventPnlMap(dayTradesAll, day);
+    const dayTrades = store.dayTrades(dayTradesAll, day)
       .slice()
       .sort(function (a, b) { return (a.time || '') < (b.time || '') ? -1 : ((a.time || '') > (b.time || '') ? 1 : 0); });
     const closedTrades = dayTrades.filter(function (trade) { return dayEventPnl.has(trade.id); });
@@ -2255,9 +2551,8 @@
 
   function computeRangeMetrics(closedAll, range) {
     const filtered = filterByRange(closedAll, range);
-    const settings = store.state.settings;
     const beforePnl = computeBeforePnl(closedAll, range);
-    const base = (U.parseNum(settings.startBalance) || 0) + beforePnl;
+    const base = scopedBaseBalance() + beforePnl;
     return { range: range, filtered: filtered, base: base, m: store.metrics(filtered, base) };
   }
 
@@ -2620,7 +2915,7 @@
 
   function buildPeriodReportData(rangeOverride) {
     const range = activeReportRange(rangeOverride);
-    const closedAll = store.sortTrades((store.state.trades || []).filter(store.hasRealized), 'asc');
+    const closedAll = store.sortTrades((scopedTrades() || []).filter(store.hasRealized), 'asc');
     const res = computeRangeMetrics(closedAll, range);
     const data = {
       range: res.range,
@@ -3720,14 +4015,32 @@
     chip.setAttribute('data-i18n-skip', '');
     chip.textContent = account ? account.name : '—';
     const meta = $('#accountMeta');
+    const adj = typeof store.accountBalanceAdjustment === 'function'
+      ? store.accountBalanceAdjustment(account, 'current')
+      : 0;
+    const propStage = account && isProp() ? store.activePropStage(account) : null;
+    const breached = Boolean(account && typeof store.isPropBreached === 'function' && store.isPropBreached(account));
+    const typeLabel = propStage
+      ? T('Проп-счёт') + ' · <span data-i18n-skip>' + U.escapeHtml(propStage.name) + '</span>' + (propStage.funded ? ' ★' : '') + (breached ? ' · <span class="neg">' + U.escapeHtml(T('Закрыт')) + '</span>' : '')
+      : U.escapeHtml(T('Личный счёт'));
     meta.innerHTML = account
-      ? '<span data-i18n-skip>' + U.escapeHtml(account.name) + '</span> · ' + account.trades.length + ' ' + pluralTrades(account.trades.length) + ' · ' +
+      ? '<span data-i18n-skip>' + U.escapeHtml(account.name) + '</span> · ' + typeLabel + ' · ' + account.trades.length + ' ' + pluralTrades(account.trades.length) + ' · ' +
         account.notes.length + ' ' + pluralNotes(account.notes.length)
       : '—';
-    $('#deleteAccountBtn').disabled = store.state.accounts.length <= 1;
+    $('#deleteAccountBtn').disabled = store.state.accounts.length <= 1 && !breached;
 
     $('#settingCurrency').value = settings.currency || '$';
     $('#settingBalance').value = settings.startBalance;
+    const adjHint = $('#settingBalanceAdjHint');
+    if (adjHint) {
+      if (Math.abs(adj) >= 0.005) {
+        adjHint.hidden = false;
+        adjHint.textContent = T('Активна корректировка текущего баланса: {adj}').replace('{adj}', U.money(adj, { sign: true }));
+      } else {
+        adjHint.hidden = true;
+        adjHint.textContent = '';
+      }
+    }
     $('#settingRisk').value = settings.riskPercent;
     if ($('#settingRiskBase')) {
       $('#settingRiskBase').value = settings.riskBase === 'initial' ? 'initial' : 'current';
@@ -4083,6 +4396,7 @@
   function scheduleUpscaleAutoSync(runImmediately) {
     stopUpscaleTimer();
     if (!desktop || !upscaleUi.connected) return;
+    if (typeof store.isPropBreached === 'function' && store.isPropBreached(store.activeAccount())) return;
     const cfg = getActiveUpscaleConfig();
     if (!cfg.autoSync || !cfg.accountId) return;
     const ms = U.clamp(cfg.intervalSec, 15, 60) * 1000;
@@ -4250,9 +4564,15 @@
       const result = await NS.upscale.syncAccount(desktop, store, tjAccountId, cfg.accountId, { syncBalance: true });
       const nowIso = new Date().toISOString();
       setUpscaleConfigForAccount(tjAccountId, { lastSyncAt: nowIso });
+      const breachRes = result.changed && typeof store.applyPropBreachCheck === 'function'
+        ? store.applyPropBreachCheck(tjAccountId)
+        : { breached: false };
       if (result.changed) {
         const saved = await persist({ skipGc: true });
-        if (saved && store.state.activeAccountId === tjAccountId) renderAll();
+        if (saved && store.state.activeAccountId === tjAccountId) {
+          renderAll();
+          if (breachRes.breached) notifyPropBreach(breachRes.breach);
+        }
       } else if (options.manual) {
         await persist({ skipGc: true, keepCache: true });
       }
@@ -4823,7 +5143,7 @@
     const prevDemo = store.state.demo;
     const prevSelectedDay = state.selectedDay;
 
-    store.state.settings = {
+    const nextSettings = {
       currency: currency,
       startBalance: balance,
       riskPercent: risk,
@@ -4836,6 +5156,10 @@
       checklist: readChecklistSettings(),
       upscale: store.state.settings.upscale || null
     };
+    if (store.state.settings.balanceAdjustment !== undefined) {
+      nextSettings.balanceAdjustment = store.state.settings.balanceAdjustment;
+    }
+    store.state.settings = nextSettings;
     state.selectedDay = todayInAccount();
     store.state.demo = false;
     applyCurrency();
@@ -4936,15 +5260,181 @@
     reader.readAsDataURL(file);
   }
 
+  function defaultPropStages(preset) {
+    if (preset === '1phase') {
+      return {
+        stages: [
+          { id: U.uid(), name: T('Фаза') + ' 1', targetPct: 10, funded: false },
+          { id: U.uid(), name: 'Funded', targetPct: null, funded: true }
+        ],
+        fundedIndex: 1
+      };
+    }
+    if (preset === '3phase') {
+      return {
+        stages: [
+          { id: U.uid(), name: T('Фаза') + ' 1', targetPct: 8, funded: false },
+          { id: U.uid(), name: T('Фаза') + ' 2', targetPct: 5, funded: false },
+          { id: U.uid(), name: T('Фаза') + ' 3', targetPct: 5, funded: false },
+          { id: U.uid(), name: 'Funded', targetPct: null, funded: true }
+        ],
+        fundedIndex: 3
+      };
+    }
+    if (preset === 'funded') {
+      return {
+        stages: [
+          { id: U.uid(), name: 'Funded', targetPct: null, funded: true }
+        ],
+        fundedIndex: 0
+      };
+    }
+    return {
+      stages: [
+        { id: U.uid(), name: T('Фаза') + ' 1', targetPct: 10, funded: false },
+        { id: U.uid(), name: T('Фаза') + ' 2', targetPct: 5, funded: false },
+        { id: U.uid(), name: 'Funded', targetPct: null, funded: true }
+      ],
+      fundedIndex: 2
+    };
+  }
+
+  function syncAccountSizePresets() {
+    const input = $('#accountStartBalance');
+    const val = input ? U.parseNum(input.value) : null;
+    $$('#accountSizePresets [data-account-size]').forEach(function (btn) {
+      const size = Number(btn.dataset.accountSize);
+      const match = val !== null && Number.isFinite(val) && Math.abs(size - val) < 0.005;
+      btn.classList.toggle('active', match);
+    });
+  }
+
+  function syncAccountTypeUi() {
+    const isPropType = state.accountFormType === 'prop';
+    $$('#accountTypeSegmented [data-account-type]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.accountType === state.accountFormType);
+    });
+    const section = $('#accountPropSection');
+    if (section) section.hidden = !isPropType;
+  }
+
+  function renderAccountStageSelects(currentIndexOverride) {
+    const fundedSel = $('#accountFundedStage');
+    const curSel = $('#accountCurrentStage');
+    const curWrap = $('#accountCurrentStageField');
+    const stages = state.accountFormStages || [];
+    if (!stages.length) return;
+    if (fundedSel) {
+      const fIdx = U.clamp(Number(state.accountFormFundedIndex) || 0, 0, stages.length - 1);
+      state.accountFormFundedIndex = fIdx;
+      fundedSel.innerHTML = stages.map(function (st, idx) {
+        return '<option data-i18n-skip value="' + idx + '">' +
+          U.escapeHtml((idx + 1) + '. ' + (st.name || (T('Фаза') + ' ' + (idx + 1)))) +
+          '</option>';
+      }).join('');
+      fundedSel.value = String(fIdx);
+      if (NS.ui) NS.ui.syncSelect(fundedSel);
+    }
+    if (curSel && curWrap) {
+      const showCurrent = state.accountModalMode === 'edit' && stages.length > 0;
+      curWrap.hidden = !showCurrent;
+      if (showCurrent) {
+        const prevVal = currentIndexOverride !== undefined ? currentIndexOverride : (Number(curSel.value) || 0);
+        const cIdx = U.clamp(prevVal, 0, stages.length - 1);
+        curSel.innerHTML = stages.map(function (st, idx) {
+          return '<option data-i18n-skip value="' + idx + '">' +
+            U.escapeHtml((idx + 1) + '. ' + (st.name || (T('Фаза') + ' ' + (idx + 1)))) +
+            '</option>';
+        }).join('');
+        curSel.value = String(cIdx);
+        if (NS.ui) NS.ui.syncSelect(curSel);
+      }
+    }
+  }
+
+  function renderPropStagesEditor(currentIndexOverride) {
+    const editor = $('#propStagesEditor');
+    if (!editor) return;
+    const stages = state.accountFormStages || [];
+    const fundedIdx = U.clamp(Number(state.accountFormFundedIndex) || 0, 0, Math.max(0, stages.length - 1));
+    state.accountFormFundedIndex = fundedIdx;
+    editor.innerHTML = stages.map(function (st, idx) {
+      const isFunded = idx >= fundedIdx;
+      const pctVal = st.targetPct === null || st.targetPct === undefined ? '' : String(st.targetPct);
+      return '<div class="prop-stage-row" data-stage-index="' + idx + '">' +
+        '<span class="prop-stage-num">' + (idx + 1) + '</span>' +
+        '<input type="text" data-stage-field="name" maxlength="40" value="' + U.escapeHtml(st.name || '') + '" placeholder="' + U.escapeHtml(isFunded ? 'Funded' : (T('Фаза') + ' ' + (idx + 1))) + '" aria-label="' + U.escapeHtml(T('Название стадии') + ' ' + (idx + 1)) + '">' +
+        '<div class="prop-stage-target">' +
+          '<input type="number" data-stage-field="targetPct" step="any" min="0" inputmode="decimal" value="' + U.escapeHtml(pctVal) + '" placeholder="' + U.escapeHtml(isFunded ? '—' : '10') + '" aria-label="' + U.escapeHtml(T('Цель стадии, %') + ' ' + (idx + 1)) + '">' +
+          '<span>%</span>' +
+        '</div>' +
+        (isFunded ? '<span class="prop-stage-funded-pill">★ Funded</span>' : '<span class="prop-stage-funded-spacer"></span>') +
+        '<button type="button" class="icon-btn exit-remove" data-remove-stage="' + idx + '" title="' + U.escapeHtml(T('Удалить стадию')) + '" aria-label="' + U.escapeHtml(T('Удалить стадию')) + '"' + (stages.length <= 1 ? ' disabled' : '') + '>×</button>' +
+        '</div>';
+    }).join('');
+    renderAccountStageSelects(currentIndexOverride);
+  }
+
   function openAccountModal(mode) {
-    state.accountModalMode = mode === 'rename' ? 'rename' : 'create';
+    const isEdit = mode === 'edit' || mode === 'rename';
+    state.accountModalMode = isEdit ? 'edit' : 'create';
     const account = store.activeAccount();
-    const rename = state.accountModalMode === 'rename';
-    $('#accountModalTitle').textContent = rename ? 'Переименовать счёт' : 'Новый счёт';
-    $('#accountModalHint').textContent = rename ? 'Новое название активного счёта' : 'Дайте счёту понятное название';
-    $('#accountName').value = rename && account ? account.name : '';
-    $('#saveAccountBtn').textContent = rename ? 'Сохранить название' : 'Создать счёт';
+    $('#accountModalTitle').textContent = T(isEdit ? 'Настроить счёт' : 'Новый счёт');
+    $('#accountModalHint').textContent = T(isEdit ? 'Измените название, тип, размер или стадии активного счёта' : 'Настройте тип, размер и стадии счёта');
+    $('#accountName').value = isEdit && account ? account.name : '';
+    $('#saveAccountBtn').textContent = T(isEdit ? 'Сохранить изменения' : 'Создать счёт');
     $('#accountError').hidden = true;
+
+    const balInput = $('#accountStartBalance');
+    if (balInput) {
+      balInput.value = isEdit && account ? String(account.settings.startBalance) : '10000';
+    }
+    syncAccountSizePresets();
+    if (isEdit && account && isProp() && account.prop) {
+      state.accountFormType = 'prop';
+      state.accountFormStages = account.prop.stages.map(function (st) {
+        return {
+          id: st.id,
+          name: st.name,
+          targetPct: st.targetPct,
+          funded: Boolean(st.funded),
+          startedAt: st.startedAt || '',
+          passedAt: st.passedAt || '',
+          balanceAdjustment: st.balanceAdjustment || 0
+        };
+      });
+      const firstFunded = state.accountFormStages.findIndex(function (st) { return st.funded; });
+      state.accountFormFundedIndex = firstFunded >= 0 ? firstFunded : state.accountFormStages.length - 1;
+      if ($('#accountPropDailyDD')) {
+        $('#accountPropDailyDD').value = account.prop.dailyLossLimitPct !== null && account.prop.dailyLossLimitPct !== undefined
+          ? String(account.prop.dailyLossLimitPct)
+          : '';
+      }
+      if ($('#accountPropTotalDD')) {
+        $('#accountPropTotalDD').value = account.prop.maxDrawdownPct !== null && account.prop.maxDrawdownPct !== undefined
+          ? String(account.prop.maxDrawdownPct)
+          : '';
+      }
+      if ($('#accountPropDdType')) {
+        $('#accountPropDdType').value = account.prop.maxDrawdownType === 'trailing' ? 'trailing' : 'static';
+        if (NS.ui) NS.ui.syncSelect($('#accountPropDdType'));
+      }
+      syncAccountTypeUi();
+      renderPropStagesEditor(account.prop.currentStageIndex || 0);
+    } else {
+      state.accountFormType = 'personal';
+      const preset = defaultPropStages('2phase');
+      state.accountFormStages = preset.stages;
+      state.accountFormFundedIndex = preset.fundedIndex;
+      if ($('#accountPropDailyDD')) $('#accountPropDailyDD').value = '5';
+      if ($('#accountPropTotalDD')) $('#accountPropTotalDD').value = '10';
+      if ($('#accountPropDdType')) {
+        $('#accountPropDdType').value = 'static';
+        if (NS.ui) NS.ui.syncSelect($('#accountPropDdType'));
+      }
+      syncAccountTypeUi();
+      renderPropStagesEditor(0);
+    }
     openModal('accountModal', '#accountName');
   }
 
@@ -4979,19 +5469,126 @@
       $('#accountError').textContent = T('Укажите название счёта.');
       return;
     }
-    const rename = state.accountModalMode === 'rename';
+
+    const balEl = $('#accountStartBalance');
+    const hasBalInput = Boolean(balEl && String(balEl.value !== undefined ? balEl.value : '').trim() !== '');
+    let startBalance;
+    if (hasBalInput) {
+      const parsedBal = U.parseNum(balEl.value);
+      if (parsedBal === null || !Number.isFinite(parsedBal) || parsedBal < 0 || parsedBal > 1e15) {
+        $('#accountError').hidden = false;
+        $('#accountError').textContent = T('Стартовый баланс должен быть неотрицательным числом.');
+        return;
+      }
+      startBalance = Math.round(parsedBal * 100) / 100;
+    }
+
+    const wantsProp = Boolean($('#accountPropSection')) && state.accountFormType === 'prop';
+    let propPayload = null;
+    if (wantsProp) {
+      const stagesSrc = Array.isArray(state.accountFormStages) ? state.accountFormStages : [];
+      if (!stagesSrc.length) {
+        $('#accountError').hidden = false;
+        $('#accountError').textContent = T('Добавьте хотя бы одну стадию.');
+        return;
+      }
+      const fundedIdx = U.clamp(Number(state.accountFormFundedIndex) || 0, 0, stagesSrc.length - 1);
+      const stages = [];
+      for (let i = 0; i < stagesSrc.length; i++) {
+        const raw = stagesSrc[i];
+        const isFunded = i >= fundedIdx;
+        const stName = String(raw.name || '').trim().slice(0, 40);
+        if (!stName) {
+          $('#accountError').hidden = false;
+          $('#accountError').textContent = T('Укажите название для каждой стадии.');
+          return;
+        }
+        let targetPct = null;
+        const pctStr = raw.targetPct === null || raw.targetPct === undefined ? '' : String(raw.targetPct).trim();
+        if (pctStr !== '') {
+          const parsedPct = U.parseNum(pctStr);
+          if (parsedPct === null || !Number.isFinite(parsedPct) || parsedPct <= 0 || parsedPct > 10000) {
+            $('#accountError').hidden = false;
+            $('#accountError').textContent = T('Цель прибыли на стадии должна быть больше 0%.');
+            return;
+          }
+          targetPct = Math.round(parsedPct * 100) / 100;
+        } else if (!isFunded) {
+          $('#accountError').hidden = false;
+          $('#accountError').textContent = T('Укажите целевой процент для стадии «{name}».').replace('{name}', stName);
+          return;
+        }
+        stages.push({
+          id: raw.id || U.uid(),
+          name: stName,
+          funded: isFunded,
+          targetPct: targetPct,
+          startedAt: raw.startedAt || '',
+          passedAt: raw.passedAt || '',
+          balanceAdjustment: raw.balanceAdjustment || 0
+        });
+      }
+      const dailyDdEl = $('#accountPropDailyDD');
+      let dailyLossLimitPct = null;
+      if (dailyDdEl && String(dailyDdEl.value || '').trim() !== '') {
+        const parsedDaily = U.parseNum(dailyDdEl.value);
+        if (parsedDaily === null || !Number.isFinite(parsedDaily) || parsedDaily < 0 || parsedDaily > 100) {
+          $('#accountError').hidden = false;
+          $('#accountError').textContent = T('Дневная просадка должна быть от 0 до 100%.');
+          return;
+        }
+        dailyLossLimitPct = parsedDaily > 0 ? Math.round(parsedDaily * 100) / 100 : null;
+      }
+      const totalDdEl = $('#accountPropTotalDD');
+      let maxDrawdownPct = null;
+      if (totalDdEl && String(totalDdEl.value || '').trim() !== '') {
+        const parsedTotal = U.parseNum(totalDdEl.value);
+        if (parsedTotal === null || !Number.isFinite(parsedTotal) || parsedTotal < 0 || parsedTotal > 100) {
+          $('#accountError').hidden = false;
+          $('#accountError').textContent = T('Общая просадка должна быть от 0 до 100%.');
+          return;
+        }
+        maxDrawdownPct = parsedTotal > 0 ? Math.round(parsedTotal * 100) / 100 : null;
+      }
+      const ddTypeEl = $('#accountPropDdType');
+      const maxDrawdownType = ddTypeEl && ddTypeEl.value === 'trailing' ? 'trailing' : 'static';
+      const curSel = $('#accountCurrentStage');
+      const curIdx = (state.accountModalMode === 'edit' && curSel && curSel.value !== '')
+        ? U.clamp(Math.floor(Number(curSel.value) || 0), 0, stages.length - 1)
+        : 0;
+      propPayload = {
+        stages: stages,
+        currentStageIndex: curIdx,
+        dailyLossLimitPct: dailyLossLimitPct,
+        maxDrawdownPct: maxDrawdownPct,
+        maxDrawdownType: maxDrawdownType
+      };
+    }
+
+    const isEdit = state.accountModalMode === 'edit' || state.accountModalMode === 'rename';
     const account = store.activeAccount();
-    const prevName = account ? account.name : '';
+    const prevSnapshot = isEdit ? snapshotJournalState() : null;
     const prevActiveId = store.state.activeAccountId;
     let created = null;
-    if (rename) {
-      if (!account || !store.renameAccount(account.id, name)) {
+    if (isEdit) {
+      if (!account) {
+        $('#accountError').hidden = false;
+        $('#accountError').textContent = T('Не удалось переименовать счёт.');
+        return;
+      }
+      const patch = { name: name };
+      if (startBalance !== undefined) patch.startBalance = startBalance;
+      if ($('#accountPropSection')) patch.prop = propPayload;
+      if (!store.updateAccount(account.id, patch)) {
         $('#accountError').hidden = false;
         $('#accountError').textContent = T('Не удалось переименовать счёт.');
         return;
       }
     } else {
-      created = store.addAccount(name);
+      const createOpts = {};
+      if (startBalance !== undefined) createOpts.startBalance = startBalance;
+      if (propPayload) createOpts.prop = propPayload;
+      created = store.addAccount(name, createOpts);
       if (!created) {
         $('#accountError').hidden = false;
         $('#accountError').textContent = T('Достигнут лимит счетов (50).');
@@ -5004,8 +5601,8 @@
     try {
       const ok = await persist();
       if (!ok) {
-        if (rename && account) {
-          store.renameAccount(account.id, prevName);
+        if (isEdit && prevSnapshot) {
+          await store.replaceData(prevSnapshot);
         } else if (created) {
           store.deleteAccount(created.id);
           if (prevActiveId) store.setActiveAccount(prevActiveId);
@@ -5017,16 +5614,297 @@
         return;
       }
       closeModal('accountModal');
+      state.propStage = 'current';
       applyCurrency();
-      if (!rename) resetCalculatorAccountDefaults();
-      state.calCursor = accountMonthStart();
-      state.selectedDay = todayInAccount();
+      resetCalculatorAccountDefaults();
+      if (!isEdit) {
+        state.calCursor = accountMonthStart();
+        state.selectedDay = todayInAccount();
+      }
       renderAll();
-      toast(rename ? 'Счёт переименован' : 'Счёт создан');
+      toast(isEdit ? 'Счёт обновлён' : 'Счёт создан');
     } finally {
       state.accountSaving = false;
       if (saveButton) saveButton.disabled = false;
     }
+  }
+
+  function advanceActivePropStage() {
+    const account = store.activeAccount();
+    if (!account || !isProp() || typeof store.propStageProgress !== 'function') return Promise.resolve(false);
+    const progress = store.propStageProgress(account);
+    if (!progress || !progress.hasNextStage || !progress.nextStage) return Promise.resolve(false);
+    const title = (progress.targetReached || progress.targetPct === null)
+      ? T('Перейти на следующую стадию?')
+      : T('Цель ещё не достигнута');
+    const text = progress.targetPct === null
+      ? T('Перейти от «{cur}» к «{next}» и сбросить баланс до {start}?')
+        .replace('{cur}', progress.stage.name)
+        .replace('{next}', progress.nextStage.name)
+        .replace('{start}', U.money(progress.startBalance))
+      : (progress.targetReached
+        ? T('Цель стадии «{cur}» достигнута! Перейти к «{next}» и сбросить баланс до {start}?')
+          .replace('{cur}', progress.stage.name)
+          .replace('{next}', progress.nextStage.name)
+          .replace('{start}', U.money(progress.startBalance))
+        : T('Цель стадии «{cur}» ({target}) ещё не достигнута (сейчас {curPct}). Перейти к «{next}» и сбросить баланс до {start}?')
+          .replace('{cur}', progress.stage.name)
+          .replace('{target}', U.percent(progress.targetPct, 1))
+          .replace('{curPct}', U.percent(progress.profitPct, 1))
+          .replace('{next}', progress.nextStage.name)
+          .replace('{start}', U.money(progress.startBalance)));
+    return askConfirm({
+      title: title,
+      text: text,
+      textReady: true,
+      okLabel: T('Перейти'),
+      danger: false
+    }).then(async function (confirmed) {
+      if (!confirmed) return false;
+      const before = snapshotJournalState();
+      const res = store.advancePropStage(account.id);
+      if (!res || !res.ok) return false;
+      const ok = await persist();
+      if (!ok) {
+        await restoreJournalState(before, { toastError: 'Не удалось сохранить переход на новую стадию.' });
+        return false;
+      }
+      state.propStage = 'current';
+      resetCalculatorAccountDefaults();
+      renderAll();
+      toast(
+        T('Переход на стадию «{name}» — баланс сброшен до {start}')
+          .replace('{name}', res.nextStage.name)
+          .replace('{start}', U.money(progress.startBalance)),
+        'success',
+        {
+          label: 'Отменить',
+          onClick: async function () {
+            await restoreJournalState(before, {
+              applyCurrency: true,
+              resetCalc: true,
+              toastSuccess: 'Переход на стадию отменён',
+              toastError: 'Не удалось отменить переход'
+            });
+          }
+        },
+        { skip: true }
+      );
+      return true;
+    });
+  }
+
+  function balanceModalContext() {
+    const account = store.activeAccount();
+    const startBalance = U.parseNum(account && account.settings && account.settings.startBalance) || 0;
+    const adj = typeof store.accountBalanceAdjustment === 'function'
+      ? store.accountBalanceAdjustment(account, 'current')
+      : 0;
+    const scopeTrades = activeStageTrades();
+    let realizedPnl = 0;
+    for (let i = 0; i < scopeTrades.length; i++) {
+      const pnl = store.tradePnl(scopeTrades[i]);
+      if (pnl !== null && Number.isFinite(pnl)) realizedPnl += pnl;
+    }
+    return {
+      account: account,
+      startBalance: startBalance,
+      adjustment: adj,
+      realizedPnl: realizedPnl,
+      currentBalance: startBalance + adj + realizedPnl
+    };
+  }
+
+  function updateBalancePreview() {
+    const box = $('#balancePreview');
+    const input = $('#balanceInput');
+    const label = $('#balanceInputLabel');
+    const resetBtn = $('#resetBalanceAdjBtn');
+    const ctx = balanceModalContext();
+    const mode = state.balanceModalMode === 'current' ? 'current' : 'initial';
+    $$('#balanceModeSegmented [data-balance-mode]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.balanceMode === mode);
+    });
+    if (label) {
+      label.textContent = T(mode === 'current' ? 'Новый текущий баланс' : 'Новый стартовый капитал');
+    }
+    const parsed = input ? U.parseNum(input.value) : null;
+    const valid = parsed !== null && Number.isFinite(parsed) && parsed >= 0;
+    let nextStart = ctx.startBalance;
+    let nextAdj = ctx.adjustment;
+    if (valid) {
+      const rounded = Math.round(parsed * 100) / 100;
+      if (mode === 'initial') {
+        nextStart = rounded;
+      } else {
+        const rawAdj = Math.round((rounded - ctx.startBalance - ctx.realizedPnl) * 100) / 100;
+        nextAdj = Math.abs(rawAdj) < 0.005 ? 0 : rawAdj;
+      }
+    }
+    const nextCurrent = nextStart + nextAdj + ctx.realizedPnl;
+    if (resetBtn) {
+      resetBtn.classList.toggle('hidden', Math.abs(ctx.adjustment) < 0.005);
+    }
+    if (box) {
+      box.innerHTML =
+        '<div class="balance-preview-row"><span>' + U.escapeHtml(T('Стартовый капитал')) + '</span><strong>' + U.escapeHtml(U.money(nextStart)) + '</strong></div>' +
+        '<div class="balance-preview-row"><span>' + U.escapeHtml(T('Реализованный P&L')) + '</span><strong class="' + toneClass(ctx.realizedPnl) + '">' + U.escapeHtml(U.money(ctx.realizedPnl, { sign: true })) + '</strong></div>' +
+        '<div class="balance-preview-row"><span>' + U.escapeHtml(T('Корректировка')) + '</span><strong class="' + toneClass(nextAdj) + '">' + U.escapeHtml(U.money(nextAdj, { sign: true })) + '</strong></div>' +
+        '<div class="balance-preview-row is-total"><span>' + U.escapeHtml(T('Итоговый баланс')) + '</span><strong>' + U.escapeHtml(U.money(nextCurrent)) + '</strong></div>';
+    }
+  }
+
+  function openBalanceModal(preferredMode) {
+    const ctx = balanceModalContext();
+    if (!ctx.account) return;
+    const mode = (preferredMode === 'initial' || preferredMode === 'current')
+      ? preferredMode
+      : ((Math.abs(ctx.realizedPnl) >= 0.005 || Math.abs(ctx.adjustment) >= 0.005) ? 'current' : 'initial');
+    state.balanceModalMode = mode;
+    const propStage = isProp() ? store.activePropStage(ctx.account) : null;
+    const titleEl = $('#balanceModalTitle');
+    if (titleEl) titleEl.textContent = T('Редактировать баланс');
+    const hintEl = $('#balanceModalHint');
+    if (hintEl) {
+      hintEl.textContent = propStage
+        ? T('Активная стадия: {name}. История сделок, P&L и R не изменятся.').replace('{name}', propStage.name)
+        : T('История сделок, P&L и R останутся без изменений');
+    }
+    const input = $('#balanceInput');
+    if (input) {
+      const val = mode === 'current' ? ctx.currentBalance : ctx.startBalance;
+      input.value = String(Math.round(val * 100) / 100);
+    }
+    const err = $('#balanceError');
+    if (err) err.hidden = true;
+    updateBalancePreview();
+    openModal('balanceModal', '#balanceInput');
+  }
+
+  function notifyPropBreach(breach) {
+    if (!breach) return;
+    const limitStr = breach.limitPct !== null && breach.limitPct !== undefined ? U.percent(breach.limitPct, 1) : '—';
+    const msg = breach.reason === 'daily'
+      ? T('Счёт закрыт: превышена дневная просадка ({limit})').replace('{limit}', limitStr)
+      : T('Счёт закрыт: превышена общая просадка ({limit})').replace('{limit}', limitStr);
+    toast(msg, 'error', null, { skip: true });
+  }
+
+  async function exportActiveAccountJSON() {
+    const account = store.activeAccount();
+    if (!account || typeof store.exportAccountSnapshot !== 'function') return;
+    try {
+      const snapshot = await store.exportAccountSnapshot(account.id);
+      if (!snapshot) return;
+      const payload = Object.assign({}, snapshot, {
+        app: 'TradeJournal',
+        appVersion: APP_VERSION,
+        exportedAt: new Date().toISOString()
+      });
+      const slug = String(account.name || 'account').toLowerCase().replace(/[^a-z0-9а-яё_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'account';
+      const fileName = 'tradejournal-account-' + slug + '-' + U.todayISO() + '.json';
+      const result = await U.download(fileName, JSON.stringify(payload, null, 2), 'application/json');
+      if (!result || result.canceled || !result.ok) return;
+      toast('Архив счёта скачан');
+    } catch (err) {
+      toast(T('Не удалось подготовить экспорт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+    }
+  }
+
+  function reopenActivePropAccount() {
+    const account = store.activeAccount();
+    if (!account || typeof store.isPropBreached !== 'function' || !store.isPropBreached(account)) return Promise.resolve(false);
+    return askConfirm({
+      title: 'Снять блокировку счёта?',
+      text: T('Счёт «{name}» снова станет активным. Вы сможете добавлять новые сделки и переходить между стадиями.').replace('{name}', account.name),
+      textReady: true,
+      okLabel: 'Снять блокировку',
+      danger: false
+    }).then(async function (confirmed) {
+      if (!confirmed) return false;
+      const before = snapshotJournalState();
+      if (!store.reopenPropAccount(account.id)) return false;
+      const ok = await persist();
+      if (!ok) {
+        await restoreJournalState(before);
+        toast('Не удалось сохранить изменение.', 'error');
+        return false;
+      }
+      renderAll();
+      toast('Счёт снова активен');
+      return true;
+    });
+  }
+
+  async function saveBalance(event) {
+    event.preventDefault();
+    if (state.balanceSaving) return;
+    const account = store.activeAccount();
+    if (!account) return;
+    const input = $('#balanceInput');
+    const errEl = $('#balanceError');
+    const rawVal = input ? U.parseNum(input.value) : null;
+    if (rawVal === null || !Number.isFinite(rawVal) || rawVal < 0 || rawVal > 1e15) {
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = T('Сумма должна быть неотрицательным числом.');
+      }
+      return;
+    }
+    const mode = state.balanceModalMode === 'current' ? 'current' : 'initial';
+    const before = snapshotJournalState();
+    const res = store.setAccountBalance(account.id, mode, rawVal);
+    if (!res || !res.ok) {
+      if (errEl) {
+        errEl.hidden = false;
+        errEl.textContent = (res && res.error) ? res.error : T('Не удалось обновить баланс.');
+      }
+      return;
+    }
+    const breachRes = typeof store.applyPropBreachCheck === 'function'
+      ? store.applyPropBreachCheck(account.id)
+      : { breached: false };
+    state.balanceSaving = true;
+    const saveBtn = $('#saveBalanceBtn');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const ok = await persist();
+      if (!ok) {
+        await store.replaceData(before);
+        if (errEl) {
+          errEl.hidden = false;
+          errEl.textContent = T('Не удалось сохранить баланс. Проверьте папку данных.');
+        }
+        return;
+      }
+      closeModal('balanceModal');
+      resetCalculatorAccountDefaults();
+      renderAll();
+      toast('Баланс обновлён');
+      if (breachRes.breached) notifyPropBreach(breachRes.breach);
+    } finally {
+      state.balanceSaving = false;
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  async function resetBalanceAdjustment() {
+    const account = store.activeAccount();
+    if (!account) return;
+    const before = snapshotJournalState();
+    const ctx = balanceModalContext();
+    const res = store.setAccountBalance(account.id, 'initial', ctx.startBalance, { resetAdjustment: true });
+    if (!res || !res.ok) return;
+    const ok = await persist();
+    if (!ok) {
+      await store.replaceData(before);
+      toast('Не удалось сбросить корректировку.', 'error');
+      return;
+    }
+    closeModal('balanceModal');
+    resetCalculatorAccountDefaults();
+    renderAll();
+    toast('Корректировка сброшена');
   }
 
   async function switchAccount(id) {
@@ -5057,6 +5935,7 @@
       return;
     }
     applyCurrency();
+    state.propStage = 'current';
     resetCalculatorAccountDefaults();
     state.calCursor = accountMonthStart();
     state.selectedDay = todayInAccount();
@@ -5069,20 +5948,29 @@
   function deleteActiveAccount() {
     const account = store.activeAccount();
     if (!account) return;
-    if (store.state.accounts.length <= 1) {
+    const isSole = store.state.accounts.length <= 1;
+    const breached = typeof store.isPropBreached === 'function' && store.isPropBreached(account);
+    if (isSole && !breached) {
       toast('Нельзя удалить единственный счёт.', 'warn');
       return;
     }
+    const text = isSole
+      ? T('Закрытый счёт «{name}» будет удалён, а вместо него создастся новый чистый счёт. Продолжить?').replace('{name}', account.name)
+      : formatTemplate(T('Счёт «{name}» и все его сделки и записи будут удалены. Сразу после удаления действие можно будет отменить.'), { name: account.name });
     askConfirm({
       title: 'Удалить счёт?',
-      text: formatTemplate(T('Счёт «{name}» и все его сделки и записи будут удалены. Сразу после удаления действие можно будет отменить.'), { name: account.name }),
+      text: text,
       textReady: true,
       okLabel: 'Удалить'
     }).then(async function (confirmed) {
       if (!confirmed) return;
       const before = snapshotJournalState();
       const id = account.id;
+      if (isSole) {
+        store.addAccount(T('Основной счёт'));
+      }
       if (!store.deleteAccount(id)) {
+        if (isSole) await store.replaceData(before);
         toast('Не удалось удалить счёт.', 'error');
         return;
       }
@@ -5520,8 +6408,14 @@
     const existing = new Set(account.trades.map(function (trade) { return NS.csv.fingerprint(trade); }).filter(Boolean));
     let added = 0;
     let skipped = 0;
+    const activeStageForCsv = (typeof store.isPropAccount === 'function' && store.isPropAccount(account) && typeof store.activePropStage === 'function')
+      ? store.activePropStage(account)
+      : null;
     data.result.trades.forEach(function (raw) {
-      const trade = store.normalizeTrade(raw, { timeZone: accountTimeZone() });
+      const input = activeStageForCsv && !raw.propStageId
+        ? Object.assign({}, raw, { propStageId: activeStageForCsv.id })
+        : raw;
+      const trade = store.normalizeTrade(input, { timeZone: accountTimeZone() });
       if (!trade) return;
       const fingerprint = NS.csv.fingerprint(trade);
       if (fingerprint && existing.has(fingerprint)) {
@@ -5538,6 +6432,9 @@
       return;
     }
     store.state.demo = false;
+    const breachRes = typeof store.applyPropBreachCheck === 'function'
+      ? store.applyPropBreachCheck(account.id)
+      : { breached: false };
     const ok = await persist();
     if (!ok) {
       await restoreJournalState(before);
@@ -5549,6 +6446,7 @@
     state.page = 1;
     applyCurrency();
     renderAll();
+    if (breachRes.breached) notifyPropBreach(breachRes.breach);
     toast(
       T('Импортировано сделок: {added}').replace('{added}', added) +
         (skipped ? '. ' + T('Пропущено дубликатов: {skipped}').replace('{skipped}', skipped) : ''),
@@ -5844,7 +6742,7 @@
     }).join('');
   }
 
-  const TRADE_FIELD_KEYS = ['date', 'time', 'symbol', 'entry', 'stop', 'currentStop', 'target', 'qty', 'multiplier', 'fees', 'setup', 'emotion', 'discipline', 'tags', 'notes', 'side', 'entries', 'exits', 'checklist'];
+  const TRADE_FIELD_KEYS = ['date', 'time', 'symbol', 'entry', 'stop', 'currentStop', 'target', 'qty', 'multiplier', 'fees', 'setup', 'emotion', 'discipline', 'tags', 'notes', 'side', 'entries', 'exits', 'checklist', 'propStageId'];
 
   function tradeDraftKey(accountId, tradeId) {
     return DRAFT_PREFIX + String(accountId || '') + '.' + (tradeId || 'new');
@@ -5970,6 +6868,8 @@
 
   function tradeFieldsFromTrade(trade, presetDate) {
     const timeZone = accountTimeZone();
+    const account = store.activeAccount();
+    const activeStage = (account && isProp() && typeof store.activePropStage === 'function') ? store.activePropStage(account) : null;
     return {
       date: trade ? trade.date : (presetDate || U.todayISO(timeZone)),
       time: trade ? (trade.time || '') : U.nowTime(timeZone),
@@ -5989,11 +6889,13 @@
       side: trade ? trade.side : 'long',
       entries: legsToField(trade && Array.isArray(trade.entries) ? trade.entries : [], store.MAX_ENTRIES),
       exits: legsToField(trade ? store.tradeExits(trade) : [], store.MAX_EXITS),
-      checklist: checklistToField(checklistForTrade(trade))
+      checklist: checklistToField(checklistForTrade(trade)),
+      propStageId: (trade && trade.propStageId) ? trade.propStageId : (activeStage ? activeStage.id : '')
     };
   }
 
   function readTradeFields() {
+    const stageEl = $('#tradePropStage');
     return {
       date: $('#tradeDate').value,
       time: $('#tradeTime').value,
@@ -6013,7 +6915,8 @@
       side: $('#tradeSide').value,
       entries: legsToField(state.tradeEntries, store.MAX_ENTRIES),
       exits: legsToField(state.tradeExits, store.MAX_EXITS),
-      checklist: checklistToField(state.tradeChecklist)
+      checklist: checklistToField(state.tradeChecklist),
+      propStageId: stageEl ? stageEl.value : ''
     };
   }
 
@@ -6594,6 +7497,26 @@
     setSide(fields.side);
     setDiscipline(Number(fields.discipline) || 0);
     renderFeePresets();
+    const stageField = $('#tradePropStageField');
+    const stageSelect = $('#tradePropStage');
+    const account = store.activeAccount();
+    if (stageField && stageSelect) {
+      if (account && isProp() && account.prop) {
+        stageField.hidden = false;
+        const activeStage = store.activePropStage(account);
+        stageSelect.innerHTML = account.prop.stages.map(function (st) {
+          return '<option data-i18n-skip value="' + U.escapeHtml(st.id) + '">' + U.escapeHtml(st.name + (st.funded ? ' ★' : '')) + '</option>';
+        }).join('');
+        const targetId = fields.propStageId && store.propStageById(account, fields.propStageId)
+          ? fields.propStageId
+          : (activeStage ? activeStage.id : account.prop.stages[0].id);
+        stageSelect.value = targetId;
+        if (NS.ui) NS.ui.syncSelect(stageSelect);
+      } else {
+        stageField.hidden = true;
+        stageSelect.innerHTML = '';
+      }
+    }
     if (NS.ui) {
       NS.ui.syncDate($('#tradeDate'));
       NS.ui.syncTime($('#tradeTime'));
@@ -6807,6 +7730,10 @@
   }
 
   function openTradeModal(id, presetDate) {
+    if (!id && typeof store.isPropBreached === 'function' && store.isPropBreached(store.activeAccount())) {
+      toast('Счёт закрыт из-за превышения просадки. Скачайте данные, удалите счёт или снимите блокировку.', 'warn');
+      return;
+    }
     closeShotLightbox();
     $('#shotField').classList.remove('is-dragover');
     const accountId = store.state.activeAccountId;
@@ -7552,7 +8479,14 @@
         ? existing.timeUtc
         : null;
       const tradeTz = (targetAccount.settings && targetAccount.settings.timezone) || accountTimeZone();
-      const trade = store.normalizeTrade({
+      const stageEl = $('#tradePropStage');
+      const targetActiveStage = (typeof store.isPropAccount === 'function' && store.isPropAccount(targetAccount) && typeof store.activePropStage === 'function')
+        ? store.activePropStage(targetAccount)
+        : null;
+      const chosenStageId = (targetActiveStage && stageEl && stageEl.value)
+        ? stageEl.value
+        : (existing && existing.propStageId ? existing.propStageId : (targetActiveStage ? targetActiveStage.id : ''));
+      const tradeInput = {
         id: existing ? existing.id : U.uid(),
         date: date,
         time: tradeTime,
@@ -7579,7 +8513,9 @@
         }),
         screenshot: screenshot,
         screenshots: screenshots
-      }, { timeZone: tradeTz });
+      };
+      if (chosenStageId && targetActiveStage) tradeInput.propStageId = chosenStageId;
+      const trade = store.normalizeTrade(tradeInput, { timeZone: tradeTz });
       if (!trade) throw new Error('Не удалось подготовить сделку к сохранению.');
 
       const prevDemo = store.state.demo;
@@ -7619,15 +8555,24 @@
       store.invalidateCache();
 
       store.state.demo = false;
+      const breachRes = typeof store.applyPropBreachCheck === 'function'
+        ? store.applyPropBreachCheck(accountId, { checkDate: date })
+        : { breached: false };
       const ok = await persist();
       if (!ok) {
         rollbackTrade();
+        if (breachRes.breached && targetAccount.prop) {
+          targetAccount.prop.status = 'active';
+          targetAccount.prop.breach = null;
+          store.invalidateCache();
+        }
         $('#tradeError').hidden = false;
         $('#tradeError').textContent = T('Не удалось сохранить сделку. Проверьте свободное место и папку данных, затем попробуйте ещё раз.');
         saveDraftNow();
         return;
       }
       mutated = false;
+      if (breachRes.breached) notifyPropBreach(breachRes.breach);
 
       if (!existing) {
         state.tradeId = trade.id;
@@ -8186,6 +9131,40 @@
     $('#sidebarOverlay').addEventListener('click', closeSidebar);
     $('#avatarBtn').addEventListener('click', function () { navigate('settings'); });
     $('#sidebarAccountSelect').addEventListener('change', function (event) { switchAccount(event.target.value); });
+    if ($('#propStageSelect')) {
+      $('#propStageSelect').addEventListener('change', function (event) {
+        state.propStage = event.target.value || 'current';
+        state.page = 1;
+        renderCurrentView();
+      });
+    }
+    if ($('#editBalanceBtn')) {
+      $('#editBalanceBtn').addEventListener('click', function () { openBalanceModal(); });
+    }
+    if ($('#settingsEditBalanceBtn')) {
+      $('#settingsEditBalanceBtn').addEventListener('click', function () { openBalanceModal(); });
+    }
+    if ($('#propCard')) {
+      $('#propCard').addEventListener('click', function (event) {
+        const stageBtn = event.target.closest('[data-prop-stage-select]');
+        if (stageBtn) {
+          state.propStage = stageBtn.dataset.propStageSelect || 'current';
+          state.page = 1;
+          renderCurrentView();
+          return;
+        }
+        const actionBtn = event.target.closest('[data-prop-action]');
+        if (!actionBtn) return;
+        const action = actionBtn.dataset.propAction;
+        if (action === 'advance') advanceActivePropStage();
+        else if (action === 'edit-account') openAccountModal('edit');
+        else if (action === 'edit-balance') openBalanceModal();
+        else if (action === 'export-account-json') exportActiveAccountJSON();
+        else if (action === 'export-account-csv') exportCSV();
+        else if (action === 'delete-account') deleteActiveAccount();
+        else if (action === 'reopen') reopenActivePropAccount();
+      });
+    }
     $('#periodSelect').addEventListener('change', function (event) {
       state.period = event.target.value;
       if (state.period === 'custom' && !state.periodFrom && !state.periodTo) {
@@ -8539,9 +9518,117 @@
     });
     $('#accountSelect').addEventListener('change', function (event) { switchAccount(event.target.value); });
     $('#newAccountBtn').addEventListener('click', function () { openAccountModal('create'); });
-    $('#renameAccountBtn').addEventListener('click', function () { openAccountModal('rename'); });
+    $('#renameAccountBtn').addEventListener('click', function () { openAccountModal('edit'); });
     $('#deleteAccountBtn').addEventListener('click', deleteActiveAccount);
     $('#accountForm').addEventListener('submit', saveAccount);
+    if ($('#accountTypeSegmented')) {
+      $('#accountTypeSegmented').addEventListener('click', function (event) {
+        const btn = event.target.closest('button[data-account-type]');
+        if (!btn) return;
+        state.accountFormType = btn.dataset.accountType === 'prop' ? 'prop' : 'personal';
+        syncAccountTypeUi();
+      });
+    }
+    if ($('#accountSizePresets')) {
+      $('#accountSizePresets').addEventListener('click', function (event) {
+        const btn = event.target.closest('button[data-account-size]');
+        if (!btn) return;
+        const input = $('#accountStartBalance');
+        if (input) input.value = btn.dataset.accountSize;
+        syncAccountSizePresets();
+      });
+    }
+    if ($('#accountStartBalance')) {
+      $('#accountStartBalance').addEventListener('input', syncAccountSizePresets);
+    }
+    if ($('#propPresetButtons')) {
+      $('#propPresetButtons').addEventListener('click', function (event) {
+        const btn = event.target.closest('button[data-prop-preset]');
+        if (!btn) return;
+        const preset = defaultPropStages(btn.dataset.propPreset);
+        state.accountFormStages = preset.stages;
+        state.accountFormFundedIndex = preset.fundedIndex;
+        renderPropStagesEditor(0);
+      });
+    }
+    if ($('#addPropStageBtn')) {
+      $('#addPropStageBtn').addEventListener('click', function () {
+        const maxStages = store.MAX_PROP_STAGES || 10;
+        if (state.accountFormStages.length >= maxStages) {
+          toast(T('Максимум стадий: {max}.').replace('{max}', maxStages), 'warn', null, { skip: true });
+          return;
+        }
+        const insertAt = Math.min(state.accountFormStages.length, state.accountFormFundedIndex);
+        const newStage = {
+          id: U.uid(),
+          name: T('Фаза') + ' ' + (insertAt + 1),
+          targetPct: 5,
+          funded: false
+        };
+        state.accountFormStages.splice(insertAt, 0, newStage);
+        state.accountFormFundedIndex = Math.min(state.accountFormStages.length - 1, state.accountFormFundedIndex + 1);
+        renderPropStagesEditor();
+      });
+    }
+    if ($('#propStagesEditor')) {
+      $('#propStagesEditor').addEventListener('input', function (event) {
+        const row = event.target.closest('.prop-stage-row');
+        if (!row) return;
+        const idx = Number(row.dataset.stageIndex);
+        const field = event.target.dataset.stageField;
+        if (!Number.isInteger(idx) || !state.accountFormStages[idx] || !field) return;
+        if (field === 'name') {
+          state.accountFormStages[idx].name = event.target.value;
+          renderAccountStageSelects();
+        } else if (field === 'targetPct') {
+          state.accountFormStages[idx].targetPct = event.target.value;
+        }
+      });
+      $('#propStagesEditor').addEventListener('click', function (event) {
+        const btn = event.target.closest('[data-remove-stage]');
+        if (!btn) return;
+        if (state.accountFormStages.length <= 1) return;
+        const idx = Number(btn.dataset.removeStage);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= state.accountFormStages.length) return;
+        state.accountFormStages.splice(idx, 1);
+        if (idx < state.accountFormFundedIndex) state.accountFormFundedIndex--;
+        state.accountFormFundedIndex = U.clamp(state.accountFormFundedIndex, 0, state.accountFormStages.length - 1);
+        renderPropStagesEditor();
+      });
+    }
+    if ($('#accountFundedStage')) {
+      $('#accountFundedStage').addEventListener('change', function (event) {
+        const idx = Number(event.target.value);
+        if (!Number.isInteger(idx)) return;
+        state.accountFormFundedIndex = U.clamp(idx, 0, Math.max(0, state.accountFormStages.length - 1));
+        state.accountFormStages.forEach(function (st, i) {
+          st.funded = i >= state.accountFormFundedIndex;
+          if (st.funded && (st.targetPct === 10 || st.targetPct === '10')) {
+            // keep explicit user edits; only update indicator
+          }
+        });
+        renderPropStagesEditor();
+      });
+    }
+    if ($('#balanceForm')) $('#balanceForm').addEventListener('submit', saveBalance);
+    if ($('#balanceInput')) $('#balanceInput').addEventListener('input', updateBalancePreview);
+    if ($('#balanceModeSegmented')) {
+      $('#balanceModeSegmented').addEventListener('click', function (event) {
+        const btn = event.target.closest('button[data-balance-mode]');
+        if (!btn) return;
+        const ctx = balanceModalContext();
+        state.balanceModalMode = btn.dataset.balanceMode === 'current' ? 'current' : 'initial';
+        const input = $('#balanceInput');
+        if (input) {
+          const val = state.balanceModalMode === 'current' ? ctx.currentBalance : ctx.startBalance;
+          input.value = String(Math.round(val * 100) / 100);
+        }
+        updateBalancePreview();
+      });
+    }
+    if ($('#resetBalanceAdjBtn')) {
+      $('#resetBalanceAdjBtn').addEventListener('click', resetBalanceAdjustment);
+    }
     $('#exportJsonBtn').addEventListener('click', function () { exportJSON(); });
     if ($('#backupPasswordForm')) $('#backupPasswordForm').addEventListener('submit', submitBackupPassword);
     if ($('#backupPasswordCancel')) $('#backupPasswordCancel').addEventListener('click', function () { resolveBackupPassword(null); });
@@ -8979,6 +10066,13 @@
     deleteTrade: deleteTrade,
     deleteNote: deleteNote,
     saveAccount: saveAccount,
+    openAccountModal: openAccountModal,
+    openBalanceModal: openBalanceModal,
+    saveBalance: saveBalance,
+    advanceActivePropStage: advanceActivePropStage,
+    exportActiveAccountJSON: exportActiveAccountJSON,
+    reopenActivePropAccount: reopenActivePropAccount,
+    renderPropCard: renderPropCard,
     saveProfile: saveProfile,
     saveSettings: saveSettings,
     deleteActiveAccount: deleteActiveAccount,
