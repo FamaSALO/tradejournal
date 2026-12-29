@@ -2139,42 +2139,44 @@
     return cloneJsonValue(srcRoot);
   }
 
-  async function exportSnapshot(sourceRoot) {
-    const snapshot = cloneExportSnapshot(sourceRoot || root);
-    const listFor = function (trade) {
-      if (Array.isArray(trade.screenshots) && trade.screenshots.length) return trade.screenshots;
-      return trade.screenshot ? [{ src: trade.screenshot, label: '' }] : [];
-    };
+  async function resolveTradeScreenshots(trade) {
+    if (!trade || typeof trade !== 'object') return trade;
+    const shots = (Array.isArray(trade.screenshots) && trade.screenshots.length)
+      ? trade.screenshots
+      : (trade.screenshot ? [{ src: trade.screenshot, label: '' }] : []);
+    if (!shots.length) return trade;
+
     if (desktop) {
-      for (const account of snapshot.accounts) {
-        for (const trade of account.trades) {
-          const shots = listFor(trade);
-          for (const item of shots) {
-            if (!SAFE_SCREENSHOT_FILE_RE.test(item && item.src ? item.src : '')) continue;
-            try {
-              const dataUrl = await desktop.loadScreenshot(item.src);
-              if (dataUrl) item.src = dataUrl;
-            } catch (err) {
-              console.warn('TradeJournal: не удалось вложить скриншот в экспорт', err);
-            }
-          }
-          if (shots.length) trade.screenshot = shots[0].src;
+      for (const item of shots) {
+        if (!SAFE_SCREENSHOT_FILE_RE.test(item && item.src ? item.src : '')) continue;
+        try {
+          const dataUrl = await desktop.loadScreenshot(item.src);
+          if (dataUrl) item.src = dataUrl;
+        } catch (err) {
+          console.warn('TradeJournal: не удалось вложить скриншот в экспорт', err);
         }
       }
-      return snapshot;
+      trade.screenshot = shots[0].src;
+      return trade;
     }
 
     const blobs = getBlobStore();
-    if (!blobs) return snapshot;
+    if (!blobs) return trade;
+    for (const item of shots) {
+      if (!IDB_SCREENSHOT_RE.test(item && item.src ? item.src : '')) continue;
+      const dataUrl = await blobs.load(item.src);
+      if (dataUrl) item.src = dataUrl;
+    }
+    trade.screenshot = shots[0].src;
+    return trade;
+  }
+
+  async function exportSnapshot(sourceRoot) {
+    const snapshot = cloneExportSnapshot(sourceRoot || root);
+    if (!desktop && !getBlobStore()) return snapshot;
     for (const account of snapshot.accounts) {
       for (const trade of account.trades) {
-        const shots = listFor(trade);
-        for (const item of shots) {
-          if (!IDB_SCREENSHOT_RE.test(item && item.src ? item.src : '')) continue;
-          const dataUrl = await blobs.load(item.src);
-          if (dataUrl) item.src = dataUrl;
-        }
-        if (shots.length) trade.screenshot = shots[0].src;
+        await resolveTradeScreenshots(trade);
       }
     }
     return snapshot;
@@ -2189,6 +2191,24 @@
       activeAccountId: acc.id,
       accounts: [acc]
     });
+  }
+
+  async function exportTradeSnapshot(accountId, tradeId) {
+    const acc = accountById(accountId);
+    if (!acc || !Array.isArray(acc.trades)) return null;
+    const trade = acc.trades.find(function (t) { return t && t.id === tradeId; });
+    if (!trade) return null;
+    const resolvedTrade = cloneExportSnapshot(trade);
+    await resolveTradeScreenshots(resolvedTrade);
+    return {
+      account: {
+        id: acc.id,
+        name: acc.name,
+        settings: cloneExportSnapshot(acc.settings || {}),
+        prop: acc.prop ? cloneExportSnapshot(acc.prop) : null
+      },
+      trade: resolvedTrade
+    };
   }
 
   function tradeEntries(trade) {
@@ -3335,6 +3355,7 @@
     tradesForPropStage: tradesForPropStage,
     propStageProgress: propStageProgress,
     exportAccountSnapshot: exportAccountSnapshot,
+    exportTradeSnapshot: exportTradeSnapshot,
     renameAccount: renameAccount,
     deleteAccount: deleteAccount,
     saveScreenshot: saveScreenshotData,

@@ -464,3 +464,165 @@ test('L-01: zip.create accepts cross-realm ArrayBufferView and readJournal caps 
   const restored = await zip.readJournal(archiveBuffer(oversizeZip));
   assert.equal(restored.accounts[0].trades[0].screenshot, '');
 });
+
+test('packAccountBundle creates per-trade folders with sibling screenshots, clean JSON, CSV paths, and notes', async function () {
+  const shotA = 'data:image/png;base64,QUFBQQ==';
+  const shotB = 'data:image/jpeg;base64,QkJCQg==';
+  const archive = await zip.packAccountBundle({
+    account: {
+      id: 'acc-1',
+      name: 'Основной счёт',
+      settings: { currency: 'USD', timezone: 'Europe/Moscow', startBalance: 10000 }
+    },
+    trades: [
+      {
+        id: 't-1',
+        date: '2026-05-01',
+        time: '14:30',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        status: 'closed',
+        entry: 60000,
+        weightedExit: 61200,
+        qty: 0.5,
+        fees: 10,
+        pnl: 590,
+        r: 2.1,
+        setup: 'Breakout',
+        emotionLabel: 'Calm',
+        discipline: 5,
+        tags: ['btc', 'trend'],
+        notes: 'Clean breakout entry.',
+        screenshots: [
+          { src: shotA, label: 'Вход' },
+          { src: shotB, label: 'Exit chart' }
+        ]
+      }
+    ],
+    notes: [{ id: 'n-1', date: '2026-05-01', mood: 'calm', title: 'Review', text: 'Followed plan.' }],
+    metrics: {
+      count: 1,
+      closed: [{ id: 't-1' }],
+      partials: 0,
+      wins: 1,
+      losses: 0,
+      be: 0,
+      winRate: 100,
+      net: 590,
+      grossProfit: 590,
+      grossLoss: 0,
+      avgWin: 590,
+      avgLoss: 0,
+      profitFactor: Infinity,
+      expectancy: 590,
+      avgR: 2.1,
+      totalR: 2.1,
+      fees: 10,
+      maxDD: 0,
+      maxDDPct: 0,
+      maxWinStreak: 1,
+      maxLossStreak: 0,
+      avgDiscipline: 5,
+      startBalance: 10000,
+      endBalance: 10590
+    },
+    exportedAt: '2026-05-02T10:00:00.000Z',
+    appVersion: '2.7.0',
+    lang: 'ru',
+    buildCsv: function (pathsByTradeId) {
+      return 'ID;Screenshots\n' + 't-1;' + (pathsByTradeId['t-1'] || []).join(' | ');
+    }
+  });
+
+  const entries = await zip.read(archiveBuffer(archive));
+  const byName = new Map(entries.map(function (e) { return [e.name, e.data]; }));
+  const decoder = new TextDecoder('utf-8');
+
+  assert.ok(byName.has('README.txt'));
+  assert.ok(byName.has('summary.md'));
+  assert.ok(byName.has('analytics.json'));
+  assert.ok(byName.has('trades.csv'));
+  assert.ok(byName.has('notes.md'));
+
+  const folder = 'trades/2026-05-01_14-30_BTCUSDT_long_001';
+  const expectedShot1 = folder + '/2026-05-01_BTCUSDT_long_01-Vhod.png';
+  const expectedShot2 = folder + '/2026-05-01_BTCUSDT_long_02-Exit-chart.jpg';
+  assert.ok(byName.has(folder + '/trade.md'));
+  assert.ok(byName.has(folder + '/trade.json'));
+  assert.ok(byName.has(expectedShot1));
+  assert.ok(byName.has(expectedShot2));
+
+  assert.equal(decoder.decode(byName.get(expectedShot1)), 'AAAA');
+  assert.equal(decoder.decode(byName.get(expectedShot2)), 'BBBB');
+
+  const analyticsText = decoder.decode(byName.get('analytics.json'));
+  assert.equal(analyticsText.includes('data:image/'), false);
+  const analytics = JSON.parse(analyticsText);
+  assert.equal(analytics.trades[0].folder, folder);
+  assert.equal(analytics.trades[0].screenshots.length, 2);
+  assert.equal(analytics.trades[0].screenshots[0].file, '2026-05-01_BTCUSDT_long_01-Vhod.png');
+
+  const tradeMd = decoder.decode(byName.get(folder + '/trade.md'));
+  assert.ok(tradeMd.includes('![Вход](2026-05-01_BTCUSDT_long_01-Vhod.png)'));
+  assert.ok(tradeMd.includes('![Exit chart](2026-05-01_BTCUSDT_long_02-Exit-chart.jpg)'));
+
+  const csvText = decoder.decode(byName.get('trades.csv'));
+  assert.ok(csvText.includes(expectedShot1));
+  assert.ok(csvText.includes(expectedShot2));
+});
+
+test('packAccountBundle handles empty accounts and English output', async function () {
+  const archive = await zip.packAccountBundle({
+    account: { id: 'acc-empty', name: 'Empty Account', settings: { currency: 'USD' } },
+    trades: [],
+    notes: [],
+    metrics: { count: 0, closed: [], startBalance: 1000, endBalance: 1000 },
+    exportedAt: '2026-05-02T10:00:00.000Z',
+    appVersion: '2.7.0',
+    lang: 'en'
+  });
+  const entries = await zip.read(archiveBuffer(archive));
+  const names = entries.map(function (e) { return e.name; });
+  assert.deepEqual(Array.from(names), ['README.txt', 'summary.md', 'analytics.json']);
+  const summary = new TextDecoder('utf-8').decode(entries[1].data);
+  assert.ok(summary.includes('## Account Overview'));
+  assert.ok(summary.includes('_No trades in this account._'));
+  assert.doesNotMatch(summary, /[А-Яа-яЁё]/);
+});
+
+test('packTradeBundle packs a single trade with sibling screenshots at archive root', async function () {
+  const archive = await zip.packTradeBundle({
+    account: { id: 'acc-1', name: 'Prop', settings: { currency: 'USD' } },
+    trade: {
+      id: 't-42',
+      date: '2026-05-04',
+      time: '09:15',
+      symbol: 'XAUUSD',
+      side: 'short',
+      status: 'closed',
+      entry: 2400,
+      weightedExit: 2380,
+      qty: 1,
+      pnl: 20,
+      r: 1.5,
+      screenshots: [{ src: 'data:image/png;base64,Q0NDQw==', label: 'Setup' }]
+    },
+    exportedAt: '2026-05-04T12:00:00.000Z',
+    appVersion: '2.7.0',
+    lang: 'en'
+  });
+
+  const entries = await zip.read(archiveBuffer(archive));
+  const byName = new Map(entries.map(function (e) { return [e.name, e.data]; }));
+  const decoder = new TextDecoder('utf-8');
+  assert.deepEqual(Array.from(byName.keys()).sort(), [
+    '2026-05-04_XAUUSD_short_01-Setup.png',
+    'trade.json',
+    'trade.md'
+  ]);
+  assert.equal(decoder.decode(byName.get('2026-05-04_XAUUSD_short_01-Setup.png')), 'CCCC');
+  const tradeJson = decoder.decode(byName.get('trade.json'));
+  assert.equal(tradeJson.includes('data:image/'), false);
+  const tradeMd = decoder.decode(byName.get('trade.md'));
+  assert.ok(tradeMd.includes('![Setup](2026-05-04_XAUUSD_short_01-Setup.png)'));
+});

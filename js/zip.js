@@ -779,12 +779,589 @@
     return data;
   }
 
+  var CYRILLIC_MAP = {
+    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
+    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+    'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya'
+  };
+
+  function transliterateCyrillic(text) {
+    var src = String(text || '');
+    var out = '';
+    for (var i = 0; i < src.length; i++) {
+      var ch = src.charAt(i);
+      var lower = ch.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(CYRILLIC_MAP, lower)) {
+        var mapped = CYRILLIC_MAP[lower];
+        out += ch !== lower && mapped ? mapped.charAt(0).toUpperCase() + mapped.slice(1) : mapped;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  function sanitizeSlug(value, fallback, maxLen) {
+    var limit = maxLen && maxLen > 0 ? maxLen : 40;
+    var text = transliterateCyrillic(value)
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/[-_]{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, limit)
+      .replace(/[-_]+$/g, '');
+    return text || (fallback || 'item');
+  }
+
+  function decodeDataImage(src) {
+    if (typeof src !== 'string' || src.length < 24) return null;
+    var c0 = src.charCodeAt(0);
+    if (c0 !== 100 && c0 !== 68) return null;
+    var comma = src.indexOf(',');
+    if (comma <= 16 || comma > 48) return null;
+    var head = DATA_IMAGE_PREFIX_RE.exec(src.slice(0, comma + 1));
+    if (!head) return null;
+    var b64 = src.slice(comma + 1);
+    if (!b64 || !BASE64_BODY_RE.test(b64)) return null;
+    var ext = head[1].toLowerCase() === 'jpeg' ? 'jpg' : head[1].toLowerCase();
+    try {
+      return { ext: ext, bytes: base64ToBytes(b64) };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function buildTradeFolderName(trade, index) {
+    var date = sanitizeSlug(trade && trade.date ? trade.date : 'undated', 'undated', 10);
+    var timeRaw = trade && trade.time ? String(trade.time).replace(':', '-') : '';
+    var time = timeRaw ? sanitizeSlug(timeRaw, '', 5) : '';
+    var symbol = sanitizeSlug(trade && trade.symbol ? String(trade.symbol).toUpperCase() : 'TRADE', 'TRADE', 20);
+    var side = trade && trade.side === 'short' ? 'short' : 'long';
+    var pad = String((index || 0) + 1).padStart(3, '0');
+    var parts = [date];
+    if (time) parts.push(time);
+    parts.push(symbol, side, pad);
+    return parts.join('_');
+  }
+
+  function buildShotFileName(trade, shotIndex, label, ext) {
+    var date = sanitizeSlug(trade && trade.date ? trade.date : 'undated', 'undated', 10);
+    var symbol = sanitizeSlug(trade && trade.symbol ? String(trade.symbol).toUpperCase() : 'TRADE', 'TRADE', 20);
+    var side = trade && trade.side === 'short' ? 'short' : 'long';
+    var pad = String((shotIndex || 0) + 1).padStart(2, '0');
+    var base = date + '_' + symbol + '_' + side + '_' + pad;
+    var labelSlug = label ? sanitizeSlug(label, '', 24) : '';
+    if (labelSlug) base += '-' + labelSlug;
+    return base + '.' + ext;
+  }
+
+  function stripRawScreenshots(trade, screenshotFiles) {
+    var copy = Object.assign({}, trade);
+    delete copy.screenshot;
+    copy.screenshots = screenshotFiles.map(function (item) {
+      var entry = { file: item.file };
+      if (item.label) entry.label = item.label;
+      return entry;
+    });
+    return copy;
+  }
+
+  function mdEscape(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/\|/g, '\\|')
+      .replace(/\r?\n/g, ' ');
+  }
+
+  function fmtVal(value, digits) {
+    if (value === null || value === undefined || value === '') return '—';
+    if (typeof value === 'number') {
+      if (!isFinite(value)) return '∞';
+      return digits !== undefined ? value.toFixed(digits) : String(value);
+    }
+    return String(value);
+  }
+
+  function fmtMoney(value, currency) {
+    if (value === null || value === undefined || typeof value !== 'number' || !isFinite(value)) return '—';
+    var sign = value > 0 ? '+' : '';
+    return sign + value.toFixed(2) + (currency ? ' ' + currency : '');
+  }
+
+  function fmtLegs(legs) {
+    if (!Array.isArray(legs) || !legs.length) return '';
+    return legs.map(function (leg) {
+      var date = leg.date ? ' (' + leg.date + ')' : '';
+      return fmtVal(leg.qty) + ' @ ' + fmtVal(leg.price) + date;
+    }).join(', ');
+  }
+
+  function statusLabel(status, en) {
+    if (status === 'closed') return en ? 'Closed' : 'Закрыта';
+    if (status === 'partial') return en ? 'Partial' : 'Частично закрыта';
+    if (status === 'open') return en ? 'Open' : 'Открыта';
+    return status || '—';
+  }
+
+  function formatTradeMarkdown(trade, accountName, screenshotFiles, lang, currency) {
+    var en = lang === 'en';
+    var sideLabel = trade.side === 'short' ? 'Short' : 'Long';
+    var titleParts = [];
+    if (trade.date) titleParts.push(trade.date);
+    if (trade.time) titleParts.push(trade.time);
+    var header = '# ' + (titleParts.length ? titleParts.join(' ') + ' — ' : '') + (trade.symbol || 'TRADE') + ' (' + sideLabel + ')';
+    var lines = [header, ''];
+
+    var rows = [];
+    if (accountName) rows.push([en ? 'Account' : 'Счёт', accountName]);
+    rows.push([en ? 'Status' : 'Статус', statusLabel(trade.status, en)]);
+    if (trade.propStageName) rows.push([en ? 'Prop stage' : 'Этап проп-счёта', trade.propStageName]);
+    rows.push([en ? 'Entry' : 'Вход', fmtVal(trade.entry)]);
+    rows.push([en ? 'Exit (weighted)' : 'Выход (средневзв.)', fmtVal(trade.weightedExit)]);
+    if (trade.stop !== null && trade.stop !== undefined) rows.push([en ? 'Initial stop' : 'Стоп при входе', fmtVal(trade.stop)]);
+    if (trade.currentStop !== null && trade.currentStop !== undefined) rows.push([en ? 'Current stop' : 'Текущий стоп', fmtVal(trade.currentStop)]);
+    if (trade.target !== null && trade.target !== undefined) rows.push([en ? 'Target' : 'Тейк', fmtVal(trade.target)]);
+    rows.push([en ? 'Quantity' : 'Количество', fmtVal(trade.qty)]);
+    if (trade.remainingQty !== null && trade.remainingQty !== undefined && trade.remainingQty > 0) {
+      rows.push([en ? 'Remaining' : 'Остаток', fmtVal(trade.remainingQty)]);
+    }
+    if (trade.multiplier !== null && trade.multiplier !== undefined && trade.multiplier !== 1) {
+      rows.push([en ? 'Multiplier' : 'Множитель', fmtVal(trade.multiplier)]);
+    }
+    if (trade.fees !== null && trade.fees !== undefined && trade.fees !== 0) {
+      rows.push([en ? 'Fees' : 'Комиссия', fmtVal(trade.fees, 2) + (currency ? ' ' + currency : '')]);
+    }
+    if (trade.pnl !== null && trade.pnl !== undefined) rows.push(['P&L', fmtMoney(trade.pnl, currency)]);
+    if (trade.r !== null && trade.r !== undefined) rows.push(['R', (trade.r > 0 ? '+' : '') + fmtVal(trade.r, 2) + 'R']);
+    if (trade.risk !== null && trade.risk !== undefined) rows.push([en ? 'Risk' : 'Риск', fmtVal(trade.risk, 2) + (currency ? ' ' + currency : '')]);
+    if (trade.setup) rows.push([en ? 'Setup' : 'Сетап', trade.setup]);
+    if (trade.emotionLabel || trade.emotion) rows.push([en ? 'Emotion' : 'Эмоция', trade.emotionLabel || trade.emotion]);
+    if (trade.discipline) rows.push([en ? 'Discipline' : 'Дисциплина', trade.discipline + '/5']);
+    if (Array.isArray(trade.tags) && trade.tags.length) rows.push([en ? 'Tags' : 'Теги', trade.tags.join(', ')]);
+    if (Array.isArray(trade.entries) && trade.entries.length > 1) rows.push([en ? 'Entries' : 'Входы', fmtLegs(trade.entries)]);
+    if (Array.isArray(trade.exits) && trade.exits.length > 0) rows.push([en ? 'Exits' : 'Выходы', fmtLegs(trade.exits)]);
+
+    lines.push(en ? '| Field | Value |' : '| Поле | Значение |');
+    lines.push('| --- | --- |');
+    for (var i = 0; i < rows.length; i++) {
+      lines.push('| ' + mdEscape(rows[i][0]) + ' | ' + mdEscape(rows[i][1]) + ' |');
+    }
+
+    if (Array.isArray(trade.checklist) && trade.checklist.length) {
+      lines.push('', en ? '## Checklist' : '## Чек-лист', '');
+      for (var c = 0; c < trade.checklist.length; c++) {
+        var chk = trade.checklist[c];
+        if (!chk) continue;
+        lines.push('- [' + (chk.checked ? 'x' : ' ') + '] ' + (chk.text || chk.label || chk.id || ''));
+      }
+    }
+
+    if (trade.notes) {
+      lines.push('', en ? '## Notes' : '## Заметка', '', String(trade.notes));
+    }
+
+    lines.push('', en ? '## Screenshots' : '## Скриншоты', '');
+    if (screenshotFiles.length) {
+      for (var s = 0; s < screenshotFiles.length; s++) {
+        var shot = screenshotFiles[s];
+        var alt = shot.label || ((en ? 'Screenshot ' : 'Скриншот ') + (s + 1));
+        lines.push('![' + alt + '](' + shot.file + ')');
+        lines.push('');
+      }
+    } else {
+      lines.push(en ? '_No screenshots attached._' : '_Скриншоты не прикреплены._');
+    }
+
+    return lines.join('\n').trimEnd() + '\n';
+  }
+
+  function formatAccountSummaryMarkdown(opts) {
+    var en = opts.lang === 'en';
+    var acc = opts.account || {};
+    var settings = acc.settings || {};
+    var currency = settings.currency || '';
+    var m = opts.metrics || {};
+    var propInfo = opts.propInfo || null;
+    var lines = ['# ' + (acc.name || (en ? 'Account' : 'Счёт')), ''];
+
+    lines.push(en ? '## Account Overview' : '## Параметры счёта', '');
+    lines.push(en ? '| Field | Value |' : '| Поле | Значение |');
+    lines.push('| --- | --- |');
+    lines.push('| ' + (en ? 'Type' : 'Тип') + ' | ' + (propInfo ? (en ? 'Prop account' : 'Проп-счёт') : (en ? 'Personal account' : 'Личный счёт')) + ' |');
+    if (propInfo) {
+      if (propInfo.stageName) lines.push('| ' + (en ? 'Current stage' : 'Текущий этап') + ' | ' + mdEscape(propInfo.stageName) + ' |');
+      lines.push('| ' + (en ? 'Status' : 'Статус') + ' | ' + (propInfo.breached ? (en ? 'Breached (closed)' : 'Закрыт (просадка)') : (en ? 'Active' : 'Активный')) + ' |');
+      if (propInfo.dailyLossLimitPct) lines.push('| ' + (en ? 'Daily loss limit' : 'Дневной лимит убытка') + ' | ' + propInfo.dailyLossLimitPct + '% |');
+      if (propInfo.maxDrawdownPct) {
+        var ddMode = propInfo.maxDrawdownType === 'trailing' ? (en ? 'trailing' : 'трейлинг') : (en ? 'static' : 'статический');
+        lines.push('| ' + (en ? 'Max drawdown limit' : 'Макс. просадка') + ' | ' + propInfo.maxDrawdownPct + '% (' + ddMode + ') |');
+      }
+    }
+    if (currency) lines.push('| ' + (en ? 'Currency' : 'Валюта') + ' | ' + mdEscape(currency) + ' |');
+    if (settings.timezone) lines.push('| ' + (en ? 'Timezone' : 'Часовой пояс') + ' | ' + mdEscape(settings.timezone) + ' |');
+    if (m.startBalance !== undefined) lines.push('| ' + (en ? 'Start balance' : 'Стартовый баланс') + ' | ' + fmtVal(m.startBalance, 2) + (currency ? ' ' + currency : '') + ' |');
+    if (m.endBalance !== undefined) lines.push('| ' + (en ? 'Current balance' : 'Текущий баланс') + ' | ' + fmtVal(m.endBalance, 2) + (currency ? ' ' + currency : '') + ' |');
+    if (opts.balanceAdjustment) {
+      lines.push('| ' + (en ? 'Balance adjustment' : 'Корректировка баланса') + ' | ' + fmtMoney(opts.balanceAdjustment, currency) + ' |');
+    }
+    if (opts.exportedAt) lines.push('| ' + (en ? 'Exported at' : 'Дата экспорта') + ' | ' + opts.exportedAt + ' |');
+
+    lines.push('', en ? '## Key Metrics' : '## Ключевые метрики', '');
+    lines.push(en ? '| Metric | Value |' : '| Метрика | Значение |');
+    lines.push('| --- | --- |');
+    lines.push('| ' + (en ? 'Total trades' : 'Всего сделок') + ' | ' + (opts.totalTrades || 0) + ' |');
+    lines.push('| ' + (en ? 'Closed / Partial / Open' : 'Закрытые / Частичные / Открытые') + ' | ' +
+      ((m.closed && m.closed.length) || 0) + ' / ' + (m.partials || 0) + ' / ' +
+      Math.max(0, (opts.totalTrades || 0) - ((m.closed && m.closed.length) || 0) - (m.partials || 0)) + ' |');
+    lines.push('| ' + (en ? 'Wins / Losses / BE' : 'Победы / Убытки / БУ') + ' | ' + (m.wins || 0) + ' / ' + (m.losses || 0) + ' / ' + (m.be || 0) + ' |');
+    lines.push('| ' + (en ? 'Win rate' : 'Винрейт') + ' | ' + fmtVal(m.winRate || 0, 1) + '% |');
+    lines.push('| ' + (en ? 'Net P&L' : 'Чистый P&L') + ' | ' + fmtMoney(m.net || 0, currency) + ' |');
+    lines.push('| ' + (en ? 'Gross profit / loss' : 'Валовая прибыль / убыток') + ' | ' + fmtMoney(m.grossProfit || 0, currency) + ' / ' + fmtMoney(m.grossLoss || 0, currency) + ' |');
+    lines.push('| Profit Factor | ' + (m.profitFactor === Infinity ? '∞' : fmtVal(m.profitFactor || 0, 2)) + ' |');
+    lines.push('| ' + (en ? 'Expectancy' : 'Матожидание') + ' | ' + fmtMoney(m.expectancy || 0, currency) + ' |');
+    lines.push('| ' + (en ? 'Avg win / Avg loss' : 'Сред. прибыль / убыток') + ' | ' + fmtMoney(m.avgWin || 0, currency) + ' / ' + fmtVal(m.avgLoss || 0, 2) + (currency ? ' ' + currency : '') + ' |');
+    lines.push('| ' + (en ? 'Avg R / Total R' : 'Сред. R / Суммарный R') + ' | ' + fmtVal(m.avgR || 0, 2) + 'R / ' + fmtVal(m.totalR || 0, 2) + 'R |');
+    lines.push('| ' + (en ? 'Max drawdown' : 'Макс. просадка') + ' | ' + fmtVal(m.maxDD || 0, 2) + (currency ? ' ' + currency : '') + ' (' + fmtVal(m.maxDDPct || 0, 2) + '%) |');
+    lines.push('| ' + (en ? 'Fees' : 'Комиссии') + ' | ' + fmtVal(m.fees || 0, 2) + (currency ? ' ' + currency : '') + ' |');
+    lines.push('| ' + (en ? 'Avg discipline' : 'Сред. дисциплина') + ' | ' + (m.avgDiscipline ? fmtVal(m.avgDiscipline, 2) + '/5' : '—') + ' |');
+    lines.push('| ' + (en ? 'Max win / loss streak' : 'Макс. серия побед / убытков') + ' | ' + (m.maxWinStreak || 0) + ' / ' + (m.maxLossStreak || 0) + ' |');
+    if (m.best && m.best.trade) {
+      lines.push('| ' + (en ? 'Best trade' : 'Лучшая сделка') + ' | ' + mdEscape((m.best.trade.date || '') + ' ' + (m.best.trade.symbol || '') + ': ' + fmtMoney(m.best.pnl, currency)) + ' |');
+    }
+    if (m.worst && m.worst.trade) {
+      lines.push('| ' + (en ? 'Worst trade' : 'Худшая сделка') + ' | ' + mdEscape((m.worst.trade.date || '') + ' ' + (m.worst.trade.symbol || '') + ': ' + fmtMoney(m.worst.pnl, currency)) + ' |');
+    }
+
+    var setupMap = new Map();
+    var rows = Array.isArray(opts.tradeIndex) ? opts.tradeIndex : [];
+    for (var i = 0; i < rows.length; i++) {
+      var t = rows[i].trade;
+      if (!t || !t.setup || t.pnl === null || t.pnl === undefined) continue;
+      var key = String(t.setup);
+      var stat = setupMap.get(key) || { setup: key, count: 0, wins: 0, pnl: 0, rSum: 0, rCount: 0 };
+      stat.count++;
+      if (t.pnl > 0.004) stat.wins++;
+      stat.pnl += t.pnl;
+      if (t.r !== null && t.r !== undefined && isFinite(t.r)) {
+        stat.rSum += t.r;
+        stat.rCount++;
+      }
+      setupMap.set(key, stat);
+    }
+    if (setupMap.size > 0) {
+      var setupStats = Array.from(setupMap.values()).sort(function (a, b) { return b.pnl - a.pnl; });
+      lines.push('', en ? '## By Setup' : '## По сетапам', '');
+      lines.push(en ? '| Setup | Trades | Win rate | P&L | Avg R |' : '| Сетап | Сделок | Винрейт | P&L | Сред. R |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      for (var st = 0; st < setupStats.length; st++) {
+        var sRow = setupStats[st];
+        lines.push('| ' + mdEscape(sRow.setup) + ' | ' + sRow.count + ' | ' + ((sRow.wins / sRow.count) * 100).toFixed(1) + '% | ' + fmtMoney(sRow.pnl, currency) + ' | ' + (sRow.rCount ? (sRow.rSum / sRow.rCount).toFixed(2) + 'R' : '—') + ' |');
+      }
+    }
+
+    lines.push('', en ? '## Trades' : '## Сделки', '');
+    if (rows.length) {
+      lines.push(en
+        ? '| # | Date | Time | Symbol | Side | Status | P&L | R | Folder | Screenshots |'
+        : '| # | Дата | Время | Инструмент | Сторона | Статус | P&L | R | Папка | Скриншоты |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+      for (var r = 0; r < rows.length; r++) {
+        var item = rows[r];
+        var trd = item.trade;
+        var shotsCell = item.screenshotPaths.length
+          ? item.screenshotPaths.map(function (p) { return '`' + p + '`'; }).join(', ')
+          : '—';
+        lines.push('| ' + (r + 1) + ' | ' + mdEscape(trd.date || '—') + ' | ' + mdEscape(trd.time || '—') + ' | ' +
+          mdEscape(trd.symbol || '—') + ' | ' + (trd.side === 'short' ? 'Short' : 'Long') + ' | ' +
+          mdEscape(statusLabel(trd.status, en)) + ' | ' +
+          (trd.pnl !== null && trd.pnl !== undefined ? fmtMoney(trd.pnl, currency) : '—') + ' | ' +
+          (trd.r !== null && trd.r !== undefined ? (trd.r > 0 ? '+' : '') + fmtVal(trd.r, 2) + 'R' : '—') + ' | ' +
+          '[`' + item.folder + '`](' + item.folderPath + '/trade.md) | ' + shotsCell + ' |');
+      }
+    } else {
+      lines.push(en ? '_No trades in this account._' : '_В этом счёте нет сделок._');
+    }
+
+    if (opts.hasNotes) {
+      lines.push('', en ? '## Daily Notes' : '## Заметки', '', en ? 'See [notes.md](notes.md).' : 'См. [notes.md](notes.md).');
+    }
+
+    return lines.join('\n').trimEnd() + '\n';
+  }
+
+  function formatNotesMarkdown(notes, accountName, lang) {
+    var en = lang === 'en';
+    var lines = ['# ' + (en ? 'Daily Notes' : 'Дневник заметок') + (accountName ? ' — ' + accountName : ''), ''];
+    var sorted = (Array.isArray(notes) ? notes.slice() : []).sort(function (a, b) {
+      return String(a && a.date || '').localeCompare(String(b && b.date || ''));
+    });
+    for (var i = 0; i < sorted.length; i++) {
+      var note = sorted[i];
+      if (!note) continue;
+      lines.push('## ' + (note.date || (en ? 'Undated' : 'Без даты')) + (note.mood ? ' (' + note.mood + ')' : ''), '');
+      if (note.title) lines.push('**' + note.title + '**', '');
+      if (note.text || note.body) lines.push(String(note.text || note.body), '');
+      if (note.plan) lines.push((en ? '**Plan:** ' : '**План:** ') + String(note.plan), '');
+    }
+    return lines.join('\n').trimEnd() + '\n';
+  }
+
+  async function packAccountBundle(options, zipOpts) {
+    var opts = options || {};
+    var lang = opts.lang === 'en' ? 'en' : 'ru';
+    var en = lang === 'en';
+    var now = new Date();
+    var exportedAt = opts.exportedAt || now.toISOString();
+    var account = opts.account || {};
+    var settings = account.settings || {};
+    var currency = settings.currency || '';
+    var rawTrades = Array.isArray(opts.trades) ? opts.trades : [];
+    var notes = Array.isArray(opts.notes) ? opts.notes : [];
+    var metrics = opts.metrics || {};
+
+    var entries = [];
+    var usedFolders = new Set();
+    var tradeIndex = [];
+    var cleanTrades = [];
+    var screenshotPathsByTradeId = {};
+    var totalShots = 0;
+
+    for (var i = 0; i < rawTrades.length; i++) {
+      var trade = rawTrades[i];
+      if (!trade || typeof trade !== 'object') continue;
+      var folder = buildTradeFolderName(trade, i);
+      var suffix = 2;
+      while (usedFolders.has(folder.toLowerCase())) {
+        folder = buildTradeFolderName(trade, i) + '_' + suffix;
+        suffix++;
+      }
+      usedFolders.add(folder.toLowerCase());
+      var folderPath = 'trades/' + folder;
+
+      var rawShots = Array.isArray(trade.screenshots) && trade.screenshots.length
+        ? trade.screenshots
+        : (trade.screenshot ? [{ src: trade.screenshot, label: '' }] : []);
+      var shotFiles = [];
+      var relPaths = [];
+      var usedShotNames = new Set();
+
+      for (var s = 0; s < rawShots.length; s++) {
+        var shotItem = rawShots[s];
+        var src = typeof shotItem === 'string' ? shotItem : (shotItem && shotItem.src);
+        var label = shotItem && typeof shotItem === 'object' && shotItem.label ? String(shotItem.label) : '';
+        var decoded = decodeDataImage(src);
+        if (!decoded) continue;
+        var fileName = buildShotFileName(trade, shotFiles.length, label, decoded.ext);
+        var sSuffix = 2;
+        while (usedShotNames.has(fileName.toLowerCase())) {
+          var dot = fileName.lastIndexOf('.');
+          fileName = fileName.slice(0, dot) + '_' + sSuffix + fileName.slice(dot);
+          sSuffix++;
+        }
+        usedShotNames.add(fileName.toLowerCase());
+        var relPath = folderPath + '/' + fileName;
+        entries.push({ name: relPath, data: decoded.bytes, compress: false, date: now });
+        shotFiles.push({ file: fileName, label: label });
+        relPaths.push(relPath);
+        totalShots++;
+      }
+
+      if (trade.id) screenshotPathsByTradeId[trade.id] = relPaths;
+      var cleanTrade = stripRawScreenshots(trade, shotFiles);
+      cleanTrade.folder = folderPath;
+      cleanTrades.push(cleanTrade);
+
+      var tradeMd = formatTradeMarkdown(trade, account.name || '', shotFiles, lang, currency);
+      var tradeJson = JSON.stringify({
+        format: 'tradejournal-trade-bundle',
+        version: 1,
+        app: 'TradeJournal',
+        appVersion: opts.appVersion || '',
+        exportedAt: exportedAt,
+        account: { id: account.id || '', name: account.name || '', currency: currency, timezone: settings.timezone || '' },
+        trade: cleanTrade
+      }, null, 2);
+
+      entries.push({ name: folderPath + '/trade.md', data: tradeMd, date: now });
+      entries.push({ name: folderPath + '/trade.json', data: tradeJson, date: now });
+      tradeIndex.push({
+        trade: cleanTrade,
+        folder: folder,
+        folderPath: folderPath,
+        screenshotPaths: relPaths
+      });
+    }
+
+    var readmeLines = en ? [
+      'TradeJournal — Account Export Bundle',
+      '',
+      'Account: ' + (account.name || '—'),
+      'Exported at: ' + exportedAt,
+      'Trades: ' + cleanTrades.length + ', screenshots: ' + totalShots + ', notes: ' + notes.length,
+      '',
+      'Contents:',
+      '- summary.md — account overview, key metrics, setup breakdown, and trade index',
+      '- analytics.json — structured account metrics, trades, and notes (no embedded base64)',
+      '- trades.csv — spreadsheet-friendly trade table with relative screenshot paths',
+      notes.length ? '- notes.md — daily journal notes' : null,
+      '- trades/<date>_<symbol>_<side>_<num>/ — per-trade folder with trade.md, trade.json, and screenshots',
+      ''
+    ] : [
+      'TradeJournal — пакет экспорта счёта',
+      '',
+      'Счёт: ' + (account.name || '—'),
+      'Дата экспорта: ' + exportedAt,
+      'Сделок: ' + cleanTrades.length + ', скриншотов: ' + totalShots + ', заметок: ' + notes.length,
+      '',
+      'Структура архива:',
+      '- summary.md — обзор счёта, ключевые метрики, разбивка по сетапам и список сделок',
+      '- analytics.json — структурированные метрики, сделки и заметки (без base64)',
+      '- trades.csv — таблица сделок с относительными путями к скриншотам',
+      notes.length ? '- notes.md — дневник заметок' : null,
+      '- trades/<дата>_<инструмент>_<сторона>_<номер>/ — папка сделки с trade.md, trade.json и скриншотами',
+      ''
+    ];
+
+    var summaryMd = formatAccountSummaryMarkdown({
+      lang: lang,
+      account: account,
+      metrics: metrics,
+      propInfo: opts.propInfo || null,
+      balanceAdjustment: opts.balanceAdjustment || 0,
+      exportedAt: exportedAt,
+      totalTrades: cleanTrades.length,
+      tradeIndex: tradeIndex,
+      hasNotes: notes.length > 0
+    });
+
+    var analyticsPayload = {
+      format: 'tradejournal-account-bundle',
+      version: 1,
+      app: 'TradeJournal',
+      appVersion: opts.appVersion || '',
+      exportedAt: exportedAt,
+      account: {
+        id: account.id || '',
+        name: account.name || '',
+        settings: settings,
+        prop: opts.propInfo || null,
+        balanceAdjustment: opts.balanceAdjustment || 0
+      },
+      metrics: {
+        count: metrics.count || 0,
+        closedCount: Array.isArray(metrics.closed) ? metrics.closed.length : 0,
+        partials: metrics.partials || 0,
+        wins: metrics.wins || 0,
+        losses: metrics.losses || 0,
+        be: metrics.be || 0,
+        winRate: metrics.winRate || 0,
+        net: metrics.net || 0,
+        grossProfit: metrics.grossProfit || 0,
+        grossLoss: metrics.grossLoss || 0,
+        avgWin: metrics.avgWin || 0,
+        avgLoss: metrics.avgLoss || 0,
+        payoffRatio: metrics.payoffRatio === undefined ? null : metrics.payoffRatio,
+        beWinRate: metrics.beWinRate === undefined ? null : metrics.beWinRate,
+        profitFactor: metrics.profitFactor === Infinity ? null : (metrics.profitFactor || 0),
+        expectancy: metrics.expectancy || 0,
+        avgR: metrics.avgR || 0,
+        totalR: metrics.totalR || 0,
+        fees: metrics.fees || 0,
+        maxDD: metrics.maxDD || 0,
+        maxDDPct: metrics.maxDDPct || 0,
+        maxWinStreak: metrics.maxWinStreak || 0,
+        maxLossStreak: metrics.maxLossStreak || 0,
+        avgDiscipline: metrics.avgDiscipline || 0,
+        startBalance: metrics.startBalance || 0,
+        endBalance: metrics.endBalance || 0
+      },
+      trades: cleanTrades,
+      notes: notes
+    };
+
+    var headEntries = [
+      { name: 'README.txt', data: readmeLines.filter(function (l) { return l !== null; }).join('\r\n'), date: now },
+      { name: 'summary.md', data: summaryMd, date: now },
+      { name: 'analytics.json', data: JSON.stringify(analyticsPayload, null, 2), date: now }
+    ];
+
+    var csvText = typeof opts.buildCsv === 'function'
+      ? opts.buildCsv(screenshotPathsByTradeId)
+      : (typeof opts.csv === 'string' ? opts.csv : '');
+    if (csvText) {
+      headEntries.push({ name: 'trades.csv', data: csvText, date: now });
+    }
+    if (notes.length > 0) {
+      headEntries.push({ name: 'notes.md', data: formatNotesMarkdown(notes, account.name || '', lang), date: now });
+    }
+
+    return createAsync(headEntries.concat(entries), zipOpts);
+  }
+
+  async function packTradeBundle(options, zipOpts) {
+    var opts = options || {};
+    var lang = opts.lang === 'en' ? 'en' : 'ru';
+    var now = new Date();
+    var exportedAt = opts.exportedAt || now.toISOString();
+    var account = opts.account || {};
+    var settings = account.settings || {};
+    var currency = settings.currency || '';
+    var trade = opts.trade || {};
+
+    var rawShots = Array.isArray(trade.screenshots) && trade.screenshots.length
+      ? trade.screenshots
+      : (trade.screenshot ? [{ src: trade.screenshot, label: '' }] : []);
+    var shotFiles = [];
+    var shotEntries = [];
+    var usedShotNames = new Set();
+
+    for (var s = 0; s < rawShots.length; s++) {
+      var shotItem = rawShots[s];
+      var src = typeof shotItem === 'string' ? shotItem : (shotItem && shotItem.src);
+      var label = shotItem && typeof shotItem === 'object' && shotItem.label ? String(shotItem.label) : '';
+      var decoded = decodeDataImage(src);
+      if (!decoded) continue;
+      var fileName = buildShotFileName(trade, shotFiles.length, label, decoded.ext);
+      var sSuffix = 2;
+      while (usedShotNames.has(fileName.toLowerCase())) {
+        var dot = fileName.lastIndexOf('.');
+        fileName = fileName.slice(0, dot) + '_' + sSuffix + fileName.slice(dot);
+        sSuffix++;
+      }
+      usedShotNames.add(fileName.toLowerCase());
+      shotEntries.push({ name: fileName, data: decoded.bytes, compress: false, date: now });
+      shotFiles.push({ file: fileName, label: label });
+    }
+
+    var cleanTrade = stripRawScreenshots(trade, shotFiles);
+    var tradeMd = formatTradeMarkdown(trade, account.name || '', shotFiles, lang, currency);
+    var tradeJson = JSON.stringify({
+      format: 'tradejournal-trade-bundle',
+      version: 1,
+      app: 'TradeJournal',
+      appVersion: opts.appVersion || '',
+      exportedAt: exportedAt,
+      account: { id: account.id || '', name: account.name || '', currency: currency, timezone: settings.timezone || '' },
+      trade: cleanTrade
+    }, null, 2);
+
+    var entries = [
+      { name: 'trade.md', data: tradeMd, date: now },
+      { name: 'trade.json', data: tradeJson, date: now }
+    ].concat(shotEntries);
+
+    return createAsync(entries, zipOpts);
+  }
+
   NS.zip = {
     crc32: crc32,
     utf8: utf8,
     create: create,
     createAsync: createAsync,
     packJournal: packJournal,
+    packAccountBundle: packAccountBundle,
+    packTradeBundle: packTradeBundle,
+    sanitizeSlug: sanitizeSlug,
     read: read,
     readJournal: readJournal,
     MAX_ENTRIES: MAX_ENTRIES,

@@ -1631,5 +1631,17 @@ window.TJ_I18N_EN = {
   "Не удалось сохранить изменение.": "Failed to save change.",
   "Счёт снова активен": "Account is active again",
   "Закрытый счёт «{name}» будет удалён, а вместо него создастся новый чистый счёт. Продолжить?": "Closed account “{name}” will be deleted and replaced with a new empty account. Continue?",
-  "Счёт закрыт из-за превышения просадки. Скачайте данные, удалите счёт или снимите блокировку.": "Account is closed due to drawdown breach. Export data, delete the account, or reopen it."
+  "Счёт закрыт из-за превышения просадки. Скачайте данные, удалите счёт или снимите блокировку.": "Account is closed due to drawdown breach. Export data, delete the account, or reopen it.",
+  "Область экспорта": "Export scope",
+  "Весь журнал (все счета)": "Entire journal (all accounts)",
+  "активный": "active",
+  "Полная резервная копия всех счетов и скриншотов (для восстановления и переноса). CSV выгружает активный счёт.": "Full backup of all accounts and screenshots (for restore and transfer). CSV exports the active account.",
+  "Только выбранный счёт: аналитика, сделки и скриншоты по папкам сделок. Сделок: {trades}, скриншотов: {shots}.": "Selected account only: analytics, trades, and screenshots grouped by trade folders. Trades: {trades}, screenshots: {shots}.",
+  "Скачать пакет (ZIP)": "Download bundle (ZIP)",
+  "Скачать сделку со скриншотами (ZIP)": "Download trade with screenshots (ZIP)",
+  "Экспорт счёта (JSON) скачан": "Account export (JSON) downloaded",
+  "Зашифрованный экспорт счёта скачан": "Encrypted account export downloaded",
+  "Пакет счёта (ZIP) со скриншотами скачан": "Account bundle (ZIP) with screenshots downloaded",
+  "Зашифрованный пакет счёта скачан": "Encrypted account bundle downloaded",
+  "Сделка со скриншотами скачана (ZIP)": "Trade with screenshots downloaded (ZIP)"
 };
