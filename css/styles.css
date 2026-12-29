@@ -1324,6 +1324,8 @@ svg { display: block; }
   color: var(--muted-2);
   font-size: 10.5px;
 }
+.export-scope-block { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.export-scope-hint { margin: 0; line-height: 1.45; }
 .data-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .backup-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
 .backup-meta-row p { flex: 1 1 220px; margin: 0; line-height: 1.55; }

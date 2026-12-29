@@ -1494,3 +1494,53 @@ test('prop drawdown limits: editing limits, daily/total static & trailing breach
   assert.equal(trailingBreach.breached, true);
   assert.equal(trailingBreach.breach.reason, 'total');
 });
+
+test('exportTradeSnapshot returns only the requested trade with resolved screenshots', async function () {
+  const { TJ } = loadTradeJournal(['js/utils.js', 'js/blobstore.js', 'js/store.js']);
+  const s = TJ.store;
+  const acc1 = s.activeAccount();
+  acc1.name = 'Primary';
+  acc1.trades = [
+    s.normalizeTrade({
+      id: 't1',
+      date: '2026-05-01',
+      time: '10:30',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      entry: 60000,
+      qty: 1,
+      screenshots: [{ src: 'data:image/png;base64,AAAA', label: 'Entry' }]
+    }),
+    s.normalizeTrade({
+      id: 't2',
+      date: '2026-05-02',
+      symbol: 'ETHUSDT',
+      side: 'short',
+      entry: 3000,
+      qty: 2,
+      screenshots: [{ src: 'data:image/png;base64,BBBB', label: 'Other' }]
+    })
+  ];
+  const acc2 = s.addAccount('Secondary', { startBalance: 5000 });
+  acc2.trades = [
+    s.normalizeTrade({
+      id: 't3',
+      date: '2026-05-03',
+      symbol: 'SOLUSDT',
+      side: 'long',
+      entry: 150,
+      qty: 10,
+      screenshots: [{ src: 'data:image/png;base64,CCCC', label: 'Wrong account' }]
+    })
+  ];
+
+  const snap = await s.exportTradeSnapshot(acc1.id, 't1');
+  assert.ok(snap);
+  assert.equal(snap.account.id, acc1.id);
+  assert.equal(snap.account.name, 'Primary');
+  assert.equal(snap.trade.id, 't1');
+  assert.equal(snap.trade.symbol, 'BTCUSDT');
+  assert.equal(snap.trade.screenshots[0].src, 'data:image/png;base64,AAAA');
+  assert.equal(await s.exportTradeSnapshot(acc1.id, 't3'), null);
+  assert.equal(await s.exportTradeSnapshot('missing', 't1'), null);
+});

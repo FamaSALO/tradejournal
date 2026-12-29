@@ -58,6 +58,7 @@
     reportFrom: '',
     reportTo: '',
     riskBase: 'current',
+    exportScope: 'all',
     filters: { search: '', side: 'all', result: 'all', setup: 'all' },
     journalFilters: { search: '', mood: 'all', tag: 'all' },
     sort: { key: 'date', dir: 'desc' },
@@ -1129,6 +1130,7 @@
     if (isBreached) {
       actionsHtml.push('<button type="button" class="btn btn-primary btn-sm" data-prop-action="export-account-json">' + U.escapeHtml(T('Скачать архив (JSON)')) + '</button>');
       actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="export-account-csv">' + U.escapeHtml(T('Скачать сделки (CSV)')) + '</button>');
+      actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="export-account-zip">' + U.escapeHtml(T('Скачать пакет (ZIP)')) + '</button>');
       actionsHtml.push('<button type="button" class="btn btn-ghost btn-sm" data-prop-action="reopen">' + U.escapeHtml(T('Снять блокировку')) + '</button>');
       actionsHtml.push('<button type="button" class="btn btn-danger-ghost btn-sm" data-prop-action="delete-account">' + U.escapeHtml(T('Удалить счёт')) + '</button>');
     } else {
@@ -4062,6 +4064,7 @@
 
     renderStorageMeter(store.storageSize(), (desktop || store.usesIdbJournal) ? 100 * 1024 * 1024 : 5 * 1024 * 1024);
     if (!desktop) renderWebStorageEstimate();
+    renderExportScope();
     renderBackupMeta();
 
     if (desktop) {
@@ -6093,6 +6096,110 @@
     });
   }
 
+  function selectedExportAccountId() {
+    const scope = String(state.exportScope || 'all');
+    if (scope.indexOf('account:') === 0) {
+      const id = scope.slice('account:'.length);
+      if (store.accountById(id)) return id;
+    }
+    return null;
+  }
+
+  function updateExportScopeHint() {
+    const hint = $('#exportScopeHint');
+    if (!hint) return;
+    const accountId = selectedExportAccountId();
+    if (!accountId) {
+      hint.textContent = T('Полная резервная копия всех счетов и скриншотов (для восстановления и переноса). CSV выгружает активный счёт.');
+      return;
+    }
+    const account = store.accountById(accountId);
+    if (!account) {
+      hint.textContent = '';
+      return;
+    }
+    const trades = Array.isArray(account.trades) ? account.trades : [];
+    const shotCount = trades.reduce(function (sum, trade) {
+      return sum + store.tradeScreenshots(trade).length;
+    }, 0);
+    hint.textContent = T('Только выбранный счёт: аналитика, сделки и скриншоты по папкам сделок. Сделок: {trades}, скриншотов: {shots}.')
+      .replace('{trades}', trades.length)
+      .replace('{shots}', shotCount);
+  }
+
+  function renderExportScope() {
+    const select = $('#exportScopeSelect');
+    if (!select) return;
+    const activeId = store.state.activeAccountId;
+    const options = [
+      '<option value="all">' + U.escapeHtml(T('Весь журнал (все счета)')) + '</option>'
+    ];
+    store.state.accounts.forEach(function (account) {
+      const suffixes = [];
+      if (account.id === activeId) suffixes.push(T('активный'));
+      if (typeof store.isPropBreached === 'function' && store.isPropBreached(account)) suffixes.push(T('закрыт'));
+      const label = account.name + (suffixes.length ? ' (' + suffixes.join(', ') + ')' : '');
+      options.push('<option data-i18n-skip value="account:' + U.escapeHtml(account.id) + '">' + U.escapeHtml(label) + '</option>');
+    });
+    select.innerHTML = options.join('');
+    const currentId = selectedExportAccountId();
+    if (currentId) {
+      state.exportScope = 'account:' + currentId;
+    } else {
+      state.exportScope = 'all';
+    }
+    select.value = state.exportScope;
+    if (NS.ui) NS.ui.syncSelect(select);
+    updateExportScopeHint();
+  }
+
+  function accountFileSlug(account) {
+    if (NS.zip && typeof NS.zip.sanitizeSlug === 'function') {
+      return NS.zip.sanitizeSlug(account && account.name ? account.name : 'account', 'account', 32).toLowerCase();
+    }
+    return String(account && account.name || 'account').toLowerCase().replace(/[^a-z0-9а-яё_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'account';
+  }
+
+  function enrichTradeForExport(trade, account) {
+    const pnl = store.tradePnl(trade);
+    const r = pnl !== null ? store.tradeR(trade) : null;
+    const risk = typeof store.tradeRiskAmount === 'function' ? store.tradeRiskAmount(trade) : null;
+    const status = store.tradeStatus(trade);
+    const weightedExit = store.weightedExit(trade);
+    const remainingQty = store.remainingQty(trade);
+    const emotion = U.emotionMeta(trade.emotion);
+    const propStage = trade.propStageId && account && typeof store.propStageById === 'function'
+      ? store.propStageById(account, trade.propStageId)
+      : null;
+    return Object.assign({}, trade, {
+      pnl: pnl,
+      r: r,
+      risk: risk,
+      status: status,
+      weightedExit: weightedExit,
+      remainingQty: remainingQty,
+      emotionLabel: trade.emotion ? emotion.label : '',
+      propStageName: propStage ? propStage.name : ''
+    });
+  }
+
+  function buildPropInfoForExport(account) {
+    if (!account || !account.prop || typeof account.prop !== 'object') return null;
+    const stage = typeof store.activePropStage === 'function' ? store.activePropStage(account) : null;
+    const breached = typeof store.isPropBreached === 'function' ? store.isPropBreached(account) : false;
+    return {
+      stageName: stage ? stage.name : '',
+      funded: Boolean(stage && stage.funded),
+      currentStageIndex: account.prop.currentStageIndex || 0,
+      status: breached ? 'breached' : 'active',
+      breached: breached,
+      dailyLossLimitPct: account.prop.dailyLossLimitPct || 0,
+      maxDrawdownPct: account.prop.maxDrawdownPct || 0,
+      maxDrawdownType: account.prop.maxDrawdownType || 'static',
+      breach: account.prop.breach || null
+    };
+  }
+
   function isBackupEncryptionEnabled() {
     const toggle = $('#encryptBackupToggle');
     return Boolean(toggle && toggle.checked);
@@ -6101,6 +6208,9 @@
   async function exportJSON(options) {
     options = options || {};
     try {
+      const targetAccountId = options.scope === 'all'
+        ? null
+        : (options.accountId || selectedExportAccountId());
       const encrypt = options.encrypt === true || (options.encrypt !== false && isBackupEncryptionEnabled());
       let password = typeof options.password === 'string' ? options.password : null;
       if (encrypt) {
@@ -6113,25 +6223,38 @@
           if (!password) return;
         }
       }
-      const snapshot = await store.exportSnapshot();
+      const targetAccount = targetAccountId ? store.accountById(targetAccountId) : null;
+      const snapshot = targetAccount
+        ? await store.exportAccountSnapshot(targetAccount.id)
+        : await store.exportSnapshot();
+      if (!snapshot) return;
       const payload = Object.assign({}, snapshot, {
         app: 'TradeJournal',
         appVersion: APP_VERSION,
         exportedAt: new Date().toISOString()
       });
-      let fileName = 'tradejournal-' + U.todayISO() + '.json';
+      const slug = targetAccount ? accountFileSlug(targetAccount) : '';
+      let fileName = targetAccount
+        ? ('tradejournal-account-' + slug + '-' + U.todayISO() + '.json')
+        : ('tradejournal-' + U.todayISO() + '.json');
       let content = '';
       if (encrypt) {
         const envelope = await NS.crypto.encryptJson(payload, password, { exportedAt: payload.exportedAt });
-        fileName = 'tradejournal-encrypted-' + U.todayISO() + '.json';
+        fileName = targetAccount
+          ? ('tradejournal-account-encrypted-' + slug + '-' + U.todayISO() + '.json')
+          : ('tradejournal-encrypted-' + U.todayISO() + '.json');
         content = JSON.stringify(envelope);
       } else {
         content = JSON.stringify(payload, null, 2);
       }
       const result = await U.download(fileName, content, 'application/json');
       if (!result || result.canceled || !result.ok) return;
-      markBackupExported();
-      toast(encrypt ? 'Зашифрованная резервная копия скачана' : 'Резервная копия скачана');
+      if (!targetAccount) {
+        markBackupExported();
+        toast(encrypt ? 'Зашифрованная резервная копия скачана' : 'Резервная копия скачана');
+      } else {
+        toast(encrypt ? 'Зашифрованный экспорт счёта скачан' : 'Экспорт счёта (JSON) скачан');
+      }
     } catch (err) {
       toast(T('Не удалось подготовить экспорт: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
     }
@@ -6176,9 +6299,15 @@
     return legsForCsv(store.tradeExits(trade), trade.date);
   }
 
-  async function exportCSV() {
-    const trades = store.sortTrades(store.state.trades, 'desc');
-    const english = NS.i18n && typeof NS.i18n.lang === 'function' && NS.i18n.lang() === 'en';
+  function buildTradesCsvText(trades, opts) {
+    opts = opts || {};
+    const ordered = store.sortTrades(Array.isArray(trades) ? trades : [], 'desc');
+    const english = opts.lang
+      ? opts.lang === 'en'
+      : Boolean(NS.i18n && typeof NS.i18n.lang === 'function' && NS.i18n.lang() === 'en');
+    const shotMap = opts.screenshotPathsByTradeId && typeof opts.screenshotPathsByTradeId === 'object'
+      ? opts.screenshotPathsByTradeId
+      : null;
     const headers = english
       ? [
         'Date', 'Time', 'Symbol', 'Side', 'Entry', 'Exit', 'Initial Stop',
@@ -6190,11 +6319,12 @@
         'Текущий стоп', 'Тейк', 'Количество', 'Множитель', 'Комиссия', 'Входы', 'Выходы',
         'Остаток', 'Статус', 'P&L', 'R', 'Сетап', 'Эмоция', 'Дисциплина', 'Теги', 'Заметка'
       ];
+    if (shotMap) headers.push(english ? 'Screenshots' : 'Скриншоты');
     const lines = [headers.map(csvCell).join(';')];
     const statusLabels = english
       ? { closed: 'Closed', partial: 'Partially closed', open: 'Open' }
       : { closed: 'Закрыта', partial: 'Частично закрыта', open: 'Открыта' };
-    trades.forEach(function (trade) {
+    ordered.forEach(function (trade) {
       const emotion = U.emotionMeta(trade.emotion);
       const pnl = store.tradePnl(trade);
       const r = pnl !== null ? store.tradeR(trade) : null;
@@ -6226,15 +6356,137 @@
         csvText(trade.tags.join(', ')),
         csvText(trade.notes)
       ];
+      if (shotMap) {
+        const paths = trade.id && Array.isArray(shotMap[trade.id]) ? shotMap[trade.id] : [];
+        row.push(csvText(paths.join(' | ')));
+      }
       lines.push(row.join(';'));
     });
-    const result = await U.download('tradejournal-trades-' + U.todayISO() + '.csv', '\uFEFF' + lines.join('\r\n'), 'text/csv;charset=utf-8');
+    return '\uFEFF' + lines.join('\r\n');
+  }
+
+  async function exportCSV(options) {
+    options = options || {};
+    const targetAccount = options.accountId
+      ? store.accountById(options.accountId)
+      : store.activeAccount();
+    const trades = targetAccount && Array.isArray(targetAccount.trades)
+      ? targetAccount.trades
+      : store.state.trades;
+    const isNonActive = Boolean(targetAccount && targetAccount.id !== store.state.activeAccountId);
+    const fileName = isNonActive
+      ? ('tradejournal-trades-' + accountFileSlug(targetAccount) + '-' + U.todayISO() + '.csv')
+      : ('tradejournal-trades-' + U.todayISO() + '.csv');
+    const result = await U.download(fileName, buildTradesCsvText(trades), 'text/csv;charset=utf-8');
     if (!result || result.canceled || !result.ok) return;
     toast('Таблица сделок скачана в CSV');
   }
 
+  async function exportAccountBundleZIP(accountId, options) {
+    options = options || {};
+    const account = store.accountById(accountId);
+    if (!account) return;
+    try {
+      const encrypt = options.encrypt === true || (options.encrypt !== false && isBackupEncryptionEnabled());
+      let password = typeof options.password === 'string' ? options.password : null;
+      if (encrypt) {
+        if (!NS.crypto || !NS.crypto.isSupported()) {
+          toast('Шифрование недоступно в этом браузере (нет Web Crypto API).', 'error');
+          return;
+        }
+        if (!password) {
+          password = await askBackupPassword({ mode: 'encrypt', kind: 'ZIP' });
+          if (!password) return;
+        }
+      }
+      const snapshot = await store.exportAccountSnapshot(account.id);
+      if (!snapshot || !Array.isArray(snapshot.accounts) || !snapshot.accounts[0]) return;
+      const snapAccount = snapshot.accounts[0];
+      const lang = NS.i18n && typeof NS.i18n.lang === 'function' ? NS.i18n.lang() : 'ru';
+      const exportedAt = new Date().toISOString();
+      const rawTrades = Array.isArray(snapAccount.trades) ? snapAccount.trades : [];
+      const sortedTrades = store.sortTrades(rawTrades, 'asc');
+      const enrichedTrades = sortedTrades.map(function (trade) {
+        return enrichTradeForExport(trade, snapAccount);
+      });
+      const startBalance = snapAccount.settings && snapAccount.settings.startBalance !== undefined
+        ? snapAccount.settings.startBalance
+        : 0;
+      const metrics = store.metrics(rawTrades, startBalance);
+      const balanceAdjustment = typeof store.accountBalanceAdjustment === 'function'
+        ? store.accountBalanceAdjustment(account, 'current')
+        : 0;
+      const propInfo = buildPropInfoForExport(account);
+      const archive = await NS.zip.packAccountBundle({
+        account: snapAccount,
+        trades: enrichedTrades,
+        notes: Array.isArray(snapAccount.notes) ? snapAccount.notes : [],
+        metrics: metrics,
+        propInfo: propInfo,
+        balanceAdjustment: balanceAdjustment,
+        exportedAt: exportedAt,
+        appVersion: APP_VERSION,
+        lang: lang,
+        buildCsv: function (screenshotPathsByTradeId) {
+          return buildTradesCsvText(rawTrades, {
+            lang: lang,
+            screenshotPathsByTradeId: screenshotPathsByTradeId
+          });
+        }
+      });
+      const slug = accountFileSlug(account);
+      let result;
+      if (encrypt) {
+        const envelope = await NS.crypto.encryptBytes(archive, password, { payloadType: 'zip', exportedAt: exportedAt });
+        const encoded = new TextEncoder().encode(JSON.stringify(envelope));
+        result = await U.downloadBytes('tradejournal-account-encrypted-' + slug + '-' + U.todayISO() + '.json', encoded, 'application/json');
+      } else {
+        result = await U.downloadBytes('tradejournal-account-' + slug + '-' + U.todayISO() + '.zip', archive, 'application/zip');
+      }
+      if (!result || result.canceled || !result.ok) return;
+      toast(encrypt ? 'Зашифрованный пакет счёта скачан' : 'Пакет счёта (ZIP) со скриншотами скачан');
+    } catch (err) {
+      toast(T('Не удалось подготовить ZIP-архив: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+    }
+  }
+
+  async function exportSingleTradeZIP() {
+    const accountId = state.tradeAccountId || store.state.activeAccountId;
+    const tradeId = state.tradeId;
+    if (!accountId || !tradeId || typeof store.exportTradeSnapshot !== 'function') return;
+    try {
+      const snapshot = await store.exportTradeSnapshot(accountId, tradeId);
+      if (!snapshot || !snapshot.trade) return;
+      const lang = NS.i18n && typeof NS.i18n.lang === 'function' ? NS.i18n.lang() : 'ru';
+      const exportedAt = new Date().toISOString();
+      const enrichedTrade = enrichTradeForExport(snapshot.trade, snapshot.account);
+      const archive = await NS.zip.packTradeBundle({
+        account: snapshot.account,
+        trade: enrichedTrade,
+        exportedAt: exportedAt,
+        appVersion: APP_VERSION,
+        lang: lang
+      });
+      const dateSlug = NS.zip.sanitizeSlug(enrichedTrade.date || U.todayISO(), 'trade', 10);
+      const symSlug = NS.zip.sanitizeSlug(enrichedTrade.symbol || 'trade', 'trade', 20).toLowerCase();
+      const sideSlug = enrichedTrade.side === 'short' ? 'short' : 'long';
+      const fileName = 'tradejournal-trade-' + dateSlug + '-' + symSlug + '-' + sideSlug + '.zip';
+      const result = await U.downloadBytes(fileName, archive, 'application/zip');
+      if (!result || result.canceled || !result.ok) return;
+      toast('Сделка со скриншотами скачана (ZIP)');
+    } catch (err) {
+      toast(T('Не удалось подготовить ZIP-архив: {error}').replace('{error}', err && err.message ? err.message : err), 'error', null, { skip: true });
+    }
+  }
+
   async function exportZIP(options) {
     options = options || {};
+    const targetAccountId = options.scope === 'all'
+      ? null
+      : (options.accountId || selectedExportAccountId());
+    if (targetAccountId) {
+      return exportAccountBundleZIP(targetAccountId, options);
+    }
     try {
       const encrypt = options.encrypt === true || (options.encrypt !== false && isBackupEncryptionEnabled());
       let password = typeof options.password === 'string' ? options.password : null;
@@ -7777,6 +8029,7 @@
 
     $('#tradeError').hidden = true;
     $('#deleteTradeBtn').classList.toggle('hidden', !trade);
+    if ($('#exportTradeZipBtn')) $('#exportTradeZipBtn').classList.toggle('hidden', !trade);
     $('#saveTradeBtn').textContent = T(trade ? 'Сохранить изменения' : 'Сохранить сделку');
     $('#saveTradeBtn').disabled = false;
     $('#tradeShot').value = '';
@@ -9161,6 +9414,7 @@
         else if (action === 'edit-balance') openBalanceModal();
         else if (action === 'export-account-json') exportActiveAccountJSON();
         else if (action === 'export-account-csv') exportCSV();
+        else if (action === 'export-account-zip') exportAccountBundleZIP(store.state.activeAccountId, { encrypt: false });
         else if (action === 'delete-account') deleteActiveAccount();
         else if (action === 'reopen') reopenActivePropAccount();
       });
@@ -9293,9 +9547,21 @@
       const row = event.target.closest('[data-open-trade]');
       if (row) { event.preventDefault(); openTradeModal(row.dataset.openTrade); }
     });
-    $('#exportCsvBtn').addEventListener('click', exportCSV);
-    $('#exportCsvBtn2').addEventListener('click', exportCSV);
+    $('#exportCsvBtn').addEventListener('click', function () { exportCSV(); });
+    $('#exportCsvBtn2').addEventListener('click', function () {
+      const accountId = selectedExportAccountId();
+      exportCSV(accountId ? { accountId: accountId } : {});
+    });
     $('#exportZipBtn').addEventListener('click', function () { exportZIP(); });
+    if ($('#exportScopeSelect')) {
+      $('#exportScopeSelect').addEventListener('change', function (event) {
+        state.exportScope = event.target.value || 'all';
+        updateExportScopeHint();
+      });
+    }
+    if ($('#exportTradeZipBtn')) {
+      $('#exportTradeZipBtn').addEventListener('click', function () { exportSingleTradeZIP(); });
+    }
     $('#backupRemindLaterBtn').addEventListener('click', remindBackupLater);
     $('#importCsvBtn').addEventListener('click', function () { $('#importCsvFile').click(); });
     $('#importCsvBtn2').addEventListener('click', function () { $('#importCsvFile2').click(); });

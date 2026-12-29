@@ -775,6 +775,13 @@
             <header class="card-head">
               <div class="card-title"><h2>Данные журнала</h2><p>Резервная копия и перенос между устройствами</p></div>
             </header>
+            <div class="export-scope-block">
+              <label class="field">
+                <span>Область экспорта</span>
+                <select id="exportScopeSelect"></select>
+              </label>
+              <p class="muted small export-scope-hint" id="exportScopeHint"></p>
+            </div>
             <div class="data-actions">
               <button class="btn btn-ghost" id="exportJsonBtn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M4 20h16"/></svg>
@@ -1148,6 +1155,7 @@
       </div>
       <footer class="modal-foot">
         <button type="button" class="btn btn-danger-ghost hidden" id="deleteTradeBtn">Удалить</button>
+        <button type="button" class="btn btn-ghost hidden" id="exportTradeZipBtn" title="Скачать сделку со скриншотами (ZIP)">Экспорт ZIP</button>
         <button type="button" class="link-btn draft-reset hidden" id="discardDraftBtn">Сбросить черновик</button>
         <div class="spacer"></div>
         <button type="button" class="btn btn-ghost" data-close="tradeModal">Отмена</button>
