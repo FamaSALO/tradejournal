@@ -31,11 +31,10 @@
 | All trades, notes, and screenshots stay on your device—no servers, no telemetry, optional `AES-256-GCM` encrypted backups. | Pure HTML5, CSS3, Canvas 2D, and vanilla JS with zero runtime npm dependencies or heavy bundlers. | One codebase powers the **Web / PWA**, **Windows x64** (WebView2), and **macOS universal** (`arm64` + `x86_64`) editions. | Track P&L, `R`-multiples from initial stop, breakeven win rate, open portfolio risk, scale-ins, and partial exits. |
 
 > [!NOTE]
-> **What's new in v2.7.0**
-> - **Prop-firm accounts with customizable stages & drawdown stop-loss limits** — Choose **Personal** or **Prop account** when creating or editing any account, configure custom evaluation stages (presets for 1/2/3 phases or instant Funded), profit targets, Funded stage selection, and daily / total drawdown stop-loss limits (`Static` or `Trailing`). Advancing to the next stage automatically resets the stage balance while preserving past stage trades.
-> - **Non-destructive auto-close on drawdown breach** — Reaching daily or total drawdown closes the account automatically without deleting data, locks new trades/stage transitions, and offers clear actions to download a single-account JSON archive (with screenshots), export CSV, reopen, or delete the account (including replacing a sole closed account).
-> - **Safe account balance editing & Upscale prop sync** — Edit starting capital or current balance directly from the sidebar, settings, or prop card via an explicit balance adjustment without altering trade history, P&L, or R. Upscale sync now tags new trades with the active prop stage and reconciles balance via stage `balanceAdjustment`.
-> - **UI polish & EN `aria-label` fix** — Fixed the custom select dropdown translating user-entered account names inside `aria-label` in English mode, unified size preset chips (`.fee-chip`), topbar stage selector styling (`.tj-select-period`), form labels, focus rings, and theme-aware amber/green tokens (`243` JS + `35` Rust unit tests).
+> **What's new in v2.7.1**
+> - **Per-account export scope (`Settings → Journal data`)** — Choose either **Entire journal (all accounts)** for full restore backups or any **single account** with live trade/screenshot counts.
+> - **Structured account ZIP bundles** — Exporting a single account produces `tradejournal-account-<slug>-<date>.zip` with `summary.md`, `analytics.json` (no raw base64), `trades.csv` (with relative screenshot paths), `notes.md`, and per-trade `trades/<date>_<time>_<symbol>_<side>_<num>/` folders containing `trade.md`, `trade.json`, and sibling screenshots (no screenshots from other accounts). Supports optional `AES-256-GCM` encryption and is also available on breached prop-account banners.
+> - **Single-trade ZIP export** — Click **Export ZIP** inside any open trade in the edit modal to download `trade.md`, `trade.json`, and that trade's screenshots together (`247` JS + `35` Rust unit tests).
 
 ---
 
@@ -95,15 +94,15 @@
 Get the latest binaries from [GitHub Releases](https://github.com/FamaSALO/tradejournal/releases/latest) or open the [Web / PWA version](https://famasalo.github.io/tradejournal/).
 
 ### Windows (x64)
-- **`TradeJournal_2.7.0_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
-- **`TradeJournal_2.7.0_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
-- **`TradeJournal-portable-2.7.0-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
+- **`TradeJournal_2.7.1_x64-setup.exe`** — per-user NSIS installer (no administrator rights required; installs WebView2 automatically if missing).
+- **`TradeJournal_2.7.1_x64-setup.exe.sig`** — updater signature used by built-in auto-updates via `latest.json`.
+- **`TradeJournal-portable-2.7.1-x64.zip`** — portable executable (requires WebView2, standard on Windows 10/11).
 
 > [!TIP]
 > The Windows installer is not signed with a commercial EV certificate, so SmartScreen may show a prompt on first launch: choose **More info → Run anyway**. Data is stored locally in `%APPDATA%\TradeJournal\`.
 
 ### macOS (Universal: Apple Silicon & Intel)
-- **`TradeJournal_2.7.0_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
+- **`TradeJournal_2.7.1_universal.dmg`** — universal `arm64` + `x86_64` bundle for macOS 10.15 Catalina and newer.
 
 1. Open the DMG and drag `TradeJournal.app` into **Applications**.
 2. Because the build is not Apple-notarized, open **System Settings → Privacy & Security → Open Anyway** on first launch (or run `xattr -cr /Applications/TradeJournal.app` in Terminal).
@@ -196,7 +195,7 @@ npm ci
 npm run build
 ```
 
-Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.7.0_x64-setup.exe`.
+Installer output: `src-tauri\target\release\bundle\nsis\TradeJournal_2.7.1_x64-setup.exe`.
 
 #### macOS (Universal DMG)
 Via GitHub Actions (`.github/workflows/macos.yml`):
@@ -216,13 +215,15 @@ npm run tauri build -- --target universal-apple-darwin --bundles dmg
 #### Release workflow
 1. Update changelog in `README.md` / `README.ru.md`.
 2. Bump version across all 10 files checked by `npm run check:versions`.
-3. Tag and push (`git tag v2.7.0 && git push origin v2.7.0`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
+3. Tag and push (`git tag v2.7.1 && git push origin v2.7.1`) to trigger `.github/workflows/tauri.yml` (Windows x64 + macOS universal + draft GitHub Release).
 4. Always publish GitHub Release notes **in English first, then in Russian**.
 
 </details>
 
 <details>
-<summary><strong>Previous releases (2.6.0 – 2.6.7)</strong></summary>
+<summary><strong>Previous releases (2.6.0 – 2.7.0)</strong></summary>
+
+- **v2.7.0** — Prop-firm accounts with customizable stages, drawdown stop-loss limits (`Static`/`Trailing`), non-destructive auto-close, safe balance editing, Upscale prop compatibility, and EN `aria-label` fix.
 
 - **v2.6.7** — Full theme-styled controls across selects, date/time pickers (`#tradeTime` and session starts), setup combobox, and analytics controls; live search in long selects; and deduplicated 336+ multi-asset ticker catalog with pinned category tabs.
 - **v2.6.6** — Custom period comparison dates, Upscale API account balance reconciliation, Period Report timeframe selector + direct multi-page `.pdf` export, custom select/date widgets, and initial Binance coin catalog.
